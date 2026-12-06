@@ -1,6 +1,7 @@
-//! Read-only study order (`next_to_study`) and mastery/blocker inspection (`why`).
+//! Read-only study order (`next_to_study`), mastery/blocker inspection (`why`), and at-risk /
+//! load-bearing warnings (`at_risk`, `load_bearing_warnings`).
 //!
-//! Both entry points are strictly read-only (safe on [`crate::schema::open_read_only`]) and
+//! All entry points are strictly read-only (safe on [`crate::schema::open_read_only`]) and
 //! never mutate the store or award mastery. Transitive graph walks use [`crate::graph_walk`]
 //! one layer at a time so diamond-heavy or deep prerequisite chains run in polynomial time with
 //! no depth cap.
@@ -112,6 +113,37 @@ pub struct WhyReport {
     pub blocking: Vec<PrerequisiteNode>,
     /// Shortest chains `[concept_id, ..., root_id]` to each unmastered frontier prerequisite.
     pub blocking_chains: Vec<Vec<String>>,
+}
+
+/// A slipped transitive prerequisite putting a mastered concept at risk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlippedCause {
+    pub id: String,
+    pub name: String,
+    pub slipped_at: Option<String>,
+    pub depth: i64,
+    /// Shortest chain of concept ids `[mastered_id, ..., slipped_id]` from the mastered concept
+    /// down to this slipped prerequisite (matching [`WhyReport::blocking_chains`]).
+    pub path: Vec<String>,
+}
+
+/// A mastered concept that transitively depends on one or more slipped prerequisites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtRiskConcept {
+    pub id: String,
+    pub name: String,
+    pub dependents: i64,
+    pub slipped_prerequisites: Vec<SlippedCause>,
+}
+
+/// A warning for a load-bearing concept (`dependents > 0`) that is currently `slipped` or `due`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadBearingWarning {
+    pub id: String,
+    pub name: String,
+    pub status: Status,
+    pub dependents: i64,
+    pub message: String,
 }
 
 /// Returns up to `limit` frontier concepts (not mastered, all direct prerequisites mastered),
@@ -277,7 +309,159 @@ pub fn why(conn: &mut Connection, concept_id: &str, now: &str) -> Result<WhyRepo
     })
 }
 
+/// Returns every `mastered` concept that transitively depends on one or more `slipped`
+/// prerequisites, ordered by stored `dependents` descending then `id` ascending.
+///
+/// Each [`AtRiskConcept`] groups its slipped prerequisites ordered by `(depth ASC, id ASC)`,
+/// with `path` holding the shortest chain of concept ids `[mastered_id, ..., slipped_id]`.
+///
+/// Strictly read-only (works on [`crate::schema::open_read_only`]). Uses
+/// [`graph_walk::concept_dependents`] one layer at a time so deep chains (`> 12`) and dense
+/// diamond DAGs run in polynomial time with no depth cap.
+pub fn at_risk(conn: &mut Connection) -> Result<Vec<AtRiskConcept>> {
+    let r = queries::LIST_CONCEPTS.run(conn, Default::default())?;
+    let mut concepts: HashMap<String, (String, i64)> = HashMap::with_capacity(r.rows.len());
+    let mut slipped: Vec<(String, String, i64)> = Vec::new();
+    for row in 0..r.rows.len() {
+        let id = string_at(&r, row, "id")?;
+        let name = string_at(&r, row, "name")?;
+        let status = Status::parse(&string_at(&r, row, "status")?)?;
+        let dependents = int_at(&r, row, "dependents")?;
+        concepts.insert(id.clone(), (name.clone(), dependents));
+        if status == Status::Slipped {
+            slipped.push((id, name, dependents));
+        }
+    }
+    if slipped.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut slipped_at_by_id: HashMap<String, Option<String>> = HashMap::new();
+    if slipped.iter().any(|(_, _, deps)| *deps > 0) {
+        let lb = queries::LOAD_BEARING.run(conn, Default::default())?;
+        for row in 0..lb.rows.len() {
+            if Status::parse(&string_at(&lb, row, "status")?)? == Status::Slipped {
+                let id = string_at(&lb, row, "id")?;
+                let slipped_at = opt_ts_at(&lb, row, "slipped_at")?.map(|ts| ts.to_string());
+                slipped_at_by_id.insert(id, slipped_at);
+            }
+        }
+    }
+
+    let mut causes_by_mastered: HashMap<String, Vec<SlippedCause>> = HashMap::new();
+    for (slipped_id, slipped_name, _) in slipped {
+        let deps = graph_walk::concept_dependents(conn, &slipped_id)?;
+        let mut mastered_deps = Vec::new();
+        for dep in &deps {
+            let status_str = dep.status.as_deref().ok_or_else(|| Error::BadValue {
+                field: "status",
+                value: "null".into(),
+            })?;
+            if Status::parse(status_str)? == Status::Mastered {
+                mastered_deps.push(dep);
+            }
+        }
+        if mastered_deps.is_empty() {
+            continue;
+        }
+        let slipped_at = slipped_at_for(conn, &slipped_id, &slipped_at_by_id)?;
+        let by_id: HashMap<&str, &Reached> = deps.iter().map(|d| (d.id.as_str(), d)).collect();
+        for dep in mastered_deps {
+            let path =
+                walk_dependent_path(dep, &slipped_id, &slipped_id, &by_id, deps.len() + 1, false)?;
+            causes_by_mastered
+                .entry(dep.id.clone())
+                .or_default()
+                .push(SlippedCause {
+                    id: slipped_id.clone(),
+                    name: slipped_name.clone(),
+                    slipped_at: slipped_at.clone(),
+                    depth: dep.depth,
+                    path,
+                });
+        }
+    }
+
+    let mut out: Vec<AtRiskConcept> = Vec::with_capacity(causes_by_mastered.len());
+    for (id, mut slipped_prerequisites) in causes_by_mastered {
+        slipped_prerequisites.sort_by(|a, b| (a.depth, &a.id).cmp(&(b.depth, &b.id)));
+        let (name, dependents) = concepts.get(&id).cloned().ok_or_else(|| Error::BadValue {
+            field: "id",
+            value: format!("missing concept `{id}`"),
+        })?;
+        out.push(AtRiskConcept {
+            id,
+            name,
+            dependents,
+            slipped_prerequisites,
+        });
+    }
+    out.sort_by(|a, b| (Reverse(a.dependents), &a.id).cmp(&(Reverse(b.dependents), &b.id)));
+    Ok(out)
+}
+
+/// Returns warnings for load-bearing concepts (`dependents > 0`) that are currently `slipped`
+/// or `due`, ordered by stored `dependents` descending then `id` ascending.
+///
+/// Strictly read-only (works on [`crate::schema::open_read_only`]).
+pub fn load_bearing_warnings(conn: &mut Connection) -> Result<Vec<LoadBearingWarning>> {
+    let r = queries::LOAD_BEARING.run(conn, Default::default())?;
+    let mut warnings = Vec::with_capacity(r.rows.len());
+    for row in 0..r.rows.len() {
+        let id = string_at(&r, row, "id")?;
+        let name = string_at(&r, row, "name")?;
+        let status = Status::parse(&string_at(&r, row, "status")?)?;
+        let dependents = int_at(&r, row, "dependents")?;
+        if dependents < 1 {
+            return Err(Error::BadValue {
+                field: "dependents",
+                value: dependents.to_string(),
+            });
+        }
+        let noun = if dependents == 1 {
+            "concept"
+        } else {
+            "concepts"
+        };
+        let message = match status {
+            Status::Slipped => format!("{name} holds up {dependents} {noun} and is slipping."),
+            Status::Due => format!("{name} holds up {dependents} {noun} and is due for review."),
+            other => {
+                return Err(Error::BadValue {
+                    field: "status",
+                    value: other.as_str().to_string(),
+                });
+            }
+        };
+        warnings.push(LoadBearingWarning {
+            id,
+            name,
+            status,
+            dependents,
+            message,
+        });
+    }
+    Ok(warnings)
+}
+
 // Internal helpers -------------------------------------------------------------------------------
+
+/// Resolves `slipped_at` from the cached `LOAD_BEARING` map, falling back to `READ_CONCEPT`
+/// only when missing (e.g. if stored `dependents` is 0 or out of sync).
+fn slipped_at_for(
+    conn: &mut Connection,
+    slipped_id: &str,
+    slipped_at_by_id: &HashMap<String, Option<String>>,
+) -> Result<Option<String>> {
+    if let Some(slipped_at) = slipped_at_by_id.get(slipped_id) {
+        return Ok(slipped_at.clone());
+    }
+    let row = queries::READ_CONCEPT.run(conn, params([("id", s(slipped_id))]))?;
+    if row.rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(opt_ts_at(&row, 0, "slipped_at")?.map(|ts| ts.to_string()))
+}
 
 fn parse_utc_now(now: &str) -> Result<Timestamp> {
     time::check_utc("now", Some(&s(now)))?;
@@ -312,9 +496,20 @@ fn build_rests_on_path(
     };
 
     let by_id: HashMap<&str, &Reached> = deps.iter().map(|r| (r.id.as_str(), r)).collect();
+    walk_dependent_path(rep, item_id, item_name, &by_id, deps.len() + 1, true)
+}
+
+fn walk_dependent_path(
+    start: &Reached,
+    root_id: &str,
+    root_label: &str,
+    by_id: &HashMap<&str, &Reached>,
+    max_steps: usize,
+    use_names: bool,
+) -> Result<Vec<String>> {
     let mut path = Vec::new();
-    let mut cur = Some(rep);
-    let mut guard = deps.len() + 1;
+    let mut cur = Some(start);
+    let mut guard = max_steps;
     while let Some(node) = cur {
         if guard == 0 {
             return Err(Error::BadValue {
@@ -323,8 +518,13 @@ fn build_rests_on_path(
             });
         }
         guard -= 1;
-        path.push(node.name.clone().unwrap_or_else(|| node.id.clone()));
-        if node.via == item_id {
+        let label = if use_names {
+            node.name.clone().unwrap_or_else(|| node.id.clone())
+        } else {
+            node.id.clone()
+        };
+        path.push(label);
+        if node.via == root_id {
             break;
         }
         cur = by_id.get(node.via.as_str()).copied();
@@ -335,7 +535,7 @@ fn build_rests_on_path(
             });
         }
     }
-    path.push(item_name.to_string());
+    path.push(root_label.to_string());
     Ok(path)
 }
 

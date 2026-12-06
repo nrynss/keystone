@@ -322,6 +322,22 @@ Review scheduling tracks when a `mastered` concept needs a refresher without run
 | `next_to_study(conn, now, limit)` | Read-only ranked frontier `StudyItem` list with `rests_on_path` and `explanation` |
 | `why(conn, concept_id, now)` | Read-only `WhyReport` with `GateChecklist`, `prerequisites`, `blocking`, and `blocking_chains` |
 
+## At risk and load-bearing warnings
+
+`src/study.rs` also implements read-only warnings (`study::at_risk` and `study::load_bearing_warnings`). Both work on `schema::open_read_only` and never mutate the store.
+
+- **At-risk concepts (`queries/at_risk.cypher`, `study::at_risk`).** A `mastered` concept is at risk whenever any transitive prerequisite has status `slipped`.
+  - `queries/at_risk.cypher` is a parameter-free read query runnable directly in the `relate` CLI (`MATCH (s:Concept {status: 'slipped'})<-[:REQUIRES*1..12]-(m:Concept {status: 'mastered'})`, `RETURN DISTINCT ... ORDER BY m.dependents DESC, m.id, s.id`), starting from `slipped` and ordering by boundary node properties so Relate uses `FrontierNfa`, bounded to depth 12 for direct Cypher use.
+  - `study::at_risk(conn)` has no depth cap and stays polynomial on dense diamond DAGs: it reads `list_concepts` once for stored `name`, `status`, and `dependents`, loads `slipped_at` from `load_bearing` once when any `slipped` concept has `dependents > 0` (falling back to `read_concept` only if a `slipped` concept with `mastered` dependents is missing from `load_bearing`), walks each slipped concept's transitive dependents via `graph_walk::concept_dependents`, keeps only dependents with `status == Status::Mastered`, and reconstructs each `SlippedCause.path` as the shortest chain of concept ids `[mastered_id, ..., slipped_id]` using `Reached.via` (matching `WhyReport::blocking_chains`, with cycle guard `deps.len() + 1`). Causes are grouped per `AtRiskConcept`, with `slipped_prerequisites` ordered by `(depth ASC, id ASC)` and concepts ordered by `(dependents DESC, id ASC)`.
+- **Load-bearing warnings (`queries/load_bearing.cypher`, `study::load_bearing_warnings`).** `queries/load_bearing.cypher` is an O(concepts) zero-walk query using stored `Concept.dependents`: it selects concepts with `c.dependents > 0 AND c.status IN ['slipped', 'due']`, ordered by `c.dependents DESC, c.id`. `study::load_bearing_warnings(conn)` formats `LoadBearingWarning.message` with `concept` when `dependents == 1` and `concepts` otherwise:
+  - `slipped`: `"{name} holds up {dependents} {noun} and is slipping."` (e.g. `"Fractions holds up 6 concepts and is slipping."`)
+  - `due`: `"{name} holds up {dependents} {noun} and is due for review."`
+
+| Call | Does |
+|---|---|
+| `at_risk(conn)` | Read-only `AtRiskConcept` list of `mastered` concepts with transitive `slipped` prerequisites and shortest `[mastered_id, ..., slipped_id]` chains |
+| `load_bearing_warnings(conn)` | Read-only `LoadBearingWarning` list for `slipped` or `due` concepts with stored `dependents > 0` |
+
 ## Concept-graph writes
 
 `src/graph.rs` is the write path for concepts and prerequisites, and the only code that runs
