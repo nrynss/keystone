@@ -1,0 +1,336 @@
+//! The store manager: one `.rl` file per student, with an LRU cache of open databases.
+//!
+//! # Student ids
+//!
+//! A student id names the file (`<data_dir>/<id>.rl`), so it is validated before it touches the
+//! filesystem: 1 to 64 characters, ASCII lowercase letters, digits, `-` and `_` only, and the first
+//! character a letter or digit. No dots, slashes, backslashes, spaces or uppercase letters, so an
+//! id can never contain a path separator or `..`, never be a hidden file, and two ids never
+//! collide on a case-insensitive filesystem. Anything else is [`Error::BadStudentId`].
+//!
+//! # Concurrency and eviction
+//!
+//! * [`StoreManager::store`] returns an `Arc<Store>`. A [`Store`] owns the `Database` (which is
+//!   `Send + Sync`); a caller turns it into a [`Connection`] with [`Store::connect`]. A
+//!   `Connection` must stay on one thread, so every thread asks for its own; nothing here shares
+//!   one. [`StoreManager::with_connection`] does both steps for a single request.
+//! * The cache is a map from id to a *slot*. One short global mutex guards the map and the LRU
+//!   order and is never held while a store is opened, queried or checkpointed. Each slot has its
+//!   own mutex, held only while that one store is being opened or closed. So two threads asking
+//!   for the same cold student open it once (the second waits on the slot and shares the result),
+//!   while requests for different students open and run fully in parallel.
+//! * Eviction drops only the cache's reference. A store whose `Arc<Store>` is still held by a
+//!   running request is never evicted: it is skipped and the cache goes briefly over capacity
+//!   instead (a soft cap). This matters because a `.rl` file is locked whole by its writer: if an
+//!   in-use store were dropped from the cache, the next request for that student would try to
+//!   open a second `Database` on the same file and fail on the lock. A store with no outside
+//!   handles is checkpointed and closed (the lock released) while its slot mutex is held, so a
+//!   thread that wants it back waits for the close to finish and then reopens it.
+//! * [`StoreManager::shutdown`] checkpoints every cached store and empties the cache. Handles still
+//!   held by callers keep working until dropped; no new store can be opened afterwards
+//!   ([`Error::StoreManagerClosed`]).
+
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use relate::{Connection, Database};
+
+use crate::schema::{self, Meta, StoreConfig};
+use crate::{Error, Result};
+
+/// Longest student id, in characters.
+pub const MAX_STUDENT_ID_LEN: usize = 64;
+
+/// Windows device names: a file called `con.rl` still opens the device there.
+const RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Checks a student id against the format in the module docs.
+pub fn validate_student_id(id: &str) -> Result<()> {
+    let bad = |why: &'static str| Error::BadStudentId {
+        id: id.chars().take(80).collect(),
+        why,
+    };
+    if id.is_empty() {
+        return Err(bad("empty"));
+    }
+    if id.len() > MAX_STUDENT_ID_LEN {
+        return Err(bad("longer than 64 characters"));
+    }
+    if RESERVED.contains(&id) {
+        return Err(bad("a reserved Windows device name"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(bad("only a-z, 0-9, '-' and '_' are allowed"));
+    }
+    if !id.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(bad("must start with a letter or digit"));
+    }
+    Ok(())
+}
+
+/// One open student store, shared by `Arc`. Dropping the last handle closes the database.
+pub struct Store {
+    id: String,
+    db: Database,
+    meta: Meta,
+}
+
+impl Store {
+    pub fn student_id(&self) -> &str {
+        &self.id
+    }
+
+    /// The store's Meta node as read when it was opened.
+    pub fn meta(&self) -> &Meta {
+        &self.meta
+    }
+
+    /// A new connection. A `Connection` must not be shared across threads: call this once per
+    /// thread (or per request). The returned guard keeps the store alive, so the cache will not
+    /// evict (and release the file lock of) a store while a connection to it exists.
+    pub fn connect(self: &Arc<Self>) -> Result<StoreConn> {
+        let conn = self.db.connect()?;
+        Ok(StoreConn {
+            conn,
+            _store: self.clone(),
+        })
+    }
+}
+
+/// A [`Connection`] that also holds its [`Store`]. Derefs to `Connection`.
+pub struct StoreConn {
+    // Declared first so it drops first: the connection goes before the store handle.
+    conn: Connection,
+    _store: Arc<Store>,
+}
+
+impl Deref for StoreConn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl DerefMut for StoreConn {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    store: Mutex<Option<Arc<Store>>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    slots: HashMap<String, (Arc<Slot>, u64)>,
+    tick: u64,
+}
+
+/// Opens, caches and closes one `.rl` store per student under a data directory.
+pub struct StoreManager {
+    dir: PathBuf,
+    config: StoreConfig,
+    capacity: usize,
+    inner: Mutex<Inner>,
+    closed: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl StoreManager {
+    /// A manager over `dir` (created if missing) that keeps at most `capacity` stores open
+    /// (at least 1). `config` is used for stores created here; existing stores keep their own.
+    pub fn new(dir: impl AsRef<Path>, capacity: usize, config: StoreConfig) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir).map_err(|source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        Ok(Self {
+            dir,
+            config,
+            capacity: capacity.max(1),
+            inner: Mutex::new(Inner::default()),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// The `.rl` path for a student, after validating the id. Does not open or create anything.
+    pub fn path_for(&self, student: &str) -> Result<PathBuf> {
+        validate_student_id(student)?;
+        Ok(self.dir.join(format!("{student}.rl")))
+    }
+
+    /// Number of stores currently held by the cache (may briefly exceed the capacity while
+    /// in-use stores cannot be evicted).
+    pub fn cached(&self) -> usize {
+        lock(&self.inner).slots.len()
+    }
+
+    /// The student's store, opening (and creating, if new) it when it is not cached.
+    pub fn store(&self, student: &str) -> Result<Arc<Store>> {
+        let path = self.path_for(student)?;
+        let (slot, victims) = {
+            let mut inner = lock(&self.inner);
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Error::StoreManagerClosed);
+            }
+            inner.tick += 1;
+            let tick = inner.tick;
+            let entry = inner
+                .slots
+                .entry(student.to_string())
+                .or_insert_with(|| (Arc::default(), tick));
+            entry.1 = tick;
+            let slot = entry.0.clone();
+            let victims = self.pick_victims(&inner, student);
+            (slot, victims)
+        };
+        for (id, victim) in victims {
+            self.evict(&id, &victim);
+        }
+        let mut guard = lock(&slot.store);
+        // Checked with the slot lock held. `shutdown` sets `closed` first and only then takes
+        // each slot's lock to collect its store, so either we see `closed` here, or our open
+        // finishes before `shutdown` can lock this slot and it collects (and checkpoints) the
+        // store we put in. An open can never finish after `shutdown` has drained the slot.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::StoreManagerClosed);
+        }
+        if let Some(store) = guard.as_ref() {
+            return Ok(store.clone());
+        }
+        let (db, meta) = match schema::open(&path, &self.config) {
+            Ok(opened) => opened,
+            Err(e) => {
+                drop(guard);
+                self.forget_if_idle(student, &slot); // do not leave an empty slot behind
+                return Err(e);
+            }
+        };
+        let store = Arc::new(Store {
+            id: student.to_string(),
+            db,
+            meta,
+        });
+        *guard = Some(store.clone());
+        Ok(store)
+    }
+
+    /// Runs `f` with a fresh connection to the student's store. The store is held (so it cannot
+    /// be evicted) until `f` returns.
+    pub fn with_connection<T>(
+        &self,
+        student: &str,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let store = self.store(student)?;
+        let mut conn = store.connect()?;
+        f(&mut conn)
+    }
+
+    /// Least recently used slots, beyond the capacity, that nothing else holds. Called with the
+    /// global lock held; `keep` is the id being requested. The returned clones are re-checked in
+    /// [`Self::evict`], so a store someone grabs in between is left alone.
+    fn pick_victims(&self, inner: &Inner, keep: &str) -> Vec<(String, Arc<Slot>)> {
+        let over = inner.slots.len().saturating_sub(self.capacity);
+        if over == 0 {
+            return Vec::new();
+        }
+        let mut order: Vec<_> = inner
+            .slots
+            .iter()
+            .filter(|(id, (slot, _))| {
+                id.as_str() != keep
+                    && Arc::strong_count(slot) == 1
+                    // Skip stores in use (or mid open/close) so the budget is not spent on them.
+                    && slot
+                        .store
+                        .try_lock()
+                        .is_ok_and(|g| g.as_ref().is_none_or(|s| Arc::strong_count(s) == 1))
+            })
+            .collect();
+        order.sort_by_key(|(_, (_, used))| *used);
+        order
+            .into_iter()
+            .take(over)
+            .map(|(id, (slot, _))| (id.clone(), slot.clone()))
+            .collect()
+    }
+
+    /// Checkpoints and closes the slot's store if no caller holds it, then forgets the slot if
+    /// nobody else has come for it. Runs without the global lock.
+    fn evict(&self, id: &str, slot: &Arc<Slot>) {
+        {
+            let mut guard = lock(&slot.store);
+            match guard.as_ref() {
+                Some(store) if Arc::strong_count(store) > 1 => return, // in use: keep it
+                Some(store) => {
+                    // A failed checkpoint leaves the WAL, which replays on open: warn, go on.
+                    if let Err(e) = store.db.checkpoint_if_pending() {
+                        tracing::warn!(student = id, error = %e, "checkpoint failed on eviction");
+                    }
+                    *guard = None; // drops the Database, releasing the file lock
+                }
+                None => {}
+            }
+        }
+        self.forget_if_idle(id, slot);
+    }
+
+    /// Removes the slot from the map if it is still the mapped one, still empty, and nobody
+    /// else holds it. Decided with the global lock held; the slot lock is only `try_lock`ed
+    /// (never waited on) so the lock order cannot deadlock. Checking emptiness here matters:
+    /// another thread may have reopened the store into this slot after the evictor released it.
+    fn forget_if_idle(&self, id: &str, slot: &Arc<Slot>) {
+        let mut inner = lock(&self.inner);
+        let idle = inner.slots.get(id).is_some_and(|(s, _)| {
+            // Map entry + the caller's clone only: nobody is waiting on this slot.
+            Arc::ptr_eq(s, slot)
+                && Arc::strong_count(s) == 2
+                && slot.store.try_lock().is_ok_and(|g| g.is_none())
+        });
+        if idle {
+            inner.slots.remove(id);
+        }
+    }
+
+    /// Checkpoints every cached store and empties the cache; afterwards no store can be opened.
+    /// Stores still held by callers are checkpointed too and close when their last handle drops.
+    /// Idempotent. Returns the first checkpoint error, after trying every store.
+    pub fn shutdown(&self) -> Result<()> {
+        let slots: Vec<Arc<Slot>> = {
+            let mut inner = lock(&self.inner);
+            self.closed.store(true, Ordering::SeqCst);
+            inner.slots.drain().map(|(_, (slot, _))| slot).collect()
+        };
+        let mut first = None;
+        for slot in slots {
+            if let Some(store) = lock(&slot.store).take()
+                && let Err(e) = store.db.checkpoint_if_pending()
+            {
+                first.get_or_insert(Error::from(e));
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for StoreManager {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}

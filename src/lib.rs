@@ -7,6 +7,7 @@ pub mod graph;
 pub mod graph_walk;
 pub mod queries;
 pub mod schema;
+pub mod store;
 pub mod time;
 
 pub use relate;
@@ -18,6 +19,15 @@ pub enum Error {
     Relate(#[from] relate::Error),
     #[error("no named query `{0}`")]
     UnknownQuery(String),
+    #[error("invalid student id `{id}`: {why}")]
+    BadStudentId { id: String, why: &'static str },
+    #[error("the store manager has been shut down")]
+    StoreManagerClosed,
+    #[error("cannot create data directory {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
     #[error("store has no Meta node; apply the schema first")]
     MissingMeta,
     #[error(
