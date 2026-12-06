@@ -105,6 +105,22 @@ from the Meta node's `embedding_dim`.
   cycles; all writes that take a time refuse null.
 - Answer keys never leave through a read: see `AnswerKey` above.
 
+## Who can read the answer keys
+
+Keystone never returns a key: no MCP tool or dashboard panel runs `read_question_key`, which only
+the grader uses after an answer is submitted. But the keys are stored in the `.rl` file, so anyone
+who opens the raw file (for example in the `relate` CLI) can read them:
+
+| Where the file is | Who can read the keys |
+|---|---|
+| The committed sample guide | Anyone. It is sample data, meant to be opened in the `relate` CLI |
+| A student's own machine (local MCP) | The student, and any local tool with access to the file once `keystone serve` has released its lock. The student would only be cheating themselves; the chat model still can't read a key or misreport an answer through MCP |
+| A guide handed to a tutor or classmate | The recipient, for every question, including ones they haven't answered yet |
+| The server, in HTTP mode with many students | Only whoever can read the server's data directory. Clients see only the named queries |
+
+The rule that a key is never returned covers what Keystone serves. It does not cover access to the
+file itself.
+
 ## Schema versions
 
 `SCHEMA_VERSION` is 2 (version 1 kept the key on `Question` and had no timezone, `day`, `seq` or
