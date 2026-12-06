@@ -1,0 +1,5 @@
+{
+  "extends": "$app/tsconfig",
+  "include": ["src", "e2e", "*.ts"],
+  "exclude": ["src/service-worker"]
+}

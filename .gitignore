@@ -2,4 +2,12 @@
 /spike/
 *.rl.lock
 /.claude/
+
+# The dashboard's npm install and build output (see docs/dashboard.md).
+/web/node_modules/
+/web/build/
+/web/.svelte-kit/
+/web/static/theme-init.js
+/web/test-results/
+/web/playwright-report/
 /.fastembed_cache/

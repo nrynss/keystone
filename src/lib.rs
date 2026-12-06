@@ -3,6 +3,7 @@
 //! This crate currently holds the graph model: the schema applied to each store
 //! ([`schema`]) and the named Cypher queries in `queries/*.cypher` ([`queries`]).
 
+pub mod dashboard;
 pub mod embed;
 pub mod grade;
 pub mod graph;

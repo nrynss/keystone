@@ -50,6 +50,12 @@ const RESERVED: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+/// Whether `path` exists as a regular file (does not follow symlinks, matching
+/// [`StoreManager::students`]).
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
 /// Checks a student id against the format in the module docs.
 pub fn validate_student_id(id: &str) -> Result<()> {
     let bad = |why: &'static str| Error::BadStudentId {
@@ -174,6 +180,32 @@ impl StoreManager {
         Ok(self.dir.join(format!("{student}.rl")))
     }
 
+    /// The ids of the students that have a `.rl` file in the data directory, sorted. Reads the
+    /// directory only: opens and creates nothing. Only regular files count (not directories or symlinks), and names that are not valid ids are skipped.
+    pub fn students(&self) -> Result<Vec<String>> {
+        let io = |source| Error::Io {
+            path: self.dir.display().to_string(),
+            source,
+        };
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            // Regular files only: `file_type` does not follow symlinks, so a directory or a
+            // symlink called `x.rl` is not a student.
+            if !entry.file_type().map_err(io)?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".rl"))
+                && validate_student_id(id).is_ok()
+            {
+                ids.push(id.to_string());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
     /// in-use stores cannot be evicted).
     pub fn cached(&self) -> usize {
@@ -182,7 +214,59 @@ impl StoreManager {
 
     /// The student's store, opening (and creating, if new) it when it is not cached.
     pub fn store(&self, student: &str) -> Result<Arc<Store>> {
+        match self.open(student, true)? {
+            Some(store) => Ok(store),
+            None => unreachable!("open with create always returns a store"),
+        }
+    }
+
+    /// The student's store if it already exists (cached, or a regular `.rl` file on disk), else
+    /// `None`. Never creates a file on a miss or non-regular file (symlinks included).
+    ///
+    /// Note: Relate's `Database::open` has no open-without-create flag, so a file deleted in the
+    /// microsecond between the `symlink_metadata` check under the slot lock and `schema::open`
+    /// would still create a fresh empty store; closing that tiny window requires an upstream flag.
+    pub fn existing_store(&self, student: &str) -> Result<Option<Arc<Store>>> {
+        self.open(student, false)
+    }
+
+    fn open(&self, student: &str, create: bool) -> Result<Option<Arc<Store>>> {
         let path = self.path_for(student)?;
+        // Fast path for non-creating callers: return an already-cached store (bumping LRU), or
+        // return None without inserting a slot or evicting anything when no regular file exists.
+        if !create {
+            let cached_slot = {
+                let mut inner = lock(&self.inner);
+                if self.closed.load(Ordering::SeqCst) {
+                    return Err(Error::StoreManagerClosed);
+                }
+                let next_tick = inner.tick + 1;
+                if let Some((slot, used)) = inner.slots.get_mut(student) {
+                    *used = next_tick;
+                    let slot = slot.clone();
+                    inner.tick = next_tick;
+                    Some(slot)
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = cached_slot {
+                let guard = lock(&slot.store);
+                if self.closed.load(Ordering::SeqCst) {
+                    return Err(Error::StoreManagerClosed);
+                }
+                if let Some(store) = guard.as_ref() {
+                    return Ok(Some(store.clone()));
+                }
+                drop(guard);
+                if !is_regular_file(&path) {
+                    self.forget_if_idle(student, &slot);
+                    return Ok(None);
+                }
+            } else if !is_regular_file(&path) {
+                return Ok(None);
+            }
+        }
         let (slot, victims) = {
             let mut inner = lock(&self.inner);
             if self.closed.load(Ordering::SeqCst) {
@@ -211,7 +295,12 @@ impl StoreManager {
             return Err(Error::StoreManagerClosed);
         }
         if let Some(store) = guard.as_ref() {
-            return Ok(store.clone());
+            return Ok(Some(store.clone()));
+        }
+        if !create && !is_regular_file(&path) {
+            drop(guard);
+            self.forget_if_idle(student, &slot); // do not leave an empty slot behind
+            return Ok(None);
         }
         let (db, meta) = match schema::open(&path, &self.config) {
             Ok(opened) => opened,
@@ -227,7 +316,7 @@ impl StoreManager {
             meta,
         });
         *guard = Some(store.clone());
-        Ok(store)
+        Ok(Some(store))
     }
 
     /// Runs `f` with a fresh connection to the student's store. The store is held (so it cannot

@@ -1,0 +1,191 @@
+/* Keystone's theme. The role names are Chaaya's token contract; the values are Keystone's own:
+ * warm paper and ink with a sienna accent, like the stone at the top of an arch.
+ * Four blocks (light root, dark under the system preference, and the two forced themes), each
+ * declaring every role, so a block stands alone. Literal hex only, so the contrast gate in
+ * src/lib/theme.test.ts can measure every pair. */
+
+:root {
+  color-scheme: light;
+
+  --ground: #f3efe7;
+  --surface: #fffdf8;
+  --raised: #faf6ee;
+  --sunken: #e9e3d6;
+  --line: #cfc6b2;
+  --line-soft: #e6dfd0;
+
+  --text: #1f1b16;
+  --dim: #5a5247;
+  --faint: #6f6556;
+
+  --accent: #8c3f12;
+  --accent-soft: #f1dfd0;
+  --on-accent: #ffffff;
+
+  --ok: #2d6a45;
+  --ok-soft: #dcebdf;
+  --warn: #7a5000;
+  --warn-soft: #f2e5c6;
+  --stop: #a73530;
+  --stop-soft: #f3dad7;
+
+  --radius-control: 6px;
+  --radius-panel: 10px;
+
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-numeric: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --focus-ring: 2px solid var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --ground: #151310;
+    --surface: #1d1a16;
+    --raised: #25211c;
+    --sunken: #100e0c;
+    --line: #3d362c;
+    --line-soft: #2b261f;
+
+    --text: #efe9dd;
+    --dim: #b3a994;
+    --faint: #968c79;
+
+    --accent: #e39a62;
+    --accent-soft: #3a2a1d;
+    --on-accent: #1a120b;
+
+    --ok: #78c093;
+    --ok-soft: #1f3026;
+    --warn: #dcae52;
+    --warn-soft: #3b2f17;
+    --stop: #e8827a;
+    --stop-soft: #3d2321;
+
+    --radius-control: 6px;
+    --radius-panel: 10px;
+
+    --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-numeric: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+    --focus-ring: 2px solid var(--accent);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ground: #151310;
+  --surface: #1d1a16;
+  --raised: #25211c;
+  --sunken: #100e0c;
+  --line: #3d362c;
+  --line-soft: #2b261f;
+
+  --text: #efe9dd;
+  --dim: #b3a994;
+  --faint: #968c79;
+
+  --accent: #e39a62;
+  --accent-soft: #3a2a1d;
+  --on-accent: #1a120b;
+
+  --ok: #78c093;
+  --ok-soft: #1f3026;
+  --warn: #dcae52;
+  --warn-soft: #3b2f17;
+  --stop: #e8827a;
+  --stop-soft: #3d2321;
+
+  --radius-control: 6px;
+  --radius-panel: 10px;
+
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-numeric: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --focus-ring: 2px solid var(--accent);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --ground: #f3efe7;
+  --surface: #fffdf8;
+  --raised: #faf6ee;
+  --sunken: #e9e3d6;
+  --line: #cfc6b2;
+  --line-soft: #e6dfd0;
+
+  --text: #1f1b16;
+  --dim: #5a5247;
+  --faint: #6f6556;
+
+  --accent: #8c3f12;
+  --accent-soft: #f1dfd0;
+  --on-accent: #ffffff;
+
+  --ok: #2d6a45;
+  --ok-soft: #dcebdf;
+  --warn: #7a5000;
+  --warn-soft: #f2e5c6;
+  --stop: #a73530;
+  --stop-soft: #f3dad7;
+
+  --radius-control: 6px;
+  --radius-panel: 10px;
+
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-numeric: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --focus-ring: 2px solid var(--accent);
+}
+
+/* Base layer */
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+a {
+  color: var(--accent);
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.25;
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+.num {
+  font-family: var(--font-numeric);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
