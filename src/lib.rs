@@ -12,6 +12,7 @@ pub mod mastery;
 pub mod queries;
 pub mod schema;
 pub mod store;
+pub mod study;
 pub mod time;
 
 pub use relate;
