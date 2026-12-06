@@ -9,7 +9,7 @@ use keystone::graph::{self, NewConcept, NewMaterial, count_reachable};
 use keystone::queries::{self, params, s};
 use keystone::relate::{Connection, Database, Value};
 use keystone::schema::{self, StoreConfig};
-use keystone::{Error, graph_walk};
+use keystone::{Error, grade, graph_walk};
 
 const NOW: &str = "2026-12-01T09:00:00Z";
 
@@ -677,39 +677,28 @@ fn answers_do_not_conflict_with_graph_changes() {
     // An answer bumps Meta.seq, not the graph clock, so it never forces a graph change to retry.
     let mut st = store();
     seed(&mut st);
-    queries::CREATE_QUESTION
-        .run_applied(
-            &mut st.conn,
-            params([
-                ("id", s("q1")),
-                ("concept_id", s("ratios")),
-                ("kind", s("numeric")),
-                ("prompt", s("p")),
-                ("key", s("k")),
-                ("choices", Value::Null),
-                ("now", s(NOW)),
-            ]),
-        )
-        .unwrap();
+    grade::create_question(
+        &mut st.conn,
+        &grade::NewQuestion {
+            id: "q1".into(),
+            concept_id: "ratios".into(),
+            prompt: "p".into(),
+            choices: vec![],
+            key: grade::Key::Numeric {
+                value: 3.0,
+                tolerance: 0.0,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
     let mut other = st._db.connect().unwrap();
     let mut attempts = 0;
     graph::change(&mut st.conn, |conn| {
         attempts += 1;
         if attempts == 1 {
-            queries::RECORD_ANSWER
-                .run_applied(
-                    &mut other,
-                    params([
-                        ("id", s("a1")),
-                        ("question_id", s("q1")),
-                        ("verbatim", s("3")),
-                        ("correct", Value::Bool(true)),
-                        ("grader", s("keystone")),
-                        ("answered_at", s(NOW)),
-                        ("day", s("2026-12-01")),
-                    ]),
-                )
-                .unwrap();
+            let a = grade::submit_answer(&mut other, "q1", "a1", "3", NOW).unwrap();
+            assert_eq!(a.correct, Some(true));
         }
         queries::CREATE_REQUIRES
             .run_applied(conn, params([("from", s("percent")), ("to", s("speed"))]))?;

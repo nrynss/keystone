@@ -12,7 +12,7 @@ use crate::time;
 use crate::{Error, Result};
 
 /// Version of the graph model in `docs/graph-model.md`, stored on the Meta node.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The embedding model, dimension and vector convention a store's vectors are made with.
 #[derive(Debug, Clone, PartialEq, Eq)]

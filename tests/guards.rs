@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use keystone::grade::{self, Choice, Key, Kind, NewQuestion, Submitted};
 use keystone::queries::{self, Params, Query, params, s, str_list};
 use keystone::relate::{Connection, Database, QueryResult, Value};
 use keystone::schema::{self, EmbeddingContract, StoreConfig};
@@ -52,47 +53,87 @@ impl Store {
     }
 
     fn requires(&mut self, from: &str, to: &str) -> bool {
-        !queries::CREATE_REQUIRES
+        match queries::CREATE_REQUIRES
             .run(&mut self.conn, params([("from", s(from)), ("to", s(to))]))
-            .unwrap()
-            .rows
-            .is_empty()
+        {
+            Ok(_) => true,
+            Err(Error::NotApplied { .. }) => false,
+            Err(e) => panic!("{e}"),
+        }
     }
 
-    fn question(&mut self, id: &str, concept: &str, kind: &str, key: &str) {
-        queries::CREATE_QUESTION
-            .run_applied(
-                &mut self.conn,
-                params([
-                    ("id", s(id)),
-                    ("concept_id", s(concept)),
-                    ("kind", s(kind)),
-                    ("prompt", s("prompt")),
-                    ("key", s(key)),
-                    ("choices", Value::Null),
-                    ("now", s(NOW)),
-                ]),
-            )
-            .unwrap();
+    /// A question of `kind` with a standard key: numeric 17 (exact), mcq options a and b with
+    /// key b, short_exact "key", free_text rubric "rubric".
+    fn question(&mut self, id: &str, concept: &str, kind: &str) {
+        let (choices, key) = match kind {
+            "numeric" => (
+                vec![],
+                Key::Numeric {
+                    value: 17.0,
+                    tolerance: 0.0,
+                },
+            ),
+            "mcq" => (
+                vec![
+                    Choice {
+                        id: "a".into(),
+                        text: "A".into(),
+                    },
+                    Choice {
+                        id: "b".into(),
+                        text: "B".into(),
+                    },
+                ],
+                Key::Mcq { choice: "b".into() },
+            ),
+            "short_exact" => (
+                vec![],
+                Key::ShortExact {
+                    accepted: vec!["key".into()],
+                    case_sensitive: false,
+                },
+            ),
+            "free_text" => (
+                vec![],
+                Key::FreeText {
+                    rubric: "rubric".into(),
+                },
+            ),
+            k => panic!("{k}"),
+        };
+        let q = NewQuestion {
+            id: id.into(),
+            concept_id: concept.into(),
+            prompt: "prompt".into(),
+            choices,
+            key,
+        };
+        grade::create_question(&mut self.conn, &q, NOW).unwrap();
     }
 
-    fn answer_params(&self, id: &str, question: &str, grader: &str, at: &str) -> Params {
+    /// Raw `submit_answer` parameters: a correct answer (17) to a numeric question.
+    fn answer_params(id: &str, question: &str, at: &str) -> Params {
         params([
             ("id", s(id)),
             ("question_id", s(question)),
-            ("verbatim", s("v")),
-            ("correct", Value::Bool(true)),
-            ("grader", s(grader)),
+            ("verbatim", s("17")),
             ("answered_at", s(at)),
-            ("day", s(&time::local_day(at, "UTC").unwrap())),
+            ("choice", Value::Null),
+            ("number", Value::Float(17.0)),
+            ("exact", Value::Null),
+            ("folded", Value::Null),
         ])
     }
 
-    fn answer(&mut self, id: &str, question: &str, grader: &str, at: &str) -> QueryResult {
-        let p = self.answer_params(id, question, grader, at);
-        queries::RECORD_ANSWER
-            .run_applied(&mut self.conn, p)
-            .unwrap()
+    /// Submits the correct answer to a question made by [`Store::question`].
+    fn answer(&mut self, id: &str, question: &str, at: &str) -> Submitted {
+        let verbatim = match grade::get_question(&mut self.conn, question).unwrap().kind {
+            Kind::Numeric => "17",
+            Kind::Mcq => "b",
+            Kind::ShortExact => "key",
+            Kind::FreeText => "free text",
+        };
+        grade::submit_answer(&mut self.conn, question, id, verbatim, at).unwrap()
     }
 
     fn change_params(id: &str, concept: &str, to: &str, evidence: &[&str]) -> Params {
@@ -213,27 +254,51 @@ fn prerequisites_of_a_dense_dag_are_polynomial() {
 // 3. Answer keys ------------------------------------------------------------------------------
 
 #[test]
-fn no_query_but_read_question_key_returns_an_answer_key() {
+fn no_query_but_the_key_queries_returns_an_answer_key() {
     let mut st = store();
     st.concept("k");
+    // Distinctive key values, so a scan of every returned value can spot them. (An mcq key is
+    // one of the option ids, which get_question returns as options, so the mcq key is covered
+    // by the query-text rule below, not by the value scan.)
     let keys = [
-        ("q-num", "numeric", "KEYVAL-num-17"),
-        ("q-mcq", "mcq", "KEYVAL-mcq-b"),
-        ("q-ft", "free_text", "KEYVAL-rubric-ft"),
+        (
+            "q-num",
+            Key::Numeric {
+                value: 1234.5678,
+                tolerance: 0.0042,
+            },
+        ),
+        (
+            "q-short",
+            Key::ShortExact {
+                accepted: vec!["KEYVAL-short".into()],
+                case_sensitive: true,
+            },
+        ),
+        (
+            "q-ft",
+            Key::FreeText {
+                rubric: "KEYVAL-rubric-ft".into(),
+            },
+        ),
     ];
-    for (id, kind, key) in keys {
-        st.question(id, "k", kind, key);
+    for (id, key) in &keys {
+        let q = NewQuestion {
+            id: (*id).into(),
+            concept_id: "k".into(),
+            prompt: "p".into(),
+            choices: vec![],
+            key: key.clone(),
+        };
+        grade::create_question(&mut st.conn, &q, NOW).unwrap();
     }
-    st.answer("a1", "q-num", "keystone", NOW);
-    st.answer("a2", "q-ft", "model", NOW);
+    st.question("q-mcq", "k", "mcq");
+    let a1 = grade::submit_answer(&mut st.conn, "q-num", "a1", "1234.568", NOW).unwrap();
+    assert_eq!(a1.correct, Some(true));
+    grade::submit_answer(&mut st.conn, "q-ft", "a2", "an answer", NOW).unwrap();
+    assert_eq!(a1.key, keys[0].1);
     st.concept("j");
     assert!(st.requires("k", "j"));
-    queries::LINK_CONCEPT_MATERIAL
-        .run(
-            &mut st.conn,
-            params([("concept_id", s("k")), ("material_id", s("m"))]),
-        )
-        .unwrap();
     queries::RECORD_MASTERY_CHANGE
         .run_applied(
             &mut st.conn,
@@ -243,92 +308,98 @@ fn no_query_but_read_question_key_returns_an_answer_key() {
 
     let leaks = |rows: &QueryResult| -> bool {
         let dump = format!("{:?}", rows.rows);
-        keys.iter().any(|(_, _, k)| dump.contains(k))
+        dump.contains("1234.5678")
+            || dump.contains("0.0042")
+            || dump.contains("KEYVAL-short")
+            || dump.contains("KEYVAL-rubric-ft")
     };
 
     // Negative control: the scanner does see a key returned as a whole node, a map or a list.
     for q in [
         "MATCH (:Question)-[:HAS_KEY]->(k) RETURN k",
         "MATCH (q:Question)-[:HAS_KEY]->(k) RETURN {q: q.id, k: k} AS m",
-        "MATCH (:Question)-[:HAS_KEY]->(k) RETURN collect(k.key) AS keys",
+        "MATCH (:Question)-[:HAS_KEY]->(k) RETURN collect(k.rubric) AS keys",
+        "MATCH (:Question)-[:HAS_KEY]->(k) RETURN collect(k.value) AS keys",
     ] {
         assert!(leaks(&st.conn.query(q).unwrap()), "scanner missed {q}");
     }
 
     let sample = |name: &str| -> Params {
         match name {
-            "read_concept" | "concept_history" | "prerequisite_layer" | "update_concept" => {
-                let mut p = params([("id", s("k")), ("name", s("k")), ("description", s("d"))]);
+            "read_concept" | "concept_history" | "prerequisite_layer" => {
+                let mut p = params([("id", s("k"))]);
                 p.insert("frontier".into(), str_list(["k"]));
                 p
             }
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
-            "get_question" | "read_question_key" => params([("id", s("q-num"))]),
-            n if n.starts_with("schema_") => Params::new(),
+            "questions_evidence" => params([("concept_id", s("k"))]),
             _ => Params::new(),
         }
     };
     let mut checked = 0;
     for q in queries::ALL {
-        // Only reads and the schema statements are run here; writes were run above and return
-        // ids only (checked below with the same scanner).
-        let reads = [
-            "read_concept",
-            "list_concepts",
-            "list_requires",
-            "prerequisite_layer",
-            "dependent_layer",
-            "list_dependents",
-            "audit_dependents",
-            "get_question",
-            "list_answers",
-            "concept_history",
-            "meta_read",
-        ];
-        if q.name == "read_question_key" {
-            let r = q.run(&mut st.conn, sample(q.name)).unwrap();
-            assert_eq!(col(&r, 0, "key"), &s("KEYVAL-num-17"));
-            assert!(leaks(&r));
+        if q.is_write() || q.name == "read_question_key" {
             continue;
         }
-        if reads.contains(&q.name) || q.name.starts_with("schema_") {
-            let r = q.run(&mut st.conn, sample(q.name)).unwrap();
+        let names: Vec<_> = if q.name == "get_question" {
+            vec!["q-num", "q-short", "q-ft", "q-mcq"]
+        } else {
+            vec![""]
+        };
+        for id in names {
+            let mut p = sample(q.name);
+            if !id.is_empty() {
+                p.insert("id".into(), s(id));
+            }
+            let r = q.run(&mut st.conn, p).unwrap();
             assert!(!leaks(&r), "{} returned an answer key", q.name);
-            checked += 1;
         }
+        checked += 1;
     }
-    assert!(checked >= 11);
+    assert!(checked >= 22, "{checked}");
 
-    // Every question listing is key-free, and the text of every query other than the two that
-    // write and read keys never mentions the key node.
+    // read_question_key returns a key only for a question that has been answered.
+    let key = |st: &mut Store, id: &str| {
+        queries::READ_QUESTION_KEY
+            .run(&mut st.conn, params([("id", s(id))]))
+            .unwrap()
+    };
+    let r = key(&mut st, "q-num");
+    assert_eq!(col(&r, 0, "key_value"), &Value::Float(1234.5678));
+    assert!(leaks(&r));
+    for unanswered in ["q-short", "q-mcq", "nope"] {
+        assert!(key(&mut st, unanswered).rows.is_empty(), "{unanswered}");
+    }
+
+    // Only the queries that write, grade or reveal a key mention the key node, and every write
+    // other than the answer queries returns ids and fields only, never a key column.
+    let key_queries = [
+        "questions_create_mcq",
+        "questions_create_numeric",
+        "questions_create_short_exact",
+        "questions_create_free_text",
+        "submit_answer",
+        "record_answer",
+        "read_question_key",
+    ];
     for q in queries::ALL {
         let mentions = q.code().contains("AnswerKey") || q.code().contains("HAS_KEY");
+        assert_eq!(mentions, key_queries.contains(&q.name), "{}", q.name);
+        let returns_key = q.code().contains(" AS key_");
         assert_eq!(
-            mentions,
-            ["create_question", "read_question_key"].contains(&q.name),
+            returns_key,
+            ["submit_answer", "record_answer", "read_question_key"].contains(&q.name),
             "{}",
             q.name
         );
     }
-    // Writes return ids only.
-    let r = queries::CREATE_QUESTION
-        .run_applied(
-            &mut st.conn,
-            params([
-                ("id", s("q-extra")),
-                ("concept_id", s("k")),
-                ("kind", s("numeric")),
-                ("prompt", s("p")),
-                ("key", s("KEYVAL-extra")),
-                ("choices", Value::Null),
-                ("now", s(NOW)),
-            ]),
-        )
-        .unwrap();
-    assert!(!format!("{:?}", r.rows).contains("KEYVAL"));
     // The Question node itself holds no key.
     assert_eq!(
-        st.count("MATCH (q:Question) WHERE q.key IS NOT NULL RETURN count(q)"),
+        st.count(
+            "MATCH (q:Question) WHERE q.key IS NOT NULL OR q.value IS NOT NULL \
+             OR q.rubric IS NOT NULL OR q.accepted IS NOT NULL OR q.choice IS NOT NULL \
+             RETURN count(q)"
+        ),
         0
     );
 }
@@ -339,12 +410,13 @@ fn no_query_but_read_question_key_returns_an_answer_key() {
 fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
     let mut st = store();
     st.concept("k");
-    st.question("q", "k", "numeric", "key");
-    st.answer("a1", "q", "keystone", NOW);
+    st.question("q", "k", "numeric");
+    st.question("q-ft", "k", "free_text");
+    st.answer("a1", "q", NOW);
 
     // Each write with its timestamp parameter.
     type Case = (Query, Params, &'static str);
-    let cases = |st: &Store| -> Vec<Case> {
+    let cases = || -> Vec<Case> {
         vec![
             (
                 queries::CREATE_CONCEPT,
@@ -367,21 +439,30 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
                 "now",
             ),
             (
-                queries::CREATE_QUESTION,
+                queries::QUESTIONS_CREATE_NUMERIC,
                 params([
                     ("id", s("q2")),
                     ("concept_id", s("k")),
-                    ("kind", s("numeric")),
                     ("prompt", s("p")),
-                    ("key", s("key")),
-                    ("choices", Value::Null),
+                    ("key_value", Value::Float(1.0)),
+                    ("key_tolerance", Value::Float(0.0)),
                     ("now", s(NOW)),
                 ]),
                 "now",
             ),
             (
+                queries::SUBMIT_ANSWER,
+                Store::answer_params("a2", "q", NOW),
+                "answered_at",
+            ),
+            (
                 queries::RECORD_ANSWER,
-                st.answer_params("a2", "q", "keystone", NOW),
+                params([
+                    ("id", s("a2")),
+                    ("question_id", s("q-ft")),
+                    ("verbatim", s("v")),
+                    ("answered_at", s(NOW)),
+                ]),
                 "answered_at",
             ),
             (
@@ -406,10 +487,19 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
         s("2026-12-01T09:00:00+00:00"),
         s("2026-12-01T14:30:00+05:30"),
         s("2026-12-01T09:00:00z"),
+        // Forms Relate would accept or store differently (finding 4).
+        s("2026-12-01T09:00Z"),
+        s("2016-12-31T23:59:60Z"),
+        s("2026-12-01 09:00:00Z"),
+        s("2026-12-01t09:00:00Z"),
+        s("20261201T090000Z"),
+        s("2026-12-01T09:00:00.1234567891Z"),
+        s("+2026-12-01T09:00:00Z"),
+        s("2026-02-29T09:00:00Z"),
         s("garbage"),
         Value::Int(5),
     ];
-    for (q, p, field) in cases(&st) {
+    for (q, p, field) in cases() {
         for bad in &bad_values {
             // cooldown_until may be null (it means "no cooldown").
             if field == "cooldown_until" && *bad == Value::Null {
@@ -435,12 +525,12 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
     // Nothing was written by any of the refused calls.
     assert_eq!(st.count("MATCH (c:Concept) RETURN count(c)"), 1);
     assert_eq!(st.count("MATCH (m:Material) RETURN count(m)"), 0);
-    assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 1);
+    assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 2);
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 1);
     assert_eq!(st.count("MATCH (m:MasteryChange) RETURN count(m)"), 0);
 
     // The Cypher guard holds on its own: bypass the Rust check and pass null straight to Relate.
-    for (q, p, field) in cases(&st) {
+    for (q, p, field) in cases() {
         let mut p = p;
         if field == "cooldown_until" {
             continue;
@@ -451,7 +541,7 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
     }
     assert_eq!(st.count("MATCH (c:Concept) RETURN count(c)"), 1);
     assert_eq!(st.count("MATCH (m:Material) RETURN count(m)"), 0);
-    assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 1);
+    assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 2);
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 1);
     assert_eq!(st.count("MATCH (m:MasteryChange) RETURN count(m)"), 0);
     // meta_init guards its $now too (checked directly: the Meta node exists, so a null now
@@ -482,9 +572,9 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
 fn utc_timestamps_with_z_are_accepted_and_stored_as_given() {
     let mut st = store();
     st.concept("k");
-    st.question("q", "k", "numeric", "key");
-    let r = st.answer("a1", "q", "keystone", "2026-12-01T09:00:00.250Z");
-    assert_eq!(col(&r, 0, "day"), &s("2026-12-01"));
+    st.question("q", "k", "numeric");
+    let r = st.answer("a1", "q", "2026-12-01T09:00:00.250Z");
+    assert_eq!(r.day, "2026-12-01");
     let r = queries::LIST_ANSWERS
         .run(&mut st.conn, Params::new())
         .unwrap();
@@ -492,37 +582,136 @@ fn utc_timestamps_with_z_are_accepted_and_stored_as_given() {
     assert!(at.contains("2026-12-01T09:00:00.25"), "{at}");
 }
 
+/// Finding 3: `Answer.day` was a caller-supplied `$day`, not tied to `$answered_at` (an answer at
+/// 2026-12-01T09:00Z with day 1999-01-01 was stored as is). Now the answer queries compute it from
+/// `$answered_at` and `Meta.timezone`, and a `$day` passed in is ignored.
 #[test]
-fn bad_day_is_rejected() {
-    let mut st = store();
+fn answer_day_is_computed_from_answered_at_and_the_store_timezone() {
+    let mut st = store_with(&StoreConfig {
+        timezone: "Asia/Kolkata".into(),
+        ..Default::default()
+    });
     st.concept("k");
-    st.question("q", "k", "numeric", "key");
-    for bad in [
-        Value::Null,
-        s("2026-12-1"),
-        s("2026-13-01"),
-        s("12/01/2026"),
-        s("2026-12-01T00:00:00Z"),
-    ] {
-        let mut p = st.answer_params("a1", "q", "keystone", NOW);
-        p.insert("day".into(), bad.clone());
-        assert!(
-            matches!(
-                queries::RECORD_ANSWER.run(&mut st.conn, p).unwrap_err(),
-                Error::BadDay { .. }
-            ),
-            "{bad:?}"
-        );
+    st.question("q", "k", "numeric");
+    st.question("q-ft", "k", "free_text");
+    for q in [queries::SUBMIT_ANSWER, queries::RECORD_ANSWER] {
+        assert!(!q.uses_param("day"), "{} takes a day", q.name);
     }
-    // Null day is refused by the Cypher guard as well.
-    let mut p = st.answer_params("a1", "q", "keystone", NOW);
-    p.insert("day".into(), Value::Null);
-    assert!(
-        st.conn
-            .query_with_params(queries::RECORD_ANSWER.text, p)
-            .unwrap()
-            .rows
-            .is_empty()
+    let mut p = Store::answer_params("a1", "q", "2026-12-01T09:00:00Z");
+    p.insert("day".into(), s("1999-01-01"));
+    let r = queries::SUBMIT_ANSWER.run(&mut st.conn, p).unwrap();
+    assert_eq!(col(&r, 0, "day"), &s("2026-12-01"));
+    let p = params([
+        ("id", s("a2")),
+        ("question_id", s("q-ft")),
+        ("verbatim", s("v")),
+        ("answered_at", s("2026-12-01T18:45:00Z")),
+        ("day", s("1999-01-01")),
+    ]);
+    let r = queries::RECORD_ANSWER.run(&mut st.conn, p).unwrap();
+    assert_eq!(col(&r, 0, "day"), &s("2026-12-02"));
+    assert_eq!(
+        st.count("MATCH (a:Answer) WHERE a.day = '1999-01-01' RETURN count(a)"),
+        0
+    );
+
+    // The day Relate computes is the day jiff computes (time::local_day), across midnight, the
+    // new year and DST changes, in zones ahead of and behind UTC, with :45 offsets.
+    let cases = [
+        ("Asia/Kolkata", "2026-12-01T18:29:59Z"),
+        ("Asia/Kolkata", "2026-12-01T18:30:00Z"),
+        ("Asia/Kolkata", "2026-12-31T20:00:00Z"),
+        ("America/New_York", "2026-12-01T04:59:59Z"),
+        ("America/New_York", "2026-12-01T05:00:00Z"),
+        ("America/New_York", "2026-07-01T03:59:59Z"),
+        ("America/New_York", "2026-07-01T04:00:00Z"),
+        ("America/New_York", "2026-03-08T06:59:59Z"),
+        ("America/New_York", "2026-11-01T05:30:00Z"),
+        ("Pacific/Chatham", "2026-12-01T10:14:59Z"),
+        ("Pacific/Chatham", "2026-12-01T10:15:00Z"),
+        ("Pacific/Kiritimati", "2026-12-01T09:59:59Z"),
+        ("Pacific/Kiritimati", "2026-12-01T10:00:00Z"),
+        ("Pacific/Pago_Pago", "2026-12-01T10:59:59Z"),
+        ("Pacific/Pago_Pago", "2026-12-01T11:00:00Z"),
+        ("UTC", "2026-12-01T23:59:59.999999999Z"),
+    ];
+    for tz in [
+        "Asia/Kolkata",
+        "America/New_York",
+        "Pacific/Chatham",
+        "Pacific/Kiritimati",
+        "Pacific/Pago_Pago",
+        "UTC",
+    ] {
+        let mut st = store_with(&StoreConfig {
+            timezone: tz.into(),
+            ..Default::default()
+        });
+        st.concept("k");
+        st.question("q", "k", "numeric");
+        for (i, (_, at)) in cases.iter().filter(|(z, _)| *z == tz).enumerate() {
+            let a = st.answer(&format!("a{i}"), "q", at);
+            assert_eq!(a.day, time::local_day(at, tz).unwrap(), "{tz} {at}");
+        }
+    }
+}
+
+/// Finding 4: `check_utc` accepted `T09:00Z` and a leap second, and a space passed Rust but failed
+/// in Relate. Only `YYYY-MM-DDTHH:MM:SS[.f{1,9}]Z` passes now.
+#[test]
+fn check_utc_accepts_only_the_stored_form() {
+    let ok = |v: &str| time::check_utc("t", Some(&s(v))).is_ok();
+    for good in [
+        "2026-12-01T09:00:00Z",
+        "2026-12-01T09:00:00.1Z",
+        "2026-12-01T09:00:00.250Z",
+        "2026-12-01T09:00:00.123456789Z",
+        "2024-02-29T23:59:59Z",
+        "0001-01-01T00:00:00Z",
+    ] {
+        assert!(ok(good), "{good}");
+    }
+    for bad in [
+        "2026-12-01T09:00Z",
+        "2026-12-01T09Z",
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T23:59:60.5Z",
+        "2026-12-01 09:00:00Z",
+        "2026-12-01t09:00:00Z",
+        "2026-12-01T09:00:00z",
+        "20261201T090000Z",
+        "2026-12-01T09:00:00.Z",
+        "2026-12-01T09:00:00.1234567891Z",
+        "2026-12-01T09:00:00,5Z",
+        "+2026-12-01T09:00:00Z",
+        "12026-12-01T09:00:00Z",
+        "2026-02-29T09:00:00Z",
+        "2026-12-01T24:00:00Z",
+        "2026-12-01T09:60:00Z",
+        "2026-12-01T09:00:00+00:00",
+        "2026-12-01T09:00:00Z ",
+        " 2026-12-01T09:00:00Z",
+        "2026-12-01T09:00:00ZZ",
+        "2026-12-01T09:00:00",
+        "",
+        "Z",
+        "2026-12-01T09:00:0ÄZ",
+    ] {
+        assert!(!ok(bad), "{bad}");
+    }
+    // local_day refuses a leap second rather than reading it as :59 (jiff) and storing :60
+    // (Relate), which would put the same instant on two different days in a zone at midnight.
+    assert!(matches!(
+        time::local_day("2016-12-31T23:59:60Z", "UTC"),
+        Err(Error::BadTimestamp { .. })
+    ));
+    assert!(matches!(
+        time::local_day("2016-12-31T23:59:60Z", "Asia/Kolkata"),
+        Err(Error::BadTimestamp { .. })
+    ));
+    assert_eq!(
+        time::local_day("2016-12-31T23:59:59.999999999Z", "UTC").unwrap(),
+        "2016-12-31"
     );
 }
 
@@ -573,13 +762,9 @@ fn local_day_crosses_midnight_in_the_students_timezone() {
     });
     assert_eq!(schema::meta(&mut st.conn).unwrap().timezone, "Asia/Kolkata");
     st.concept("k");
-    st.question("q", "k", "numeric", "key");
-    let at = "2026-12-01T18:45:00Z";
-    let tz = schema::meta(&mut st.conn).unwrap().timezone;
-    let mut p = st.answer_params("a1", "q", "keystone", at);
-    p.insert("day".into(), s(&time::local_day(at, &tz).unwrap()));
-    let r = queries::RECORD_ANSWER.run_applied(&mut st.conn, p).unwrap();
-    assert_eq!(col(&r, 0, "day"), &s("2026-12-02"));
+    st.question("q", "k", "numeric");
+    let r = st.answer("a1", "q", "2026-12-01T18:45:00Z");
+    assert_eq!(r.day, "2026-12-02");
 }
 
 // 5/6. Concept fields and update_concept ------------------------------------------------------
@@ -646,13 +831,10 @@ fn update_concept_corrects_name_and_description_only() {
             ("description", Value::Null),
         ]),
     ] {
-        assert!(
-            queries::UPDATE_CONCEPT
-                .run(&mut st.conn, p.clone())
-                .unwrap()
-                .rows
-                .is_empty()
-        );
+        assert!(matches!(
+            queries::UPDATE_CONCEPT.run(&mut st.conn, p.clone()),
+            Err(Error::NotApplied { .. })
+        ));
         assert!(matches!(
             queries::UPDATE_CONCEPT.run_applied(&mut st.conn, p),
             Err(Error::NotApplied {
@@ -669,57 +851,91 @@ fn update_concept_corrects_name_and_description_only() {
 // 7. Guards -----------------------------------------------------------------------------------
 
 #[test]
-fn record_answer_guards() {
+fn answer_guards() {
     let mut st = store();
     st.concept("k");
-    st.question("q-num", "k", "numeric", "key");
-    st.question("q-ft", "k", "free_text", "rubric");
+    st.question("q-num", "k", "numeric");
+    st.question("q-ft", "k", "free_text");
 
-    // question_kind is read from the Question, even if a caller passes another one.
-    let mut p = st.answer_params("a1", "q-num", "keystone", NOW);
+    // question_kind and grader are set by the query, whatever a caller passes.
+    let mut p = Store::answer_params("a1", "q-num", NOW);
     p.insert("question_kind".into(), s("free_text"));
-    let r = queries::RECORD_ANSWER.run_applied(&mut st.conn, p).unwrap();
+    p.insert("grader".into(), s("model"));
+    p.insert("correct".into(), Value::Bool(false));
+    let r = queries::SUBMIT_ANSWER.run(&mut st.conn, p).unwrap();
     assert_eq!(col(&r, 0, "question_kind"), &s("numeric"));
-    let r = st.answer("a2", "q-ft", "model", NOW);
+    assert_eq!(col(&r, 0, "grader"), &s("keystone"));
+    assert_eq!(col(&r, 0, "correct"), &Value::Bool(true));
+    let ft = |id: &str, q: &str| {
+        params([
+            ("id", s(id)),
+            ("question_id", s(q)),
+            ("verbatim", s("v")),
+            ("answered_at", s(NOW)),
+            ("grader", s("keystone")),
+            ("correct", Value::Bool(true)),
+        ])
+    };
+    let r = queries::RECORD_ANSWER
+        .run(&mut st.conn, ft("a2", "q-ft"))
+        .unwrap();
     assert_eq!(col(&r, 0, "question_kind"), &s("free_text"));
+    assert_eq!(col(&r, 0, "grader"), &s("model"));
+    assert_eq!(col(&r, 0, "correct"), &Value::Null);
 
+    // Refused, and nothing written: record_answer on a question Keystone grades or an unknown
+    // one; submit_answer on free text, an unknown question, or without a parsed answer.
+    let mut no_number = Store::answer_params("a5", "q-num", NOW);
+    no_number.insert("number".into(), Value::Null);
+    let mut nan = Store::answer_params("a6", "q-num", NOW);
+    nan.insert("number".into(), Value::Float(f64::NAN));
+    let mut inf = Store::answer_params("a7", "q-num", NOW);
+    inf.insert("number".into(), Value::Float(f64::INFINITY));
+    let mut no_verbatim = Store::answer_params("a8", "q-num", NOW);
+    no_verbatim.insert("verbatim".into(), Value::Null);
     let refused = [
-        ("a3", "q-ft", "keystone"),
-        ("a4", "q-num", "student"),
-        ("a5", "q-num", "Keystone"),
-        ("a6", "q-num", ""),
-        ("a7", "missing", "keystone"),
+        (queries::RECORD_ANSWER, ft("a3", "q-num")),
+        (queries::RECORD_ANSWER, ft("a4", "missing")),
+        (
+            queries::SUBMIT_ANSWER,
+            Store::answer_params("a4", "q-ft", NOW),
+        ),
+        (
+            queries::SUBMIT_ANSWER,
+            Store::answer_params("a4", "missing", NOW),
+        ),
+        (queries::SUBMIT_ANSWER, no_number),
+        (queries::SUBMIT_ANSWER, nan),
+        (queries::SUBMIT_ANSWER, inf),
+        (queries::SUBMIT_ANSWER, no_verbatim),
     ];
-    for (id, q, grader) in refused {
-        let p = st.answer_params(id, q, grader, NOW);
+    for (q, p) in refused {
+        let err = q.run(&mut st.conn, p.clone()).unwrap_err();
         assert!(
-            queries::RECORD_ANSWER
-                .run(&mut st.conn, p.clone())
+            matches!(&err, Error::NotApplied { query } if *query == q.name),
+            "{} {p:?}: {err}",
+            q.name
+        );
+        // The Cypher guard on its own, bypassing Rust.
+        assert!(
+            st.conn
+                .query_with_params(q.text, p)
                 .unwrap()
                 .rows
-                .is_empty(),
-            "{id}"
+                .is_empty()
         );
-        assert!(matches!(
-            queries::RECORD_ANSWER.run_applied(&mut st.conn, p),
-            Err(Error::NotApplied {
-                query: "record_answer"
-            })
-        ));
     }
-    let mut p = st.answer_params("a8", "q-num", "keystone", NOW);
-    p.insert("grader".into(), Value::Null);
-    assert!(
-        queries::RECORD_ANSWER
-            .run(&mut st.conn, p)
-            .unwrap()
-            .rows
-            .is_empty()
-    );
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 2);
+    // Finding 3: a Keystone-graded answer always carries a result.
+    assert_eq!(
+        st.count(
+            "MATCH (a:Answer) WHERE a.grader = 'keystone' AND a.correct IS NULL RETURN count(a)"
+        ),
+        0
+    );
     // A refused write does not consume a sequence number.
-    let r = st.answer("a9", "q-num", "keystone", NOW);
-    assert_eq!(col(&r, 0, "seq"), &Value::Int(3));
+    let r = st.answer("a9", "q-num", NOW);
+    assert_eq!(r.seq, 3);
 }
 
 #[test]
@@ -728,10 +944,10 @@ fn record_mastery_change_guards() {
     for c in ["k", "other"] {
         st.concept(c);
     }
-    st.question("q-k", "k", "numeric", "key");
-    st.question("q-o", "other", "numeric", "key");
-    st.answer("a-k", "q-k", "keystone", NOW);
-    st.answer("a-o", "q-o", "keystone", NOW);
+    st.question("q-k", "k", "numeric");
+    st.question("q-o", "other", "numeric");
+    st.answer("a-k", "q-k", NOW);
+    st.answer("a-o", "q-o", NOW);
 
     // Only answers to questions that TEST this concept are linked, and the count is returned.
     let r = queries::RECORD_MASTERY_CHANGE
@@ -776,13 +992,10 @@ fn record_mastery_change_guards() {
         null_score,
         null_spread,
     ] {
-        assert!(
-            queries::RECORD_MASTERY_CHANGE
-                .run(&mut st.conn, p.clone())
-                .unwrap()
-                .rows
-                .is_empty()
-        );
+        assert!(matches!(
+            queries::RECORD_MASTERY_CHANGE.run(&mut st.conn, p.clone()),
+            Err(Error::NotApplied { .. })
+        ));
         assert!(matches!(
             queries::RECORD_MASTERY_CHANGE.run_applied(&mut st.conn, p),
             Err(Error::NotApplied {
@@ -806,24 +1019,24 @@ fn schema_version_mismatch_is_refused() {
     let config = StoreConfig::default();
     {
         let (db, meta) = schema::open(&path, &config).unwrap();
-        assert_eq!(meta.schema_version, 3);
-        assert_eq!(schema::SCHEMA_VERSION, 3);
+        assert_eq!(meta.schema_version, 4);
+        assert_eq!(schema::SCHEMA_VERSION, 4);
         db.connect()
             .unwrap()
-            .query("MATCH (m:Meta) SET m.schema_version = 4")
+            .query("MATCH (m:Meta) SET m.schema_version = 5")
             .unwrap();
     }
     for _ in 0..2 {
         assert!(matches!(
             schema::open(&path, &config),
             Err(Error::SchemaVersion {
-                stored: 4,
-                supported: 3
+                stored: 5,
+                supported: 4
             })
         ));
         assert!(matches!(
             schema::open_read_only(&path),
-            Err(Error::SchemaVersion { stored: 4, .. })
+            Err(Error::SchemaVersion { stored: 5, .. })
         ));
     }
     // Nothing was applied on the refused open: the store was not touched.
@@ -834,16 +1047,16 @@ fn schema_version_mismatch_is_refused() {
             c.query("MATCH (m:Meta) RETURN m.schema_version")
                 .unwrap()
                 .rows,
-            vec![vec![Value::Int(4)]]
+            vec![vec![Value::Int(5)]]
         );
-        c.query("MATCH (m:Meta) SET m.schema_version = 2").unwrap();
+        c.query("MATCH (m:Meta) SET m.schema_version = 3").unwrap();
     }
     // An older store has no migration either.
     assert!(matches!(
         schema::open(&path, &config),
         Err(Error::SchemaVersion {
-            stored: 2,
-            supported: 3
+            stored: 3,
+            supported: 4
         })
     ));
 }
@@ -889,10 +1102,10 @@ fn history_is_ordered_by_seq_not_timestamp() {
             db,
         };
         st.concept("k");
-        st.question("q", "k", "numeric", "key");
+        st.question("q", "k", "numeric");
         // Same timestamp for every answer; ids sort the opposite way to insertion order.
         for id in ["z", "y", "x"] {
-            st.answer(id, "q", "keystone", NOW);
+            st.answer(id, "q", NOW);
         }
         let r = queries::RECORD_MASTERY_CHANGE
             .run_applied(&mut st.conn, Store::change_params("m-b", "k", "seen", &[]))
@@ -913,8 +1126,8 @@ fn history_is_ordered_by_seq_not_timestamp() {
         conn: db.connect().unwrap(),
         db,
     };
-    let r = st.answer("w", "q", "keystone", NOW);
-    assert_eq!(col(&r, 0, "seq"), &Value::Int(6));
+    let r = st.answer("w", "q", NOW);
+    assert_eq!(r.seq, 6);
 
     let r = queries::LIST_ANSWERS
         .run(&mut st.conn, Params::new())
@@ -966,4 +1179,185 @@ fn embedding_contract_includes_metric_and_normalisation() {
             Err(Error::EmbeddingMismatch { .. })
         ));
     }
+}
+
+// 11. Review findings carried over to T2.1 ----------------------------------------------------
+// (Findings 3 and 4: answer_day_is_computed_from_answered_at_and_the_store_timezone,
+// answer_guards and check_utc_accepts_only_the_stored_form, above.)
+
+/// Finding 1: `Query::run` returned `Ok` with no rows when a guard refused a write (an answer to
+/// an unknown question was "recorded" with `Ok(rows = 0)`). Every write now raises
+/// `Error::NotApplied` from `run` itself.
+#[test]
+fn guarded_writes_never_refuse_silently() {
+    let mut st = store();
+    st.concept("k");
+    st.question("q-ft", "k", "free_text");
+    let unknown = params([
+        ("id", s("a1")),
+        ("question_id", s("missing")),
+        ("verbatim", s("v")),
+        ("answered_at", s(NOW)),
+    ]);
+    assert!(matches!(
+        queries::RECORD_ANSWER.run(&mut st.conn, unknown.clone()),
+        Err(Error::NotApplied {
+            query: "record_answer"
+        })
+    ));
+    // By name too.
+    assert!(matches!(
+        queries::run(&mut st.conn, "record_answer", unknown),
+        Err(Error::NotApplied { .. })
+    ));
+    assert!(matches!(
+        queries::SUBMIT_ANSWER.run(&mut st.conn, Store::answer_params("a1", "missing", NOW)),
+        Err(Error::NotApplied {
+            query: "submit_answer"
+        })
+    ));
+    assert!(matches!(
+        queries::UPDATE_CONCEPT.run(
+            &mut st.conn,
+            params([("id", s("nope")), ("name", s("n")), ("description", s("d"))])
+        ),
+        Err(Error::NotApplied { .. })
+    ));
+    assert!(matches!(
+        queries::RECORD_MASTERY_CHANGE
+            .run(&mut st.conn, Store::change_params("m", "nope", "seen", &[])),
+        Err(Error::NotApplied { .. })
+    ));
+    assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 0);
+
+    // Reads still return their empty results.
+    let r = queries::GET_QUESTION
+        .run(&mut st.conn, params([("id", s("missing"))]))
+        .unwrap();
+    assert!(r.rows.is_empty());
+
+    // The classifier: exactly these registered queries are writes. A new write is a write
+    // automatically; this list only pins the classifier.
+    let writes: Vec<_> = queries::ALL
+        .iter()
+        .filter(|q| q.is_write())
+        .map(|q| q.name)
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "meta_init",
+            "graph_clock_init",
+            "bump_graph_clock",
+            "create_concept",
+            "update_concept",
+            "create_requires",
+            "delete_requires",
+            "set_dependents",
+            "create_material",
+            "link_concept_material",
+            "questions_create_mcq",
+            "questions_create_numeric",
+            "questions_create_short_exact",
+            "questions_create_free_text",
+            "submit_answer",
+            "record_answer",
+            "questions_grade_free_text",
+            "record_mastery_change",
+        ]
+    );
+    let q = |text: &'static str| Query { name: "t", text };
+    assert!(!q("MATCH (n) WHERE n.set = 'CREATE' RETURN n.merge AS m").is_write());
+    assert!(!q("MATCH (n:SET) RETURN $create // CREATE (x)").is_write());
+    assert!(q("match (n) set n.x = 1 return n").is_write());
+    assert!(q("MATCH (n) DETACH DELETE n RETURN count(*)").is_write());
+    assert!(q("MATCH (n) REMOVE n.x RETURN n").is_write());
+    assert!(!q("CREATE CONSTRAINT c IF NOT EXISTS FOR (n:N) REQUIRE n.id IS UNIQUE").is_write());
+    assert!(!q("CREATE VECTOR INDEX v IF NOT EXISTS FOR (n:N) ON n.e").is_write());
+}
+
+/// Finding 2: Rust checked time parameters only by name (`now`, `at`, `answered_at`,
+/// `cooldown_until`, `day`), so a query that passed `datetime($when)` went unchecked. Every
+/// parameter passed to `datetime(...)` or `date(...)` must be on a checked list, and
+/// `check_time_params` now checks such a parameter whatever its name.
+#[test]
+fn every_temporal_parameter_is_checked() {
+    // An independent scan of the query text (not Query::temporal_params).
+    let scan = |code: &str| -> Vec<String> {
+        let mut found = Vec::new();
+        for func in ["datetime", "date"] {
+            let mut from = 0;
+            while let Some(i) = code[from..].find(func).map(|i| i + from) {
+                from = i + func.len();
+                let prev_ok = !code[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+                let arg = code[from..].trim_start();
+                if let (true, Some(arg)) = (prev_ok, arg.strip_prefix('('))
+                    && let Some(p) = arg.trim_start().strip_prefix('$')
+                {
+                    found.push(
+                        p.chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect(),
+                    );
+                }
+            }
+        }
+        found
+    };
+    let checked: Vec<&str> = queries::REQUIRED_TIME_PARAMS
+        .iter()
+        .chain(queries::OPTIONAL_TIME_PARAMS)
+        .chain(queries::DAY_PARAMS)
+        .copied()
+        .collect();
+    let mut seen = 0;
+    for q in queries::ALL {
+        let mut names = scan(&q.code());
+        for name in &names {
+            assert!(
+                checked.contains(&name.as_str()),
+                "{}: `${name}` is passed to a temporal function but is not on a checked list",
+                q.name
+            );
+        }
+        let mut found: Vec<_> = q.temporal_params().into_iter().map(|(_, n)| n).collect();
+        found.sort();
+        found.dedup();
+        names.sort();
+        names.dedup();
+        assert_eq!(found, names, "{}", q.name);
+        seen += names.len();
+    }
+    assert!(seen >= 12, "{seen}");
+
+    // A query with an unlisted name is still checked before it reaches Relate.
+    let mut st = store();
+    let q = Query {
+        name: "t",
+        text: "RETURN datetime( $when ) AS t, date($on) AS d",
+    };
+    assert_eq!(
+        q.temporal_params(),
+        vec![("datetime", "when".to_string()), ("date", "on".to_string())]
+    );
+    for (when, on, param) in [
+        ("2026-12-01T09:00Z", "2026-12-01", "when"),
+        ("2026-12-01T09:00:00Z", "2026-12-1", "on"),
+    ] {
+        let err = q
+            .run(&mut st.conn, params([("when", s(when)), ("on", s(on))]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::BadTimestamp { param: p, .. } | Error::BadDay { param: p, .. } if p == param),
+            "{err}"
+        );
+    }
+    q.run(
+        &mut st.conn,
+        params([("when", s("2026-12-01T09:00:00Z")), ("on", s("2026-12-01"))]),
+    )
+    .unwrap();
 }
