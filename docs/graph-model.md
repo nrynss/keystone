@@ -13,7 +13,7 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
 | Label | Properties | Notes |
 |---|---|---|
 | `Meta` | `key` (`'keystone'`), `schema_version`, `embedding_model`, `embedding_dim`, `embedding_metric`, `embedding_normalized`, `timezone`, `seq`, `created_at` | One per store. The embedding contract (model, dimension, metric `'cosine'`, normalised `true`) and the student's IANA `timezone` (default `'UTC'`) are written when the store is created and never changed; `Meta::check_embedding` refuses a different contract. `seq` is the counter behind `Answer.seq` and `MasteryChange.seq` |
-| `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. The three timestamps are null until the ladder sets them (T2.2, T2.3) |
+| `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3) |
 | `Question` | `id`, `kind`, `prompt`, `choices`, `created_at` | `kind` is `mcq`, `numeric`, `short_exact` (graded by Keystone) or `free_text` (model-graded). It holds no key |
 | `AnswerKey` | `key`, `created_at` | The answer key (or free-text rubric) of one question, fixed at creation. Reached only through `HAS_KEY`, and only `read_question_key` follows it |
 | `Answer` | `id`, `verbatim`, `correct`, `grader`, `question_kind`, `answered_at`, `day`, `seq` | `verbatim` is the student's answer as given. `grader` is `keystone` or `model`, and `keystone` is refused on a `free_text` question; `correct` may be null for ungraded free text. `question_kind` is copied from the question when the answer is recorded. `answered_at` is event time (UTC); `day` is the student's local date (see Time) |
@@ -48,7 +48,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 
 | Pattern | Meaning |
 |---|---|
-| `(:Concept)-[:REQUIRES]->(:Concept)` | The target is a prerequisite of the source. `create_requires` refuses self-loops and cycles of any length |
+| `(:Concept)-[:REQUIRES]->(:Concept)` | The target is a prerequisite of the source. `create_requires` refuses self-loops and cycles of any length; `delete_requires` removes one. Written through `graph` (see Concept-graph writes) so `dependents` stays current |
 | `(:Question)-[:TESTS]->(:Concept)` | The question is evidence for that concept |
 | `(:Question)-[:HAS_KEY]->(:AnswerKey)` | The question's key. No query other than `create_question` and `read_question_key` mentions it, and a test runs every read and checks no returned value holds a key |
 | `(:Answer)-[:ANSWERS]->(:Question)` | An answer to that question |
@@ -84,11 +84,16 @@ from the Meta node's `embedding_dim`.
   DAG where every concept requires every concept in the next layer, and a depth cap only hides the
   cost by silently dropping everything deeper. `prerequisite_layer` returns the direct
   prerequisites of a list of ids (`$frontier`); Rust keeps a visited set, so each concept is
-  expanded once, the cost is polynomial in the reachable subgraph and there is no depth limit. **T1.2's dependents recompute must use the
-  same approach**: a layer query that follows `REQUIRES` the other way, run through
-  `graph_walk::walk`, not a variable-length pattern.
+  expanded once, the cost is polynomial in the reachable subgraph and there is no depth limit.
+  `dependent_layer` is the same query the other way (`graph_walk::concept_dependents`: what rests
+  on a concept).
+- **Layer queries seek the `Concept.id` index**: `UNWIND $frontier AS fid MATCH (c:Concept {id: fid})-[:REQUIRES]->...`.
+  The T1.1 form, `MATCH (c)-[:REQUIRES]->(p) WHERE c.id IN $frontier`, planned as an `Expand`
+  over every `REQUIRES` edge with a filter (EXPLAIN shows no index), so each layer cost
+  O(concepts); the UNWIND form plans as `NodeByLabelSeek RANGE INDEX c:Concept(id)` per id, so a
+  layer costs O(frontier). See Dependents for the numbers.
 - `dependents` is stored on each concept and recomputed when the concept graph changes, not on every
-  answer.
+  answer (see Dependents).
 - Writes that create nodes by id use `MERGE … ON CREATE SET` where a retry from the chat should be
   harmless (`create_concept`, `create_material`, `create_requires`, `link_concept_material`), and
   `CREATE` where a repeat is a bug (`create_question`, `record_answer`, `record_mastery_change`),
@@ -102,8 +107,91 @@ from the Meta node's `embedding_dim`.
   the six statuses, and null time or ladder fields, and it returns `linked`, the number of
   evidence answers linked (only those that answer a question testing that concept); `update_concept`
   refuses an unknown id and null fields; `create_requires` refuses missing concepts, self-loops and
-  cycles; all writes that take a time refuse null.
+  cycles; `delete_requires` returns no row when the edge is not there; `set_dependents` returns
+  how many concepts it updated and `graph` refuses (and rolls back) unless that is all of them;
+  all writes that take a time refuse null.
 - Answer keys never leave through a read: see `AnswerKey` above.
+
+## Concept-graph writes
+
+`src/graph.rs` is the write path for concepts and prerequisites. Every call is one Relate
+transaction (`Connection::begin` / `commit`; `graph::atomically`) holding the change **and** the
+dependents recompute, so a refusal or a failure anywhere (a guard, a statement, the recompute's own
+write) rolls everything back: no half-added batch, no stale `dependents`. Reads inside the
+transaction see its uncommitted writes, which is what lets the recompute count the new edges. If
+the caller already has a transaction open, the call joins it and the caller commits.
+
+| Call | Does |
+|---|---|
+| `add_concepts(conn, materials, concepts, now)` | Creates the materials, the concepts, their `FROM_MATERIAL` links and their `REQUIRES` edges (prerequisites may be in the same call or already stored), then recomputes. Idempotent: existing concepts, materials and edges are kept |
+| `add_requires(conn, from, to)` | One edge, then recompute |
+| `remove_requires(conn, from, to)` | Deletes one edge, then recomputes; `false` (and nothing written) when there was no such edge |
+| `change(conn, f)` | Any other concept-graph change `f`, then recompute, atomically |
+| `recompute_dependents(conn)` | The recompute on its own, inside the caller's transaction |
+
+A refused edge is a typed error, worked out after `create_requires` returns no row:
+`Error::UnknownConcept(id)`, `Error::SelfRequires(id)` or `Error::Cycle { from, to }`; an unknown
+material is `Error::UnknownMaterial(id)`. `update_concept` changes only name and description, so it
+never needs a recompute.
+
+## Dependents
+
+`Concept.dependents` is the number of distinct concepts that transitively require a concept: the
+"holds up 6 concepts" of a load-bearing warning, and the node size on the dashboard.
+
+**How it is computed.** `recompute_dependents` reads every concept's id and stored count
+(`list_dependents`) and every edge (`list_requires`), counts in Rust, and writes back only the
+counts that changed, in one `set_dependents` statement (`UNWIND $rows ... SET`). The count is
+bitset dynamic programming over a topological order (`graph::count_reachable`): a concept's
+dependents are the union of its direct dependents and theirs, one OR of n/64 words per edge.
+Nothing enumerates paths, so the dense diamond costs no more than a chain.
+
+**Whole store, every change.** Only the changed edge's target and its prerequisites can change
+count, so recomputing just those looks cheaper, but counting them still needs every concept above
+them, and the prerequisite and dependents walks to find both sets cost one query per layer. A
+one-off experiment compared the two (affected only: prerequisite walk from the edge's target,
+dependents walk from that set, the same count and write; release build, one run on a machine
+shared with another build, so ±30%). Per change, including the edge write, for three edges (near
+the top, middle and bottom of the store):
+
+| Store | Whole store | Affected only |
+|---|---|---|
+| 4 × 9 diamond (36 concepts) | 2.7–6.0 ms | 9.0–11 ms |
+| random, 200 concepts, 393 edges | 3.0–6.7 ms | 5.6–11 ms |
+| random, 2,000 concepts | 29–31 ms | 51–92 ms |
+| random, 10,000 concepts | 0.24–0.34 s | 0.31–0.77 s |
+| chain, 2,000 concepts | 21–33 ms | 113–287 ms |
+| chain, 10,000 concepts | 0.12–0.14 s | 0.70–1.6 s |
+
+The whole-store recompute won or tied everywhere, is the simpler code, and cannot miss a concept.
+At study-guide sizes (tens to a few hundred concepts) a change costs a few milliseconds.
+
+**Not the layer walk.** The layer loop is right for one concept's prerequisites or dependents. For
+every concept's count at once, a reverse walk started from every concept is a single layer that
+returns every edge, and through `dependent_layer` that layer seeks the id index once per concept:
+172 ms at 10,000 concepts against 65 ms for `list_requires`, which reads the same edges without a
+frontier. So the recompute reads the edge list directly. A `count` over a variable-length walk is
+never used (it enumerates paths: 10 s on the 4 × 9 diamond).
+
+**Layer query, before and after the index seek** (`cargo test --release --test concept_graph --
+--ignored --nocapture`, `bench_layer_query_and_dependents_recompute`):
+
+| Store | 1-id frontier | 100-id frontier | 100-deep walk |
+|---|---|---|---|
+| chain, 10,000 concepts | 19.1 ms → 0.28 ms | 21.1 ms → 1.8 ms | 2.5 s → 12.8 ms |
+| random, 10,000 concepts | 1.3 ms → 0.14 ms | 1.3 ms → 2.6 ms | |
+| random, 2,000 concepts | 0.36 ms → 0.14 ms | 1.1 ms → 1.8 ms | |
+| random, 200 concepts | 0.14 ms → 0.18 ms | 1.1 ms → 1.9 ms | |
+
+The old form's cost depended on which end the planner expanded from (from the prerequisite side
+on the chain, 19 ms per layer; from the concept side on the random graph, a 1.3 ms scan), but was
+always proportional to the store. The seek costs about 20–25 µs per frontier id whatever the store
+size, so it is slower only for frontiers of more than about 50 ids in a store of thousands, which
+a study guide's walks don't reach. Kept: the seek.
+
+The bench also prints the recompute cost per change on those stores (random 200: 3–5 ms; 2,000:
+25–30 ms; 10,000: 0.17–0.19 s) and a recompute that writes every count (10,000 concepts: 0.5–0.8
+s), the worst case, which only a bulk load reaches.
 
 ## Who can read the answer keys
 
