@@ -12,8 +12,8 @@ use std::io::BufRead;
 use std::sync::Arc;
 
 use keystone::dashboard::{self, ChangeFeed, ChangeKind};
-use keystone::graph::{self, NewConcept};
 use keystone::grade::{self, Key, NewQuestion};
+use keystone::graph::{self, NewConcept};
 use keystone::schema::StoreConfig;
 use keystone::store::StoreManager;
 

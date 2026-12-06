@@ -1,0 +1,95 @@
+# Dashboard
+
+A read-only page over the student stores, served by `keystone serve` (`src/dashboard/`, `web/`).
+It runs in the same process as the writer because a `.rl` file is locked whole by whichever
+`Database` has it open; the dashboard shares the `StoreManager`. No sign-in and no editing, so it
+binds to a loopback address only (`keystone serve` refuses anything else).
+
+```sh
+keystone serve --data data --addr 127.0.0.1:7878   # then open http://127.0.0.1:7878/
+```
+
+## API
+
+All `GET`, JSON, built from the named read queries. Never any `AnswerKey` data
+(`read_question_key` and `reveal_key` are not reachable from the dashboard).
+
+| route | body |
+|---|---|
+| `/api/students` | `{"students": [id]}` from the `.rl` files in the data directory |
+| `/api/students/{id}/concepts` | `{"student", "concepts": [{id, name, status, dependents}], "edges": [{from, to}]}` |
+| `/api/students/{id}/concepts/{cid}` | the concept, `history`, and transitive `prerequisites` / `dependents` |
+| `/api/students/{id}/answers?limit=N` | `{"student", "total", "answers"}`, newest first (default 200, at most 1000) |
+| `/api/students/{id}/events` | server-sent events (below) |
+
+Errors: `{"code", "error"}` with 400 `bad_student_id`, 404 `not_found`, 403 `forbidden_host`,
+503 `shutting_down`, 500 `internal`. A GET never creates a store: an unknown student is a 404
+(checked with `path_for(id).is_file()` before the store is opened).
+
+Relate is synchronous, so each request runs in `spawn_blocking`; no connection is held across an
+`.await`.
+
+Requests whose `Host` is not `localhost`, `127.0.0.1` or `[::1]` get 403 (DNS rebinding). There is
+no CORS header. Responses carry `nosniff`, `no-referrer`, `X-Frame-Options: DENY`, a
+`frame-ancestors 'none'` CSP, and API responses are `no-store`. The page's own CSP is a `<meta>`
+tag that SvelteKit writes with hashes (`script-src 'self'` plus its one bootstrap script).
+
+## Live updates: the change feed
+
+`dashboard::ChangeFeed` is a `tokio::sync::broadcast` of `{student_id, kind}`. **A writer makes
+one call after its transaction commits** (T3.1's `submit_answer` tool, mastery changes, graph
+edits):
+
+```rust
+feed.publish(student_id, ChangeKind::Answer); // or ChangeKind::Mastery / ChangeKind::Graph
+```
+
+`keystone serve` creates the feed and gives it to `dashboard::serve`; hand the same
+`ChangeFeed` (it is `Clone`) to the MCP server. Publishing never blocks or fails; with no
+dashboard open it is dropped.
+
+The SSE stream for a student writes `: ready` first (so the response head is flushed once the
+subscription exists), then `event: change` with `data: {"student_id","kind"}` per change of that
+student, `event: resync` if the client fell behind, and a keep-alive comment every 20 s. Frames
+have **no `id:` line**: there is no replay buffer, so there is nothing for `Last-Event-ID` to
+resume from, and ids restarting with the process would be dropped by a client holding an old
+cursor. Events are only a hint to refetch the JSON, and the client recovers by refetching every
+time the stream opens.
+
+## The page
+
+`web/` is a SvelteKit 3 / Svelte 5 / TypeScript single-page app (adapter-static, `fallback:
+index.html`) on `@nrynss/chaaya` 0.6: `createApi` with a `parseError` for our error body,
+`createEventStream` (named SSE over `fetch`, not `EventSource`) with `catchUp` refetching the
+snapshot on every open, `reactive`/`attach`, the three-state `theme`, and the token contract with
+Keystone's own values in `web/src/app.css`. Answers are rendered as text only.
+
+### Building, and how the binary embeds it
+
+`npm run build` in `web/` writes `web/build/` (git-ignored). `build.rs` sets `KEYSTONE_WEB_DIR`
+to `web/build` if it holds an `index.html`, otherwise to a one-file stub in `OUT_DIR` that says how
+to build the page, and `rust-embed` (with `debug-embed`, so debug and release behave alike) embeds
+that directory. So `cargo build` and `cargo test` work with no Node installed; the JSON API works
+either way. Paths without a file extension get `index.html` (client-side routes); a missing
+file is 404. Embedding happens at compile time, so **build the page first, then cargo**:
+
+```sh
+cd web && npm ci && npm run build && cd ..   # Node >= 24
+cargo build --release
+```
+
+`cargo` reruns `build.rs` when `web/build` changes. For page development, run
+`cargo run --example dashboard_demo -- 127.0.0.1:7878` and `npm run dev` in `web/` (Vite proxies
+`/api` to port 7878).
+
+### Tests
+
+- Rust: `cargo test --test dashboard` (API, SSE, hardening, the page and its fallback; the
+  Done-when test is `sse_client_hears_an_answer_and_a_fresh_fetch_shows_it`).
+- `cd web && npm test`: vitest (error parser, the live-refresh logic against the exact SSE bytes
+  the server writes, Chaaya's `contrastGate` and `checkTokens` on `app.css`). `npm run check` is
+  svelte-check.
+- `cd web && npm run build && (cd .. && cargo build --example dashboard_demo) && npx playwright
+  test`: drives the real binary in Chromium; a page loads a student, an answer is submitted by
+  the writer, the page updates with no reload; axe finds no serious violation in both themes.
+  The demo server is started with `timeout 120`.

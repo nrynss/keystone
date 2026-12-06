@@ -30,6 +30,9 @@
     })
   );
   attach(live.stream);
+  // The first read does not wait for the stream: if the stream is refused (an unknown student)
+  // there is no catch-up, and the page must still say why. A newer refresh supersedes this one.
+  void live.refresh();
   onDestroy(() => live.dispose());
   const stream = reactive(live.stream);
 
