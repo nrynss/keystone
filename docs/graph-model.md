@@ -305,6 +305,23 @@ Review scheduling tracks when a `mastered` concept needs a refresher without run
   - Answering **correctly** at or after `due_at` while still `mastered`, or recovering `due` -> `mastered`, counts as a late review: `review_interval_days` is kept unchanged (not doubled); the next on-time review while `mastered` doubles from there.
   - Slipping (`mastered` -> `slipped` or `due` -> `slipped`) resets `review_interval_days` back to `3` (`INITIAL_REVIEW_INTERVAL_DAYS`) inside the transaction.
 
+## Study order and why
+
+`src/study.rs` implements read-only study recommendation (`study::next_to_study`) and mastery/blocker inspection (`study::why`). Both functions work on `schema::open_read_only`, validate `$now` with `time::check_utc`, and never mutate the graph or award mastery.
+
+- **Frontier (`queries/next_to_study.cypher`).** Parameter-free read query runnable directly in the `relate` CLI. Selects every `Concept` `c` with `c.status <> 'mastered'` whose direct prerequisites all have `status = 'mastered'`, attaches Keystone-graded answers (`a.grader = 'keystone'`, ignoring `model`-graded free-text answers) to compute `last_practiced_at = max(a.answered_at)` and `evidence_count = count(a)`, and orders by:
+  1. `CASE c.status WHEN 'slipped' THEN 0 WHEN 'due' THEN 1 ELSE 2 END ASC` (`slipped`, then `due`, then `not_started` / `seen` / `practising`)
+  2. `c.dependents DESC`
+  3. `CASE WHEN last_practiced_at IS NULL THEN 1 ELSE 0 END ASC, last_practiced_at ASC` (practiced longest ago first, then never-practiced)
+  4. `c.id ASC`
+- **Path explanations (`study::next_to_study`).** Validates `now`, runs `next_to_study.cypher`, truncates to `limit` (`limit == 0` returns empty after validating `now`), and computes `days_since_last_practice = (now_ts - last_practiced_ts).as_secs().max(0).div_euclid(86_400)`. For each frontier concept, `graph_walk::concept_dependents` finds all transitive dependents in polynomial time, picks the representative dependent maximizing `(depth, dependents, Reverse(id))` (using `list_dependents` once), and walks `Reached.via` back to the frontier concept to build `rests_on_path` (`[dep_name, ..., item_name]`, empty for leaves) and `explanation` (e.g. `"Ratios → rests on → Fractions, shown once, 6 days ago"` or `"Leaf, not started, no answers yet"`).
+- **Concept inspection (`queries/why.cypher`, `study::why`).** Takes `$id`, aggregates `prerequisites` and `required_by` before matching `Answer` (`count(DISTINCT a)`) so multi-edge concepts never suffer Cartesian product inflation of `evidence_count`, and never touches `AnswerKey`. Returns `Error::UnknownConcept` if missing, evaluates `mastery::evaluate_concept(conn, concept_id, now)` to build `GateChecklist` (`distinct_days`, `distinct_questions`, `spread`, `score`, `cooldown` with both current and required values), and walks `graph_walk::concept_prerequisites` at arbitrary depth (plus one `prerequisite_layer` lookup over `blocking` to identify unmastered frontier roots accurately across diamond shortcuts) to produce `prerequisites`, `blocking`, and `blocking_chains` (`[concept_id, ..., root_id]`).
+
+| Call | Does |
+|---|---|
+| `next_to_study(conn, now, limit)` | Read-only ranked frontier `StudyItem` list with `rests_on_path` and `explanation` |
+| `why(conn, concept_id, now)` | Read-only `WhyReport` with `GateChecklist`, `prerequisites`, `blocking`, and `blocking_chains` |
+
 ## Concept-graph writes
 
 `src/graph.rs` is the write path for concepts and prerequisites, and the only code that runs

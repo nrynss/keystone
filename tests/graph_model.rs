@@ -655,6 +655,46 @@ fn check_reads(r: &mut Runner) {
     for f in ["last_correct_at", "mastered_at", "slipped_at"] {
         assert_eq!(col(&res, 0, f), &Value::Null, "{f}");
     }
+
+    let res = r.run(NEXT_TO_STUDY, Params::new());
+    let frontier_ids: Vec<_> = (0..res.rows.len())
+        .map(|i| col(&res, i, "id").clone())
+        .collect();
+    assert_eq!(frontier_ids, ["fractions", "division"].map(s));
+    assert_eq!(col(&res, 0, "evidence_count"), &Value::Int(3));
+    assert!(
+        format!("{:?}", col(&res, 0, "last_practiced_at")).contains("2026-12-03T10:00:00"),
+        "{:?}",
+        col(&res, 0, "last_practiced_at")
+    );
+    assert_eq!(col(&res, 1, "evidence_count"), &Value::Int(0));
+    assert_eq!(col(&res, 1, "last_practiced_at"), &Value::Null);
+
+    let res = r.run(WHY, params([("id", s("fractions"))]));
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(col(&res, 0, "status"), &s("seen"));
+    assert_eq!(col(&res, 0, "evidence_count"), &Value::Int(3));
+    assert!(
+        format!("{:?}", col(&res, 0, "last_practiced_at")).contains("2026-12-03T10:00:00"),
+        "{:?}",
+        col(&res, 0, "last_practiced_at")
+    );
+    assert!(strs(col(&res, 0, "prerequisites")).is_empty());
+    assert_eq!(strs(col(&res, 0, "required_by")), ["ratios"]);
+
+    let res = r.run(WHY, params([("id", s("ratios"))]));
+    assert_eq!(col(&res, 0, "evidence_count"), &Value::Int(0));
+    assert_eq!(col(&res, 0, "last_practiced_at"), &Value::Null);
+    let mut pre = strs(col(&res, 0, "prerequisites"));
+    pre.sort();
+    assert_eq!(pre, ["division", "fractions"]);
+    let mut by = strs(col(&res, 0, "required_by"));
+    by.sort();
+    assert_eq!(by, ["percent", "rates"]);
+
+    let res = r.run(WHY, params([("id", s("rates"))]));
+    assert_eq!(col(&res, 0, "evidence_count"), &Value::Int(0));
+    assert_eq!(col(&res, 0, "last_practiced_at"), &Value::Null);
 }
 
 #[test]
@@ -767,6 +807,11 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
                 .rows
                 .is_empty()
         );
+        let res = r.run(queries::NEXT_TO_STUDY, Params::new());
+        assert_eq!(col(&res, 0, "id"), &s("fractions"));
+        assert_eq!(col(&res, 0, "dependents"), &Value::Int(3));
+        assert_eq!(col(&res, 1, "id"), &s("division"));
+        assert_eq!(col(&res, 1, "dependents"), &Value::Int(3));
         let res = r.run(queries::GRAPH_CLOCK_INIT, Params::new());
         assert_eq!(col(&res, 0, "version"), &Value::Int(3));
         // Schema statements and meta_init, run by name on the reopened store.
