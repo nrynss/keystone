@@ -553,16 +553,47 @@ async fn non_get_methods_are_rejected_with_json_on_api_and_page() {
         }
     }
 
-    for uri in ["/", "/api/students"] {
-        let req = Request::builder()
-            .method(Method::HEAD)
-            .uri(uri)
-            .header(header::HOST, "127.0.0.1:7878")
+    for (uri, expected_status, host) in [
+        ("/", StatusCode::OK, "127.0.0.1:7878"),
+        ("/api/students", StatusCode::OK, "127.0.0.1:7878"),
+        ("/api/nothing-here", StatusCode::NOT_FOUND, "127.0.0.1:7878"),
+        ("/_app/missing.js", StatusCode::NOT_FOUND, "127.0.0.1:7878"),
+        (
+            "/api/students/nobody/concepts",
+            StatusCode::NOT_FOUND,
+            "127.0.0.1:7878",
+        ),
+        ("/api/students", StatusCode::FORBIDDEN, "evil.example:7878"),
+    ] {
+        let get_req = Request::get(uri)
+            .header(header::HOST, host)
             .body(Body::empty())
             .unwrap();
-        let res = f.app.clone().oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "HEAD {uri}");
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let get_res = f.app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_res.status(), expected_status, "GET {uri}");
+        let get_len = get_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .len();
+        assert!(get_len > 0, "GET {uri} unexpectedly empty");
+
+        let head_req = Request::builder()
+            .method(Method::HEAD)
+            .uri(uri)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        let head_res = f.app.clone().oneshot(head_req).await.unwrap();
+        assert_eq!(head_res.status(), expected_status, "HEAD {uri}");
+        assert_eq!(
+            head_res.headers()[header::CONTENT_LENGTH].to_str().unwrap(),
+            get_len.to_string(),
+            "HEAD {uri} Content-Length"
+        );
+        let bytes = head_res.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.is_empty(), "HEAD {uri} returned body");
     }
 }

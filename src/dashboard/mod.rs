@@ -203,11 +203,7 @@ async fn page(method: Method, uri: Uri) -> Response {
     }
     let path = uri.path().trim_start_matches('/');
     if path == "api" || path.starts_with("api/") {
-        let mut res = ApiError::NotFound("no such route".into()).into_response();
-        if method == Method::HEAD {
-            *res.body_mut() = axum::body::Body::empty();
-        }
-        return res;
+        return ApiError::NotFound("no such route".into()).into_response();
     }
     let path = if path.is_empty() { "index.html" } else { path };
     let (file, name) = match Page::get(path) {
@@ -215,22 +211,10 @@ async fn page(method: Method, uri: Uri) -> Response {
         None if !path.rsplit('/').next().unwrap_or("").contains('.') => {
             match Page::get("index.html") {
                 Some(f) => (f, "index.html"),
-                None => {
-                    let mut res = ApiError::NotFound("no page".into()).into_response();
-                    if method == Method::HEAD {
-                        *res.body_mut() = axum::body::Body::empty();
-                    }
-                    return res;
-                }
+                None => return ApiError::NotFound("no page".into()).into_response(),
             }
         }
-        None => {
-            let mut res = ApiError::NotFound("no such file".into()).into_response();
-            if method == Method::HEAD {
-                *res.body_mut() = axum::body::Body::empty();
-            }
-            return res;
-        }
+        None => return ApiError::NotFound("no such file".into()).into_response(),
     };
     let cache = if name.starts_with("_app/immutable/") {
         "public, max-age=31536000, immutable"
@@ -266,7 +250,8 @@ async fn guard(req: Request, next: Next) -> Response {
             .is_some_and(|a| is_loopback_host(a.as_str())),
         _ => false,
     };
-    let is_api = req.uri().path().starts_with("/api/");
+    let trimmed = req.uri().path().trim_start_matches('/');
+    let is_api = trimmed == "api" || trimmed.starts_with("api/");
     let mut res = if host_ok {
         next.run(req).await
     } else {
@@ -435,7 +420,10 @@ async fn students(State(st): State<AppState>) -> ApiResult {
     let manager = st.manager.clone();
     let list = tokio::task::spawn_blocking(move || manager.students())
         .await
-        .map_err(|_| ApiError::Internal)??;
+        .map_err(|e| {
+            tracing::error!(error = %e, "dashboard task failed");
+            ApiError::Internal
+        })??;
     Ok(axum::Json(json!({ "students": list })))
 }
 
@@ -518,13 +506,18 @@ async fn answers(
 struct UntilShutdown<S> {
     stream: Pin<Box<S>>,
     stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+    done: bool,
 }
 
 impl<S: tokio_stream::Stream> tokio_stream::Stream for UntilShutdown<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
         if self.stop.as_mut().poll(cx).is_ready() {
+            self.done = true;
             return Poll::Ready(None);
         }
         self.stream.as_mut().poll_next(cx)
@@ -559,6 +552,7 @@ async fn events(
     let stream = UntilShutdown {
         stream: Box::pin(ready.chain(live)),
         stop: Box::pin(async move { stop.triggered().await }),
+        done: false,
     };
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))

@@ -258,8 +258,12 @@ impl StoreManager {
                 if let Some(store) = guard.as_ref() {
                     return Ok(Some(store.clone()));
                 }
-            }
-            if !is_regular_file(&path) {
+                drop(guard);
+                if !is_regular_file(&path) {
+                    self.forget_if_idle(student, &slot);
+                    return Ok(None);
+                }
+            } else if !is_regular_file(&path) {
                 return Ok(None);
             }
         }
