@@ -43,6 +43,14 @@ fn invalid_student_ids_are_refused() {
         "sp ace",
         "nul\0byte",
         "é",
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "com1",
+        "com9",
+        "lpt1",
+        "lpt9",
         long.as_str(),
     ] {
         assert!(
@@ -122,29 +130,33 @@ fn concurrent_requests_for_different_students_run_in_parallel() {
     let dir = tempfile::tempdir().unwrap();
     let m = manager(dir.path(), N);
     let inside = AtomicUsize::new(0);
-    let peak = AtomicUsize::new(0);
+    let entered = AtomicUsize::new(0); // never decremented, so a fast leaver cannot hide the overlap
     std::thread::scope(|sc| {
         for i in 0..N {
-            let (m, inside, peak) = (&m, &inside, &peak);
+            let (m, inside, entered) = (&m, &inside, &entered);
             sc.spawn(move || {
                 m.with_connection(&format!("par-{i}"), |c| {
                     c.query("CREATE (:Probe {n: 1})")?;
-                    peak.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    // Stay inside until all N are inside at once, or give up after 20 s. Were
-                    // queries serialised, the peak could never reach N.
+                    inside.fetch_add(1, Ordering::SeqCst);
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    // Wait until all N requests are inside their closures at once. If requests
+                    // were serialised this never happens and the test fails.
                     let t = Instant::now();
-                    while inside.load(Ordering::SeqCst) < N && t.elapsed() < Duration::from_secs(20)
-                    {
+                    while entered.load(Ordering::SeqCst) < N {
+                        assert!(
+                            t.elapsed() < Duration::from_secs(10),
+                            "requests for different students did not overlap"
+                        );
                         std::thread::yield_now();
                     }
                     c.query("CREATE (:Probe {n: 2})")?;
+                    inside.fetch_sub(1, Ordering::SeqCst);
                     Ok(())
                 })
                 .unwrap();
             });
         }
     });
-    assert_eq!(peak.load(Ordering::SeqCst), N, "requests did not overlap");
 }
 
 #[test]
@@ -283,4 +295,80 @@ fn open_and_access_cost() {
     }
     let connect = t.elapsed() / 1000;
     println!("create {create:?}, cold open {cold:?}, cache hit {hit:?}, connect {connect:?}");
+}
+
+#[test]
+fn reserved_device_names_are_refused_but_lookalikes_are_not() {
+    for n in 1..=9 {
+        assert!(validate_student_id(&format!("com{n}")).is_err());
+        assert!(validate_student_id(&format!("lpt{n}")).is_err());
+    }
+    for bad in ["con", "prn", "aux", "nul"] {
+        assert!(validate_student_id(bad).is_err());
+    }
+    for ok in ["com0", "com10", "lpt", "console", "nul2", "con-1"] {
+        validate_student_id(ok).unwrap();
+    }
+}
+
+#[test]
+fn a_live_connection_keeps_its_store_from_being_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 1);
+    let mut c = m.store("a").unwrap().connect().unwrap(); // the Arc<Store> is a temporary
+    m.store("b").unwrap(); // would have evicted a while c still held its file lock
+    m.store("a").unwrap(); // used to fail with `storage locked`
+    c.query("CREATE (:Probe {n: 1})").unwrap();
+    drop(c);
+    m.store("c").unwrap(); // now a is idle and can go
+    assert_eq!(count_probes(&m, "a"), 1);
+}
+
+#[test]
+fn evict_racing_reopen_never_loses_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 1);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            let (m, next) = (&m, &next);
+            sc.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= 2000 {
+                        break;
+                    }
+                    let id = format!("race-{}", (i * 7 + i / 3) % 3);
+                    m.with_connection(&id, |c| {
+                        c.query("CREATE (:Probe {n: 1})")?;
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+                }
+            });
+        }
+    });
+    let total: i64 = (0..3).map(|i| count_probes(&m, &format!("race-{i}"))).sum();
+    assert_eq!(total, 2000);
+}
+
+#[test]
+fn eviction_budget_is_not_spent_on_held_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 2);
+    let a = m.store("a").unwrap(); // oldest, and held
+    m.store("b").unwrap();
+    m.store("c").unwrap();
+    m.store("d").unwrap(); // over by two: b and c go, a is skipped
+    assert_eq!(m.cached(), 2);
+    assert!(std::sync::Arc::ptr_eq(&a, &m.store("a").unwrap()));
+}
+
+#[test]
+fn a_failed_open_leaves_no_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 4);
+    std::fs::create_dir(dir.path().join("broken.rl")).unwrap(); // not a store
+    assert!(m.store("broken").is_err());
+    assert_eq!(m.cached(), 0);
 }

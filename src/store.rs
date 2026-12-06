@@ -31,7 +31,9 @@
 //!   ([`Error::StoreManagerClosed`]).
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use relate::{Connection, Database};
@@ -41,6 +43,12 @@ use crate::{Error, Result};
 
 /// Longest student id, in characters.
 pub const MAX_STUDENT_ID_LEN: usize = 64;
+
+/// Windows device names: a file called `con.rl` still opens the device there.
+const RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
 
 /// Checks a student id against the format in the module docs.
 pub fn validate_student_id(id: &str) -> Result<()> {
@@ -53,6 +61,9 @@ pub fn validate_student_id(id: &str) -> Result<()> {
     }
     if id.len() > MAX_STUDENT_ID_LEN {
         return Err(bad("longer than 64 characters"));
+    }
+    if RESERVED.contains(&id) {
+        return Err(bad("a reserved Windows device name"));
     }
     if !id
         .bytes()
@@ -84,14 +95,34 @@ impl Store {
     }
 
     /// A new connection. A `Connection` must not be shared across threads: call this once per
-    /// thread (or per request).
-    pub fn connect(&self) -> Result<Connection> {
-        Ok(self.db.connect()?)
+    /// thread (or per request). The returned guard keeps the store alive, so the cache will not
+    /// evict (and release the file lock of) a store while a connection to it exists.
+    pub fn connect(self: &Arc<Self>) -> Result<StoreConn> {
+        let conn = self.db.connect()?;
+        Ok(StoreConn {
+            conn,
+            _store: self.clone(),
+        })
     }
+}
 
-    /// The underlying database, for operations such as `checkpoint`.
-    pub fn database(&self) -> &Database {
-        &self.db
+/// A [`Connection`] that also holds its [`Store`]. Derefs to `Connection`.
+pub struct StoreConn {
+    // Declared first so it drops first: the connection goes before the store handle.
+    conn: Connection,
+    _store: Arc<Store>,
+}
+
+impl Deref for StoreConn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl DerefMut for StoreConn {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 }
 
@@ -104,7 +135,6 @@ struct Slot {
 struct Inner {
     slots: HashMap<String, (Arc<Slot>, u64)>,
     tick: u64,
-    closed: bool,
 }
 
 /// Opens, caches and closes one `.rl` store per student under a data directory.
@@ -113,6 +143,7 @@ pub struct StoreManager {
     config: StoreConfig,
     capacity: usize,
     inner: Mutex<Inner>,
+    closed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,6 +164,7 @@ impl StoreManager {
             config,
             capacity: capacity.max(1),
             inner: Mutex::new(Inner::default()),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -153,7 +185,7 @@ impl StoreManager {
         let path = self.path_for(student)?;
         let (slot, victims) = {
             let mut inner = lock(&self.inner);
-            if inner.closed {
+            if self.closed.load(Ordering::SeqCst) {
                 return Err(Error::StoreManagerClosed);
             }
             inner.tick += 1;
@@ -171,10 +203,24 @@ impl StoreManager {
             self.evict(&id, &victim);
         }
         let mut guard = lock(&slot.store);
+        // Checked with the slot lock held. `shutdown` sets `closed` first and only then takes
+        // each slot's lock to collect its store, so either we see `closed` here, or our open
+        // finishes before `shutdown` can lock this slot and it collects (and checkpoints) the
+        // store we put in. An open can never finish after `shutdown` has drained the slot.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::StoreManagerClosed);
+        }
         if let Some(store) = guard.as_ref() {
             return Ok(store.clone());
         }
-        let (db, meta) = schema::open(&path, &self.config)?;
+        let (db, meta) = match schema::open(&path, &self.config) {
+            Ok(opened) => opened,
+            Err(e) => {
+                drop(guard);
+                self.forget_if_idle(student, &slot); // do not leave an empty slot behind
+                return Err(e);
+            }
+        };
         let store = Arc::new(Store {
             id: student.to_string(),
             db,
@@ -207,7 +253,15 @@ impl StoreManager {
         let mut order: Vec<_> = inner
             .slots
             .iter()
-            .filter(|(id, (slot, _))| id.as_str() != keep && Arc::strong_count(slot) == 1)
+            .filter(|(id, (slot, _))| {
+                id.as_str() != keep
+                    && Arc::strong_count(slot) == 1
+                    // Skip stores in use (or mid open/close) so the budget is not spent on them.
+                    && slot
+                        .store
+                        .try_lock()
+                        .is_ok_and(|g| g.as_ref().is_none_or(|s| Arc::strong_count(s) == 1))
+            })
             .collect();
         order.sort_by_key(|(_, (_, used))| *used);
         order
@@ -225,20 +279,31 @@ impl StoreManager {
             match guard.as_ref() {
                 Some(store) if Arc::strong_count(store) > 1 => return, // in use: keep it
                 Some(store) => {
-                    // Best effort: a failed checkpoint leaves the WAL, which replays on open.
-                    let _ = store.database().checkpoint_if_pending();
+                    // A failed checkpoint leaves the WAL, which replays on open: warn, go on.
+                    if let Err(e) = store.db.checkpoint_if_pending() {
+                        tracing::warn!(student = id, error = %e, "checkpoint failed on eviction");
+                    }
                     *guard = None; // drops the Database, releasing the file lock
                 }
                 None => {}
             }
         }
+        self.forget_if_idle(id, slot);
+    }
+
+    /// Removes the slot from the map if it is still the mapped one, still empty, and nobody
+    /// else holds it. Decided with the global lock held; the slot lock is only `try_lock`ed
+    /// (never waited on) so the lock order cannot deadlock. Checking emptiness here matters:
+    /// another thread may have reopened the store into this slot after the evictor released it.
+    fn forget_if_idle(&self, id: &str, slot: &Arc<Slot>) {
         let mut inner = lock(&self.inner);
-        // Map entry + our `slot` clone only: nobody is waiting on this slot.
-        if inner
-            .slots
-            .get(id)
-            .is_some_and(|(s, _)| Arc::ptr_eq(s, slot) && Arc::strong_count(s) == 2)
-        {
+        let idle = inner.slots.get(id).is_some_and(|(s, _)| {
+            // Map entry + the caller's clone only: nobody is waiting on this slot.
+            Arc::ptr_eq(s, slot)
+                && Arc::strong_count(s) == 2
+                && slot.store.try_lock().is_ok_and(|g| g.is_none())
+        });
+        if idle {
             inner.slots.remove(id);
         }
     }
@@ -249,13 +314,13 @@ impl StoreManager {
     pub fn shutdown(&self) -> Result<()> {
         let slots: Vec<Arc<Slot>> = {
             let mut inner = lock(&self.inner);
-            inner.closed = true;
+            self.closed.store(true, Ordering::SeqCst);
             inner.slots.drain().map(|(_, (slot, _))| slot).collect()
         };
         let mut first = None;
         for slot in slots {
             if let Some(store) = lock(&slot.store).take()
-                && let Err(e) = store.database().checkpoint_if_pending()
+                && let Err(e) = store.db.checkpoint_if_pending()
             {
                 first.get_or_insert(Error::from(e));
             }
