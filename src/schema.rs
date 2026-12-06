@@ -106,7 +106,9 @@ pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Database, Meta)> {
     Ok((db, meta))
 }
 
-/// Applies every schema statement, then creates the Meta and GraphClock nodes if they are missing.
+/// Applies every schema statement, then creates the Meta and GraphClock nodes if they are missing,
+/// then the concept vector index sized from the stored Meta ([`crate::embed::apply_vector_index`],
+/// which refuses an existing index of another size with [`Error::VectorIndexMismatch`]).
 /// Returns the Meta node as stored (which may hold a different embedding contract).
 ///
 /// A store written by another schema version is refused before anything is changed.
@@ -137,6 +139,7 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
     )?;
     let meta = meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)?;
     queries::GRAPH_CLOCK_INIT.run_applied(conn, Default::default())?;
+    crate::embed::apply_vector_index(conn, &meta.embedding)?;
     Ok(meta)
 }
 

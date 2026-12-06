@@ -141,6 +141,15 @@ queries! {
     READ_QUESTION_KEY => "read_question_key",
     LIST_ANSWERS => "list_answers",
     CONCEPT_HISTORY => "concept_history",
+    // Embeddings and concept search (src/embed.rs). The vector index is created by
+    // `schema::apply` after the Meta node, sized from it, so it is not in `SCHEMA`.
+    VECTOR_CONCEPT_INDEX => "vector_concept_index",
+    VECTOR_INDEX_CONFIG => "vector_index_config",
+    VECTOR_EMBEDDING_STATE => "vector_embedding_state",
+    VECTOR_SET_EMBEDDINGS => "vector_set_embeddings",
+    VECTOR_SEARCH_NEAREST => "vector_search_nearest",
+    VECTOR_SEARCH_KEYWORD => "vector_search_keyword",
+    VECTOR_READ_EMBEDDING => "vector_read_embedding",
 }
 
 /// The schema statements, in the order they are applied.
