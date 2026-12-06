@@ -32,6 +32,15 @@ pub enum Error {
     UnknownConcept(String),
     #[error("no material `{0}`")]
     UnknownMaterial(String),
+    #[error(
+        "{cause}; the concept-graph change ran inside the caller's transaction, \
+         so that whole transaction was rolled back"
+    )]
+    RolledBack { cause: Box<Error> },
+    #[error(
+        "concept-graph change conflicted with concurrent changes {attempts} times; not applied"
+    )]
+    GraphConflict { attempts: u32 },
     #[error("`${param}` must be a UTC RFC 3339 timestamp ending in Z, not null: got {value}")]
     BadTimestamp { param: String, value: String },
     #[error("`${param}` must be an ISO date (YYYY-MM-DD), not null: got {value}")]

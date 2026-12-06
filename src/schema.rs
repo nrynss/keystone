@@ -12,7 +12,7 @@ use crate::time;
 use crate::{Error, Result};
 
 /// Version of the graph model in `docs/graph-model.md`, stored on the Meta node.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The embedding model, dimension and vector convention a store's vectors are made with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +106,7 @@ pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Database, Meta)> {
     Ok((db, meta))
 }
 
-/// Applies every schema statement, then creates the Meta node if it is missing.
+/// Applies every schema statement, then creates the Meta and GraphClock nodes if they are missing.
 /// Returns the Meta node as stored (which may hold a different embedding contract).
 ///
 /// A store written by another schema version is refused before anything is changed.
@@ -135,7 +135,9 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
             ("timezone", s(&config.timezone)),
         ]),
     )?;
-    meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)
+    let meta = meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)?;
+    queries::GRAPH_CLOCK_INIT.run_applied(conn, Default::default())?;
+    Ok(meta)
 }
 
 /// Reads the store's Meta node, refusing a store of another schema version.

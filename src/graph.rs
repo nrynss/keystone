@@ -1,24 +1,54 @@
 //! Concept-graph writes: concepts with their prerequisites and materials, `REQUIRES` edges added
 //! and removed, and the stored `Concept.dependents` count kept up to date.
 //!
-//! Every write here runs in one Relate transaction together with the dependents recompute
-//! ([`atomically`]), so a refused edge, a failed statement or a failed recompute leaves the store
-//! exactly as it was: never a half-added batch, never stale dependents.
+//! This module is the only writer of `REQUIRES` edges (a test enforces that nothing else in
+//! `src/` runs `create_requires` or `delete_requires`), so no edge change skips the recompute.
+//!
+//! # Transactions
+//!
+//! Every change runs in one Relate transaction with the dependents recompute ([`change`]), so a
+//! refused edge, a failed statement or a failed recompute leaves the store exactly as it was:
+//! never a half-added batch, never stale dependents.
+//!
+//! **Concurrent changes.** Relate's snapshot isolation only refuses two transactions that write
+//! the same node or relationship. Two changes touching different concepts (A adds x->y while B
+//! adds y->z, or A adds u->v while B adds v->u) would otherwise both commit, each recomputed or
+//! cycle-checked on a snapshot without the other's edge: wrong counts, or a stored cycle. So every
+//! change first bumps the store's one `(:GraphClock {key: 'keystone'})` node (`bump_graph_clock`),
+//! which makes any two overlapping changes conflict. The `GraphClock` is not the Meta node: every
+//! answer bumps `Meta.seq`, and answers must not conflict with graph changes.
+//!
+//! **Own transaction** (no transaction open on `conn`): the change begins one, commits it, and on
+//! `relate::Error::Conflict` retries the whole change on a fresh snapshot, up to
+//! [`MAX_ATTEMPTS`] times in all, then returns [`Error::GraphConflict`]. Any other error rolls
+//! back and is returned as is.
+//!
+//! **Joined** (the caller already has a transaction open): the change runs inside it and the
+//! caller commits; a conflict then surfaces at the caller's commit, for the caller to retry. If
+//! the change itself fails, its earlier writes are already in the caller's transaction and cannot
+//! be undone alone, so the caller's **whole transaction is rolled back** and the error comes back
+//! as [`Error::RolledBack`] wrapping the cause. The connection is no longer in a transaction.
+//!
+//! # Dependents
 //!
 //! `dependents` is the number of distinct concepts that transitively require a concept. It is
 //! recomputed for the whole store on every change ([`recompute_dependents`]): read every
 //! concept's stored count and every `REQUIRES` edge, count in Rust with no path enumeration
 //! ([`count_reachable`]) and write back only the counts that changed. Why the whole store and not
 //! only the concepts an edge can affect, and why not the layer walk: see `docs/graph-model.md`,
-//! "Dependents".
+//! "Dependents". `audit_dependents` checks the stored counts from scratch.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use relate::{Connection, Value};
+use relate::{Connection, QueryResult, Value};
 
 use crate::queries::{self, params, s};
 use crate::{Error, Result};
+
+/// How many times a change that runs in its own transaction is tried before a write conflict is
+/// returned as [`Error::GraphConflict`].
+pub const MAX_ATTEMPTS: u32 = 5;
 
 /// A concept to add, with the ids of the concepts it requires and the materials it came from.
 /// Prerequisites and materials may be other entries of the same call or already in the store.
@@ -39,67 +69,71 @@ pub struct NewMaterial {
     pub source: String,
 }
 
-/// What [`add_concepts`] wrote.
+/// What [`add_concepts`] wrote, split into what is new and what was already stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Added {
-    /// The concept ids, in the order given. A concept that already existed keeps its fields.
-    pub concepts: Vec<String>,
-    /// `REQUIRES` edges written (an edge that already existed counts too).
-    pub edges: usize,
+    /// Concepts created by this call, in the order given.
+    pub new_concepts: Vec<String>,
+    /// Concepts that already existed; they keep their stored fields.
+    pub existing_concepts: Vec<String>,
+    /// `REQUIRES` edges created by this call, as `(from, to)`.
+    pub new_edges: Vec<(String, String)>,
+    /// `REQUIRES` edges that already existed (kept as they are). Edges stored earlier but not
+    /// named in this call are not removed.
+    pub existing_edges: Vec<(String, String)>,
     /// Concepts whose stored `dependents` changed.
     pub dependents_changed: usize,
 }
 
-/// Runs `f` in one transaction and commits it, or rolls it back if `f` fails. If the caller
-/// already has a transaction open on `conn`, `f` joins it and the caller commits.
-pub fn atomically<T>(
+/// Applies a concept-graph change and recomputes `dependents`, in one transaction (see the module
+/// docs for retries and joined transactions). `f` runs after the graph clock is bumped, and the
+/// recompute sees its writes. `f` may run more than once (once per attempt), always on a fresh
+/// transaction. Returns `f`'s value and the number of concepts whose `dependents` changed.
+pub fn change<T>(
     conn: &mut Connection,
-    f: impl FnOnce(&mut Connection) -> Result<T>,
-) -> Result<T> {
+    mut f: impl FnMut(&mut Connection) -> Result<T>,
+) -> Result<(T, usize)> {
+    let mut body = |conn: &mut Connection| -> Result<(T, usize)> {
+        queries::BUMP_GRAPH_CLOCK.run_applied(conn, Default::default())?;
+        let v = f(conn)?;
+        let n = recompute_dependents(conn)?;
+        Ok((v, n))
+    };
     if conn.in_transaction() {
-        return f(conn);
+        return body(conn).map_err(|cause| {
+            // The caller's transaction holds this change's partial writes: roll all of it back.
+            let _ = conn.rollback();
+            Error::RolledBack {
+                cause: Box::new(cause),
+            }
+        });
     }
-    conn.begin()?;
-    match f(conn) {
-        Ok(v) => match conn.commit() {
-            Ok(_) => Ok(v),
+    for _ in 0..MAX_ATTEMPTS {
+        conn.begin()?;
+        let result = body(conn).and_then(|v| Ok(conn.commit().map(|_| v)?));
+        match result {
+            Ok(v) => return Ok(v),
             Err(e) => {
-                // A refused commit (a write conflict, a failed statement) can leave the
-                // transaction open; close it so the connection is usable again.
+                // A failed statement or refused commit can leave the transaction open.
                 if conn.in_transaction() {
                     let _ = conn.rollback();
                 }
-                Err(e.into())
+                if !matches!(e, Error::Relate(relate::Error::Conflict)) {
+                    return Err(e);
+                }
             }
-        },
-        Err(e) => {
-            // The original error is what the caller needs; a failed rollback leaves nothing
-            // committed either (dropping the connection rolls back too).
-            let _ = conn.rollback();
-            Err(e)
         }
     }
-}
-
-/// Applies a concept-graph change and recomputes `dependents`, in one transaction. `change` runs
-/// first; the recompute sees its writes. Returns `change`'s value and the number of concepts
-/// whose `dependents` changed.
-pub fn change<T>(
-    conn: &mut Connection,
-    change: impl FnOnce(&mut Connection) -> Result<T>,
-) -> Result<(T, usize)> {
-    atomically(conn, |conn| {
-        let v = change(conn)?;
-        let n = recompute_dependents(conn)?;
-        Ok((v, n))
+    Err(Error::GraphConflict {
+        attempts: MAX_ATTEMPTS,
     })
 }
 
 /// Adds materials and concepts with their prerequisites and material links, then recomputes
 /// `dependents`, all in one transaction: if any part is refused (an unknown prerequisite or
 /// material, a self-requirement, a cycle) nothing is written and the typed error says why.
-/// Repeating a call is harmless: existing concepts, materials and edges are kept as they are.
-/// `now` is UTC RFC 3339 with a `Z`.
+/// Repeating a call is harmless: existing concepts, materials and edges are kept as they are, and
+/// [`Added`] tells them apart from what is new. `now` is UTC RFC 3339 with a `Z`.
 pub fn add_concepts(
     conn: &mut Connection,
     materials: &[NewMaterial],
@@ -107,6 +141,7 @@ pub fn add_concepts(
     now: &str,
 ) -> Result<Added> {
     let (mut added, n) = change(conn, |conn| {
+        let mut added = Added::default();
         for m in materials {
             queries::CREATE_MATERIAL.run_applied(
                 conn,
@@ -119,7 +154,7 @@ pub fn add_concepts(
             )?;
         }
         for c in concepts {
-            queries::CREATE_CONCEPT.run_applied(
+            let r = queries::CREATE_CONCEPT.run_applied(
                 conn,
                 params([
                     ("id", s(&c.id)),
@@ -128,8 +163,12 @@ pub fn add_concepts(
                     ("now", s(now)),
                 ]),
             )?;
+            if flag(&r, "created")? {
+                added.new_concepts.push(c.id.clone());
+            } else {
+                added.existing_concepts.push(c.id.clone());
+            }
         }
-        let mut edges = 0;
         for c in concepts {
             for m in &c.materials {
                 let r = queries::LINK_CONCEPT_MATERIAL.run(
@@ -141,15 +180,15 @@ pub fn add_concepts(
                 }
             }
             for p in &c.prerequisites {
-                create_requires(conn, &c.id, p)?;
-                edges += 1;
+                let edge = (c.id.clone(), p.clone());
+                if create_requires(conn, &c.id, p)? {
+                    added.new_edges.push(edge);
+                } else {
+                    added.existing_edges.push(edge);
+                }
             }
         }
-        Ok(Added {
-            concepts: concepts.iter().map(|c| c.id.clone()).collect(),
-            edges,
-            dependents_changed: 0,
-        })
+        Ok(added)
     })?;
     added.dependents_changed = n;
     Ok(added)
@@ -164,25 +203,42 @@ pub fn add_requires(conn: &mut Connection, from: &str, to: &str) -> Result<usize
 }
 
 /// Removes `(from)-[:REQUIRES]->(to)` and recomputes `dependents`, in one transaction. Returns
-/// `false` (and writes nothing) when there is no such edge, so a repeat is harmless.
+/// `false` when both concepts exist but there is no such edge (nothing changes, so a repeat is
+/// harmless), and [`Error::UnknownConcept`] when either concept does not exist.
 pub fn remove_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
-    atomically(conn, |conn| {
+    Ok(change(conn, |conn| {
         let r = queries::DELETE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]))?;
         if r.rows.is_empty() {
+            check_concepts_exist(conn, [from, to])?;
             return Ok(false);
         }
-        recompute_dependents(conn)?;
         Ok(true)
+    })?
+    .0)
+}
+
+/// Runs the guarded `create_requires`: `true` if it created the edge, `false` if the edge was
+/// already there, and when it refuses, a typed error that says why.
+fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
+    let r = queries::CREATE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]))?;
+    if !r.rows.is_empty() {
+        return flag(&r, "created");
+    }
+    check_concepts_exist(conn, [from, to])?;
+    if from == to {
+        return Err(Error::SelfRequires(from.to_string()));
+    }
+    Err(Error::Cycle {
+        from: from.to_string(),
+        to: to.to_string(),
     })
 }
 
-/// Runs the guarded `create_requires` and, when it refuses, says why.
-fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<()> {
-    let r = queries::CREATE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]))?;
-    if !r.rows.is_empty() {
-        return Ok(());
-    }
-    for id in [from, to] {
+fn check_concepts_exist<'a>(
+    conn: &mut Connection,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for id in ids {
         if queries::READ_CONCEPT
             .run(conn, params([("id", s(id))]))?
             .rows
@@ -191,13 +247,19 @@ fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<()> {
             return Err(Error::UnknownConcept(id.to_string()));
         }
     }
-    if from == to {
-        return Err(Error::SelfRequires(from.to_string()));
+    Ok(())
+}
+
+/// The boolean column `name` of the first row.
+fn flag(r: &QueryResult, name: &'static str) -> Result<bool> {
+    let i = r.header.columns.iter().position(|c| c == name);
+    match i.and_then(|i| r.rows.first().map(|row| &row[i])) {
+        Some(Value::Bool(b)) => Ok(*b),
+        v => Err(Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        }),
     }
-    Err(Error::Cycle {
-        from: from.to_string(),
-        to: to.to_string(),
-    })
 }
 
 /// Recomputes `dependents` for every concept and writes the counts that changed. Returns how

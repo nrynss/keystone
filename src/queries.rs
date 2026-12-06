@@ -111,9 +111,13 @@ queries! {
     SCHEMA_CONCEPT_STATUS_INDEX => "schema_concept_status_index",
     SCHEMA_ANSWER_ANSWERED_AT_INDEX => "schema_answer_answered_at_index",
     SCHEMA_CONCEPT_FULLTEXT => "schema_concept_fulltext",
+    SCHEMA_GRAPH_CLOCK_KEY_UNIQUE => "schema_graph_clock_key_unique",
     // Meta node (embedding contract).
     META_INIT => "meta_init",
     META_READ => "meta_read",
+    // GraphClock node (serialises concept-graph changes).
+    GRAPH_CLOCK_INIT => "graph_clock_init",
+    BUMP_GRAPH_CLOCK => "bump_graph_clock",
     // Writes.
     CREATE_CONCEPT => "create_concept",
     UPDATE_CONCEPT => "update_concept",
@@ -132,6 +136,7 @@ queries! {
     PREREQUISITE_LAYER => "prerequisite_layer",
     DEPENDENT_LAYER => "dependent_layer",
     LIST_DEPENDENTS => "list_dependents",
+    AUDIT_DEPENDENTS => "audit_dependents",
     GET_QUESTION => "get_question",
     READ_QUESTION_KEY => "read_question_key",
     LIST_ANSWERS => "list_answers",
@@ -149,6 +154,7 @@ pub const SCHEMA: &[Query] = &[
     SCHEMA_CONCEPT_STATUS_INDEX,
     SCHEMA_ANSWER_ANSWERED_AT_INDEX,
     SCHEMA_CONCEPT_FULLTEXT,
+    SCHEMA_GRAPH_CLOCK_KEY_UNIQUE,
 ];
 
 /// Looks a query up by name (its file stem in `queries/`).

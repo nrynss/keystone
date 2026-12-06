@@ -279,6 +279,7 @@ fn no_query_but_read_question_key_returns_an_answer_key() {
             "prerequisite_layer",
             "dependent_layer",
             "list_dependents",
+            "audit_dependents",
             "get_question",
             "list_answers",
             "concept_history",
@@ -805,24 +806,24 @@ fn schema_version_mismatch_is_refused() {
     let config = StoreConfig::default();
     {
         let (db, meta) = schema::open(&path, &config).unwrap();
-        assert_eq!(meta.schema_version, 2);
-        assert_eq!(schema::SCHEMA_VERSION, 2);
+        assert_eq!(meta.schema_version, 3);
+        assert_eq!(schema::SCHEMA_VERSION, 3);
         db.connect()
             .unwrap()
-            .query("MATCH (m:Meta) SET m.schema_version = 3")
+            .query("MATCH (m:Meta) SET m.schema_version = 4")
             .unwrap();
     }
     for _ in 0..2 {
         assert!(matches!(
             schema::open(&path, &config),
             Err(Error::SchemaVersion {
-                stored: 3,
-                supported: 2
+                stored: 4,
+                supported: 3
             })
         ));
         assert!(matches!(
             schema::open_read_only(&path),
-            Err(Error::SchemaVersion { stored: 3, .. })
+            Err(Error::SchemaVersion { stored: 4, .. })
         ));
     }
     // Nothing was applied on the refused open: the store was not touched.
@@ -833,16 +834,16 @@ fn schema_version_mismatch_is_refused() {
             c.query("MATCH (m:Meta) RETURN m.schema_version")
                 .unwrap()
                 .rows,
-            vec![vec![Value::Int(3)]]
+            vec![vec![Value::Int(4)]]
         );
-        c.query("MATCH (m:Meta) SET m.schema_version = 1").unwrap();
+        c.query("MATCH (m:Meta) SET m.schema_version = 2").unwrap();
     }
     // An older store has no migration either.
     assert!(matches!(
         schema::open(&path, &config),
         Err(Error::SchemaVersion {
-            stored: 1,
-            supported: 2
+            stored: 2,
+            supported: 3
         })
     ));
 }
