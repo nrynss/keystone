@@ -3,6 +3,7 @@
 //! This crate currently holds the graph model: the schema applied to each store
 //! ([`schema`]) and the named Cypher queries in `queries/*.cypher` ([`queries`]).
 
+pub mod graph;
 pub mod graph_walk;
 pub mod queries;
 pub mod schema;
@@ -23,6 +24,14 @@ pub enum Error {
         "`{query}` was not applied: its guard refused it (unknown id, bad value or not allowed)"
     )]
     NotApplied { query: &'static str },
+    #[error("`{from}` cannot require `{to}`: `{to}` already requires `{from}`, a cycle")]
+    Cycle { from: String, to: String },
+    #[error("concept `{0}` cannot require itself")]
+    SelfRequires(String),
+    #[error("no concept `{0}`")]
+    UnknownConcept(String),
+    #[error("no material `{0}`")]
+    UnknownMaterial(String),
     #[error("`${param}` must be a UTC RFC 3339 timestamp ending in Z, not null: got {value}")]
     BadTimestamp { param: String, value: String },
     #[error("`${param}` must be an ISO date (YYYY-MM-DD), not null: got {value}")]

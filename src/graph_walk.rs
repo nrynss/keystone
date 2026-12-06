@@ -7,8 +7,9 @@
 //! every concept is expanded once, so the cost is polynomial in the size of the reachable
 //! subgraph and the walk has no depth limit (it ends when a layer adds nothing new).
 //!
-//! T1.2's dependents recompute must use [`walk`] too, with a layer query that follows `REQUIRES`
-//! the other way.
+//! [`concept_dependents`] walks the other way (`dependent_layer`): what rests on a concept. The
+//! stored `dependents` counts are recomputed differently, from the whole edge list at once
+//! ([`crate::graph::recompute_dependents`]), which is cheaper when every count is needed.
 
 use std::collections::HashSet;
 
@@ -38,9 +39,10 @@ fn text(v: &Value, field: &'static str) -> Result<Option<String>> {
 }
 
 /// Walks outward from `root` by repeating `layer` until it adds nothing new. `layer` takes
-/// `$frontier` (a list of concept ids) and returns `id, name, status` of the concepts one step
-/// away. `root` itself is never returned (even if the store holds a cycle). The result is ordered
-/// by depth, then id. An unknown `root` gives an empty list.
+/// `$frontier` (a list of concept ids) and returns `id, name, status, via` for each edge from a
+/// frontier concept (`via`) to a concept one step away (`id`); `walk` reads the first three.
+/// `root` itself is never returned (even if the store holds a cycle). The result is ordered by
+/// depth, then id. An unknown `root` gives an empty list.
 pub fn walk(conn: &mut relate::Connection, layer: &Query, root: &str) -> Result<Vec<Reached>> {
     let mut seen: HashSet<String> = HashSet::from([root.to_string()]);
     let mut frontier = vec![root.to_string()];
@@ -77,4 +79,9 @@ pub fn walk(conn: &mut relate::Connection, layer: &Query, root: &str) -> Result<
 /// Every transitive prerequisite of `id`, nearest first.
 pub fn concept_prerequisites(conn: &mut relate::Connection, id: &str) -> Result<Vec<Reached>> {
     walk(conn, &queries::PREREQUISITE_LAYER, id)
+}
+
+/// Every concept that transitively requires `id` (what rests on it), nearest first.
+pub fn concept_dependents(conn: &mut relate::Connection, id: &str) -> Result<Vec<Reached>> {
+    walk(conn, &queries::DEPENDENT_LAYER, id)
 }

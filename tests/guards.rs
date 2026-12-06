@@ -262,6 +262,7 @@ fn no_query_but_read_question_key_returns_an_answer_key() {
                 p.insert("frontier".into(), str_list(["k"]));
                 p
             }
+            "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "get_question" | "read_question_key" => params([("id", s("q-num"))]),
             n if n.starts_with("schema_") => Params::new(),
             _ => Params::new(),
@@ -276,6 +277,8 @@ fn no_query_but_read_question_key_returns_an_answer_key() {
             "list_concepts",
             "list_requires",
             "prerequisite_layer",
+            "dependent_layer",
+            "list_dependents",
             "get_question",
             "list_answers",
             "concept_history",
@@ -293,7 +296,7 @@ fn no_query_but_read_question_key_returns_an_answer_key() {
             checked += 1;
         }
     }
-    assert!(checked >= 9);
+    assert!(checked >= 11);
 
     // Every question listing is key-free, and the text of every query other than the two that
     // write and read keys never mentions the key node.

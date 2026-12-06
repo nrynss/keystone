@@ -7,7 +7,7 @@ use std::path::Path;
 use keystone::queries::{self, Params, Query, params, s};
 use keystone::relate::{Connection, QueryResult, Value};
 use keystone::schema::{self, EmbeddingContract, StoreConfig};
-use keystone::{graph_walk, time};
+use keystone::{graph, graph_walk, time};
 
 fn names(conn: &mut Connection, show: &str) -> BTreeSet<String> {
     conn.query(&format!("{show} YIELD name RETURN name"))
@@ -656,6 +656,54 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
             ran: &mut ran,
         };
         check_reads(&mut r);
+        // Concept-graph writes (src/graph.rs) on the reopened store: the dependents recompute,
+        // the dependents walk and edge removal. The seed wrote edges with raw queries, so the
+        // stored counts are still 0 until the first recompute.
+        for q in [
+            queries::LIST_DEPENDENTS,
+            queries::SET_DEPENDENTS,
+            queries::DEPENDENT_LAYER,
+            queries::DELETE_REQUIRES,
+        ] {
+            r.ran.insert(q.name);
+        }
+        let n = graph::change(&mut r.conn, |_| Ok(())).unwrap().1;
+        assert_eq!(n, 3, "fractions, division and ratios gain dependents");
+        let deps: Vec<_> = graph_walk::concept_dependents(&mut r.conn, "fractions")
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.id, d.depth))
+            .collect();
+        assert_eq!(
+            deps,
+            vec![
+                ("ratios".to_string(), 1),
+                ("percent".to_string(), 2),
+                ("rates".to_string(), 2),
+            ]
+        );
+        let res = r.run(queries::LIST_CONCEPTS, Params::new());
+        let got: Vec<_> = (0..res.rows.len())
+            .map(|i| {
+                (
+                    col(&res, i, "id").clone(),
+                    col(&res, i, "dependents").clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("division", 3),
+                ("fractions", 3),
+                ("percent", 0),
+                ("rates", 0),
+                ("ratios", 2)
+            ]
+            .map(|(id, n)| (s(id), Value::Int(n)))
+        );
+        assert!(graph::remove_requires(&mut r.conn, "rates", "ratios").unwrap());
+        assert!(graph::add_requires(&mut r.conn, "rates", "ratios").unwrap() > 0);
         // Schema statements and meta_init, run by name on the reopened store.
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
