@@ -7,7 +7,7 @@ use std::path::Path;
 use keystone::queries::{self, Params, Query, params, s};
 use keystone::relate::{Connection, QueryResult, Value};
 use keystone::schema::{self, EmbeddingContract, StoreConfig};
-use keystone::{graph_walk, time};
+use keystone::{graph, graph_walk, time};
 
 fn names(conn: &mut Connection, show: &str) -> BTreeSet<String> {
     conn.query(&format!("{show} YIELD name RETURN name"))
@@ -58,6 +58,7 @@ const EXPECTED_CONSTRAINTS: &[&str] = &[
     "material_id_unique",
     "meta_key_unique",
     "question_id_unique",
+    "graph_clock_key_unique",
 ];
 const EXPECTED_INDEXES: &[&str] = &["answer_answered_at", "concept_status", "concept_text"];
 
@@ -91,12 +92,13 @@ fn every_query_file_is_registered_and_loads_by_name() {
     ));
 }
 
-const WALK_EXEMPT: &str = "// walk-exempt: existential cycle check";
+const WALK_EXEMPT: &str = "// walk-exempt:";
 
 /// Every variable-length relationship pattern must be bounded to `*1..12` (or `*0..12`), except
-/// the one cycle check, which is exempt by an explicit marker on its line. The exemption is
-/// narrow: it holds only for an unbounded `*1..` walk wrapped in `shortestPath(` inside an
-/// `EXISTS {` on the marked line, in `create_requires` only, and the marker may not appear on any
+/// two existence checks, exempt by an explicit marker on their line: the cycle check in
+/// `create_requires` and the reachability check in `audit_dependents`. The exemption is narrow:
+/// it holds only for an unbounded `*1..` walk wrapped in `shortestPath(` inside an `EXISTS {` on
+/// the marked line, in those two queries only, once each, and the marker may not appear on any
 /// other line.
 #[test]
 fn every_variable_length_walk_is_bounded() {
@@ -145,10 +147,11 @@ fn every_variable_length_walk_is_bounded() {
             }
         }
     }
+    exempt_uses.sort();
     assert_eq!(
         exempt_uses,
-        ["create_requires"],
-        "the exemption is for the cycle check only"
+        ["audit_dependents", "create_requires"],
+        "the exemption is for the cycle check and the dependents audit only"
     );
 }
 
@@ -656,6 +659,63 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
             ran: &mut ran,
         };
         check_reads(&mut r);
+        // Concept-graph writes (src/graph.rs) on the reopened store: the dependents recompute,
+        // the dependents walk and edge removal. The seed wrote edges with raw queries, so the
+        // stored counts are still 0 until the first recompute.
+        for q in [
+            queries::LIST_DEPENDENTS,
+            queries::SET_DEPENDENTS,
+            queries::DEPENDENT_LAYER,
+            queries::DELETE_REQUIRES,
+            queries::BUMP_GRAPH_CLOCK,
+        ] {
+            r.ran.insert(q.name);
+        }
+        let n = graph::change(&mut r.conn, |_| Ok(())).unwrap().1;
+        assert_eq!(n, 3, "fractions, division and ratios gain dependents");
+        let deps: Vec<_> = graph_walk::concept_dependents(&mut r.conn, "fractions")
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.id, d.depth))
+            .collect();
+        assert_eq!(
+            deps,
+            vec![
+                ("ratios".to_string(), 1),
+                ("percent".to_string(), 2),
+                ("rates".to_string(), 2),
+            ]
+        );
+        let res = r.run(queries::LIST_CONCEPTS, Params::new());
+        let got: Vec<_> = (0..res.rows.len())
+            .map(|i| {
+                (
+                    col(&res, i, "id").clone(),
+                    col(&res, i, "dependents").clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("division", 3),
+                ("fractions", 3),
+                ("percent", 0),
+                ("rates", 0),
+                ("ratios", 2)
+            ]
+            .map(|(id, n)| (s(id), Value::Int(n)))
+        );
+        assert!(graph::remove_requires(&mut r.conn, "rates", "ratios").unwrap());
+        assert!(graph::add_requires(&mut r.conn, "rates", "ratios").unwrap() > 0);
+        // Every stored count is right, and the graph clock counts the three changes.
+        assert!(
+            r.run(queries::AUDIT_DEPENDENTS, Params::new())
+                .rows
+                .is_empty()
+        );
+        let res = r.run(queries::GRAPH_CLOCK_INIT, Params::new());
+        assert_eq!(col(&res, 0, "version"), &Value::Int(3));
         // Schema statements and meta_init, run by name on the reopened store.
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
