@@ -467,6 +467,8 @@ queries! {
     DUE_FOR_REVIEW => "due_for_review",
     NEXT_TO_STUDY => "next_to_study",
     WHY => "why",
+    AT_RISK => "at_risk",
+    LOAD_BEARING => "load_bearing",
     // Embeddings and concept search (src/embed.rs). The vector index is created by
     // `schema::apply` after the Meta node, sized from it, so it is not in `SCHEMA`.
     VECTOR_CONCEPT_INDEX => "vector_concept_index",

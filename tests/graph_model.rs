@@ -879,6 +879,70 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         assert_eq!(col(&res, 0, "id"), &s("rates"));
         assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));
         r.conn.rollback().unwrap();
+
+        // Both warning queries return empty on the baseline fixture, and return ordered rows when
+        // prerequisites slip/become due with mastered dependents (verified in a rolled-back tx).
+        assert!(r.run(queries::AT_RISK, Params::new()).rows.is_empty());
+        assert!(r.run(queries::LOAD_BEARING, Params::new()).rows.is_empty());
+        r.conn.begin().unwrap();
+        for (mid, cid, to) in [
+            ("m-tmp-risk-1", "fractions", "slipped"),
+            ("m-tmp-risk-2", "division", "due"),
+            ("m-tmp-risk-3", "ratios", "mastered"),
+            ("m-tmp-risk-4", "percent", "mastered"),
+        ] {
+            r.run(
+                queries::RECORD_MASTERY_CHANGE,
+                params([
+                    ("id", s(mid)),
+                    ("concept_id", s(cid)),
+                    ("to", s(to)),
+                    ("at", s(NOW)),
+                    ("reason", s("fixture warning check")),
+                    ("evidence", keystone::queries::str_list([])),
+                    ("score", Value::Int(8)),
+                    ("distinct_questions", Value::Int(2)),
+                    ("distinct_days", Value::Int(3)),
+                    ("spread_met", Value::Bool(true)),
+                    ("cooldown_until", Value::Null),
+                ]),
+            );
+        }
+        r.run(
+            queries::MASTERY_TOUCH_TIMESTAMPS,
+            params([
+                ("concept_id", s("fractions")),
+                ("at", s(NOW)),
+                ("set_last_correct", Value::Bool(false)),
+                ("set_mastered", Value::Bool(false)),
+                ("set_slipped", Value::Bool(true)),
+            ]),
+        );
+        let risk = r.run(queries::AT_RISK, Params::new());
+        assert_eq!(risk.rows.len(), 2);
+        assert_eq!(col(&risk, 0, "concept_id"), &s("ratios"));
+        assert_eq!(col(&risk, 0, "concept_name"), &s("Ratios"));
+        assert_eq!(col(&risk, 0, "dependents"), &Value::Int(2));
+        assert_eq!(col(&risk, 0, "slipped_id"), &s("fractions"));
+        assert_eq!(col(&risk, 0, "slipped_name"), &s("Fractions"));
+        assert!(
+            format!("{:?}", col(&risk, 0, "slipped_at")).contains("2026-12-01T09:00:00"),
+            "{:?}",
+            col(&risk, 0, "slipped_at")
+        );
+        assert_eq!(col(&risk, 1, "concept_id"), &s("percent"));
+        assert_eq!(col(&risk, 1, "dependents"), &Value::Int(0));
+        assert_eq!(col(&risk, 1, "slipped_id"), &s("fractions"));
+
+        let lb = r.run(queries::LOAD_BEARING, Params::new());
+        assert_eq!(lb.rows.len(), 2);
+        assert_eq!(col(&lb, 0, "id"), &s("division"));
+        assert_eq!(col(&lb, 0, "status"), &s("due"));
+        assert_eq!(col(&lb, 0, "dependents"), &Value::Int(3));
+        assert_eq!(col(&lb, 1, "id"), &s("fractions"));
+        assert_eq!(col(&lb, 1, "status"), &s("slipped"));
+        assert_eq!(col(&lb, 1, "dependents"), &Value::Int(3));
+        r.conn.rollback().unwrap();
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
         }
