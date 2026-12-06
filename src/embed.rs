@@ -22,6 +22,18 @@
 //! renamed by `update_concept`. So a crash between the graph commit and the vector write leaves
 //! concepts that the next sync picks up, never a wrong vector.
 //!
+//! **Who syncs.** [`add_concepts`] and [`update_concept`] sync themselves. Anything that writes
+//! concepts another way (`graph::add_concepts`, the raw `update_concept` query) leaves them for
+//! the next sync; the MCP layer (T3.1) must use the wrappers here, or call [`sync_embeddings`]
+//! after its own writes.
+//!
+//! **Cost of a sync.** Every sync reads every concept's name, description and stored text (one
+//! row each, no vectors) and embeds all that need it, in batches of [`SYNC_BATCH`], each batch one
+//! statement. There is no cap per call: the first sync after concepts were added without an
+//! embedder embeds all of them, and the caller's connection (a `StoreConn`, which pins the store
+//! in the cache) is held throughout. At about 4 ms per text in a batch on the machine measured
+//! (see `docs/graph-model.md`), a few hundred concepts take about a second.
+//!
 //! # Search
 //!
 //! [`search_concepts`] is hybrid: the nearest concepts by vector (`vector_search_nearest`) and
@@ -130,8 +142,10 @@ pub fn check_contract<E: Embedder + ?Sized>(
 // Embedders ------------------------------------------------------------------------------------
 
 /// `BAAI/bge-small-en-v1.5` (384 dims, cosine, normalised) run locally by fastembed on ONNX
-/// Runtime. No API key. The model files (about 130 MB) are downloaded from Hugging Face on
-/// first use into the cache directory and loaded from there afterwards.
+/// Runtime. No API key. The weights are the Xenova ONNX export of the model
+/// (`Xenova/bge-small-en-v1.5` on Hugging Face, about 128 MB), downloaded on first use into the
+/// cache directory (`HF_HOME` if set, which fastembed prefers, else the directory given here) and
+/// loaded from there afterwards.
 pub struct FastEmbedder {
     model: Mutex<fastembed::TextEmbedding>,
     contract: EmbeddingContract,
@@ -248,9 +262,8 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 // Schema -----------------------------------------------------------------------------------------
 
 /// Creates the concept vector index for `contract` (the store's own, from Meta) if it is missing,
-/// then reads it back and refuses one of another size or metric with
-/// [`Error::VectorIndexMismatch`]: `IF NOT EXISTS` matches by name only, so it would silently
-/// keep an index of the wrong size. Run by [`schema::apply`].
+/// then checks it ([`check_vector_index`]): `IF NOT EXISTS` matches by name only, so it would
+/// silently keep an index of the wrong size. Run by [`schema::apply`].
 pub fn apply_vector_index(conn: &mut Connection, contract: &EmbeddingContract) -> Result<()> {
     queries::VECTOR_CONCEPT_INDEX.run(
         conn,
@@ -259,20 +272,29 @@ pub fn apply_vector_index(conn: &mut Connection, contract: &EmbeddingContract) -
             ("metric", s(&contract.metric)),
         ]),
     )?;
+    check_vector_index(conn, contract)
+}
+
+/// Reads the concept vector index back and refuses one that is missing or of another size or
+/// metric than `contract` with [`Error::VectorIndexMismatch`] (a missing index reports
+/// dimension 0). A read: [`schema::open_read_only`] runs it too, so a store whose Meta was
+/// edited fails on open with this error, not with Relate's dimensionality error at search time.
+pub fn check_vector_index(conn: &mut Connection, contract: &EmbeddingContract) -> Result<()> {
     let r = queries::VECTOR_INDEX_CONFIG.run(conn, Default::default())?;
-    let row = r.rows.first().ok_or(Error::NotApplied {
-        query: queries::VECTOR_CONCEPT_INDEX.name,
-    })?;
-    match (&row[0], &row[1]) {
-        (Value::Int(dim), Value::String(metric))
-            if *dim == contract.dim && metric.eq_ignore_ascii_case(&contract.metric) =>
+    let (dim, metric) = match r.rows.first() {
+        Some(row) => (row[0].clone(), row[1].clone()),
+        None => (Value::Int(0), s("missing")),
+    };
+    match (&dim, &metric) {
+        (Value::Int(d), Value::String(m))
+            if *d == contract.dim && m.eq_ignore_ascii_case(&contract.metric) =>
         {
             Ok(())
         }
-        (dim, metric) => Err(Error::VectorIndexMismatch {
+        _ => Err(Error::VectorIndexMismatch {
             index: VECTOR_INDEX,
             index_dim: match dim {
-                Value::Int(d) => *d,
+                Value::Int(d) => d,
                 _ => -1,
             },
             index_metric: match metric {
@@ -414,6 +436,35 @@ fn write_with_retry(conn: &mut Connection, p: queries::Params) -> Result<BTreeSe
             _ => None,
         })
         .collect())
+}
+
+/// Corrects a concept's name and description (`update_concept`), then re-embeds it with
+/// [`sync_embeddings`], so its vector never describes the old text for longer than this call.
+/// Refused with [`Error::EmbeddingMismatch`] before anything is written. Returns `false` for an
+/// unknown id (nothing written). Code that runs the `update_concept` query directly must run
+/// [`sync_embeddings`] afterwards itself; the MCP layer (T3.1) should call this instead.
+pub fn update_concept<E: Embedder + ?Sized>(
+    conn: &mut Connection,
+    embedder: &E,
+    id: &str,
+    name: &str,
+    description: &str,
+) -> Result<bool> {
+    check_contract(conn, embedder)?;
+    match queries::UPDATE_CONCEPT.run(
+        conn,
+        params([
+            ("id", s(id)),
+            ("name", s(name)),
+            ("description", s(description)),
+        ]),
+    ) {
+        Ok(_) => {}
+        Err(Error::NotApplied { .. }) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    sync_embeddings(conn, embedder)?;
+    Ok(true)
 }
 
 /// The stored vector of a concept, or `None` if it has none (or no such concept).

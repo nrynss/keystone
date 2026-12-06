@@ -109,7 +109,6 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 | `schema_concept_status_index` | Range index on `Concept.status` |
 | `schema_answer_answered_at_index` | Range index on `Answer.answered_at` |
 | `schema_concept_fulltext` | Full-text index `concept_text` on `Concept.name`, `Concept.description` (keyword half of `recall`) |
-
 | `vector_concept_index` | Vector index `concept_embedding` on `Concept.embedding`, `$dim` and `$metric` from the stored Meta node. Not in `SCHEMA`: `schema::apply` runs it after `meta_init` (see Embeddings and search) |
 
 ## Rules for queries
@@ -372,8 +371,8 @@ s), the worst case, which only a bulk load reaches.
 `src/embed.rs` embeds concepts and searches them (T5.2).
 
 **Model.** `embed::FastEmbedder` runs fastembed's `BAAI/bge-small-en-v1.5` (384 dims) locally on
-ONNX Runtime; no API key. Its files (about 128 MB) are downloaded from Hugging Face on first use
-into `FASTEMBED_CACHE_DIR` (default `.fastembed_cache` in the working directory, or a directory
+ONNX Runtime; no API key. The weights are the Xenova ONNX export of the model
+(`Xenova/bge-small-en-v1.5`, about 128 MB), downloaded from Hugging Face on first use into `FASTEMBED_CACHE_DIR` (default `.fastembed_cache` in the working directory, or a directory
 given to `FastEmbedder::with_cache_dir`); **`HF_HOME`, when set, overrides both**, because
 fastembed reads it. ONNX Runtime itself is a static library that the `ort` crate downloads at
 build time (`ort-download-binaries`), so the build needs the network once and the binary needs no
@@ -397,7 +396,10 @@ FLOAT32)` fails the statement on a vector of the wrong length.
 **The vector index.** Sized from the stored Meta (never the caller's config), cosine. Relate's
 `CREATE VECTOR INDEX ... IF NOT EXISTS` matches by name only, so an existing index of another size
 would be kept silently; `schema::apply` therefore reads it back (`vector_index_config`) and refuses
-a size or metric that differs from Meta with `Error::VectorIndexMismatch`. Relate stores a vector of
+a size or metric that differs from Meta (or a missing index) with `Error::VectorIndexMismatch`.
+`schema::open_read_only` runs the same check, so a store whose Meta was edited to disagree with
+its index fails on open with that error, not later with Relate's
+`VectorIndexDimensionalityMismatch` at search time. Relate stores a vector of
 the wrong length without error but leaves it out of the index, which is why the write also checks
 the length. The search is an exact scan (the stored quantization option does not affect it), with
 `score = (1 + cos) / 2`: 1 is the same direction, 0.5 orthogonal.
@@ -426,6 +428,21 @@ the text embedded, so a rename between the read and the write leaves it stale fo
 (`Synced.skipped`), never with a vector of the old text. A second sync with nothing changed embeds
 nothing.
 
+**Who triggers a sync.** `embed::add_concepts` and `embed::update_concept` (the `update_concept`
+query, then a sync) sync themselves. Anything that writes concepts another way
+(`graph::add_concepts` alone, the raw `update_concept` query) leaves them for the next sync: the
+MCP layer (T3.1) must call the `embed` wrappers, or `embed::sync_embeddings` after its own writes.
+Until then a renamed concept keeps its old vector (still found by its new words through the
+keyword half).
+
+**Cost of a sync, and its bounds.** Every sync reads one row per concept (name, description,
+stored text; never the vectors) and embeds all that need it, 64 per batch and statement. There is
+no cap per call: the first sync after many concepts were added without an embedder embeds all of
+them in that call, and holds the caller's connection (a `StoreConn`, which pins the store in the
+cache) until it is done. At about 4 ms per text in a batch (see Cost), a few hundred concepts take
+about a second; a bulk import of thousands should call `sync_embeddings` itself, off the request
+path.
+
 **Search.** `embed::search_concepts(conn, embedder, text, limit)` is hybrid: the vector half
 (`vector_search_nearest`) and the keyword half over `concept_text` (`vector_search_keyword`), each
 fetching `2 x limit` candidates, fused by reciprocal rank (`1 / (60 + rank)` from each half,
@@ -447,8 +464,9 @@ it is `Send + Sync`, a mutex serialises calls) and in batches. The vector scan i
 concepts, far below the model's cost at study-guide sizes.
 
 **Tests.** `tests/embed.rs` uses `HashEmbedder` except `real_model_embeds_on_add_persists_and_refuses_other_stores`,
-which is `#[ignore]` because its first run downloads about 128 MB: run it with
-`cargo test --test embed -- --ignored`.
+which is `#[ignore]` because its first run downloads about 128 MB (into `HF_HOME` if set, else
+`FASTEMBED_CACHE_DIR`, else `.fastembed_cache` in the crate directory, which is git-ignored): run
+it with `cargo test --test embed -- --ignored`.
 
 ## Who can read the answer keys
 

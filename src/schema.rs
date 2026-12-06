@@ -97,13 +97,17 @@ pub fn open(path: impl AsRef<Path>, config: &StoreConfig) -> Result<(Database, M
     Ok((db, meta))
 }
 
-/// Opens an existing store read-only, without applying anything, and returns its Meta.
+/// Opens an existing store read-only, without applying anything, and returns its Meta. The
+/// concept vector index is checked against the Meta contract ([`Error::VectorIndexMismatch`]).
 /// This is what the dashboard uses. Fails with [`Error::SchemaVersion`] on a version mismatch
 /// and [`Error::MissingMeta`] if the file was never opened with [`open`].
 pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Database, Meta)> {
     let path = path.as_ref().to_string_lossy();
     let db = Database::open_read_only(path.as_ref())?;
-    let meta = meta(&mut db.connect()?)?;
+    let mut conn = db.connect()?;
+    let meta = meta(&mut conn)?;
+    crate::embed::check_vector_index(&mut conn, &meta.embedding)?;
+    drop(conn);
     Ok((db, meta))
 }
 
