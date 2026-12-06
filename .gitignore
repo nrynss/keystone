@@ -2,3 +2,4 @@
 /spike/
 *.rl.lock
 /.claude/
+/.fastembed_cache/

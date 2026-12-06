@@ -14,7 +14,7 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
 |---|---|---|
 | `Meta` | `key` (`'keystone'`), `schema_version`, `embedding_model`, `embedding_dim`, `embedding_metric`, `embedding_normalized`, `timezone`, `seq`, `created_at` | One per store. The embedding contract (model, dimension, metric `'cosine'`, normalised `true`) and the student's IANA `timezone` (default `'UTC'`) are written when the store is created and never changed; `Meta::check_embedding` refuses a different contract. `seq` is the counter behind `Answer.seq` and `MasteryChange.seq` |
 | `GraphClock` | `key` (`'keystone'`), `version` | One per store, created by `schema::apply`. Every concept-graph change increments `version` first, in its own transaction, so two overlapping changes always write the same node and Relate makes the second one conflict (see Concept-graph writes). Separate from Meta because every answer bumps `Meta.seq`, and answers must not conflict with graph changes |
-| `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3) |
+| `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3). `embedding` (a `VECTOR<FLOAT32>(dim)`) and `embedding_text` (the text it was made from) are written by `embed` (see Embeddings and search); null until then |
 | `Question` | `id`, `kind`, `prompt`, `choice_ids`, `choices`, `created_at` | `kind` is `mcq`, `numeric`, `short_exact` (graded by Keystone) or `free_text` (model-graded). `choice_ids` and `choices` are an mcq's option ids and texts, in order (absent for other kinds). It holds no key |
 | `AnswerKey` | `kind`, then per kind `choice` (mcq), `value`, `tolerance` (numeric), `accepted`, `normalized`, `case_sensitive` (short_exact) or `rubric` (free_text); `created_at` | The answer key of one question, fixed at creation and never changed. Reached only through `HAS_KEY` (see Questions and grading) |
 | `Answer` | `id`, `verbatim`, `correct`, `grader`, `question_kind`, `answered_at`, `day`, `seq`, `graded_at` | `verbatim` is the student's answer as given. `grader` is set by the query from the question's kind, never passed in: `keystone` (mcq, numeric, short_exact; `correct` is always a boolean) or `model` (free_text; `correct` null until the model grades it, then a boolean, with `graded_at`). `question_kind` is copied from the question. `answered_at` is event time (UTC); `day` is the student's local date, computed by the query (see Time) |
@@ -109,9 +109,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 | `schema_concept_status_index` | Range index on `Concept.status` |
 | `schema_answer_answered_at_index` | Range index on `Answer.answered_at` |
 | `schema_concept_fulltext` | Full-text index `concept_text` on `Concept.name`, `Concept.description` (keyword half of `recall`) |
-
-The vector index on concept embeddings is not created yet: it arrives with embeddings (T5.2), sized
-from the Meta node's `embedding_dim`.
+| `vector_concept_index` | Vector index `concept_embedding` on `Concept.embedding`, `$dim` and `$metric` from the stored Meta node. Not in `SCHEMA`: `schema::apply` runs it after `meta_init` (see Embeddings and search) |
 
 ## Rules for queries
 
@@ -368,6 +366,108 @@ The bench also prints the recompute cost per change on those stores (random 200:
 25–30 ms; 10,000: 0.17–0.19 s) and a recompute that writes every count (10,000 concepts: 0.5–0.8
 s), the worst case, which only a bulk load reaches.
 
+## Embeddings and search
+
+`src/embed.rs` embeds concepts and searches them (T5.2).
+
+**Model.** `embed::FastEmbedder` runs fastembed's `BAAI/bge-small-en-v1.5` (384 dims) locally on
+ONNX Runtime; no API key. The weights are the Xenova ONNX export of the model
+(`Xenova/bge-small-en-v1.5`, about 128 MB), downloaded from Hugging Face on first use into `FASTEMBED_CACHE_DIR` (default `.fastembed_cache` in the working directory, or a directory
+given to `FastEmbedder::with_cache_dir`); **`HF_HOME`, when set, overrides both**, because
+fastembed reads it. ONNX Runtime itself is a static library that the `ort` crate downloads at
+build time (`ort-download-binaries`), so the build needs the network once and the binary needs no
+runtime library besides `libstdc++`.
+
+**The `Embedder` trait.** `contract()` (model, dim, metric, normalised) and `embed_texts(texts)`.
+Callers go through `embed::embed`, which checks one vector per text, the right length, finite
+values, and normalises to unit length when the contract says `normalized` (bge already does; the
+check makes the contract true for any implementation). `embed::HashEmbedder` is the deterministic
+fake for tests: a hashed bag of words (FNV-1a into `dim` buckets), so texts sharing words are
+similar, with its own model name `keystone/hashed-words`; `HashEmbedder::with_contract` lets a test
+pose as another model.
+
+**The contract is enforced.** Every function that reads or writes vectors first compares the
+embedder's contract with the store's Meta node (`embed::check_contract`) and refuses any
+difference (model, dimension, metric or normalisation) with `Error::EmbeddingMismatch`, before
+the model runs or anything is written. `vector_set_embeddings` repeats the check in Cypher (a
+mismatched model writes nothing and is `Error::NotApplied`), and `vector(r.embedding, $dim,
+FLOAT32)` fails the statement on a vector of the wrong length.
+
+**The vector index.** Sized from the stored Meta (never the caller's config), cosine. Relate's
+`CREATE VECTOR INDEX ... IF NOT EXISTS` matches by name only, so an existing index of another size
+would be kept silently; `schema::apply` therefore reads it back (`vector_index_config`) and refuses
+a size or metric that differs from Meta (or a missing index) with `Error::VectorIndexMismatch`.
+`schema::open_read_only` runs the same check, so a store whose Meta was edited to disagree with
+its index fails on open with that error, not later with Relate's
+`VectorIndexDimensionalityMismatch` at search time. Relate stores a vector of
+the wrong length without error but leaves it out of the index, which is why the write also checks
+the length. The search is an exact scan (the stored quantization option does not affect it), with
+`score = (1 + cos) / 2`: 1 is the same direction, 0.5 orthogonal.
+
+**What is embedded.** `embed::concept_text(name, description)`: `"{name}: {description}"`, or the
+name alone when there is no description, trimmed. No query instruction prefix: the same vectors
+serve concept-to-concept similarity (duplicate candidates) and search, and bge-small-en-v1.5 works
+without one. The text is stored as `Concept.embedding_text`.
+
+**Embedding on add.** `embed::add_concepts(conn, embedder, materials, concepts, now)` checks the
+contract, runs `graph::add_concepts` (which commits), then `embed::sync_embeddings`. The model never
+runs inside the graph change's transaction: that transaction holds the `GraphClock` and is retried
+up to 5 times on conflict, so inference inside it would make every other graph change conflict
+for as long as the model runs, and would be repeated on every retry. The cost is that the graph
+change and its vectors are two commits; the result (`AddedConcepts`) carries the graph change and
+the sync's own `Result`, so a model failure after the commit is reported, not hidden, and the
+concepts are picked up by the next sync.
+
+**Backfill and staleness.** `sync_embeddings` reads every concept's name, description,
+`embedding_text` and whether it has a vector (`vector_embedding_state`), and embeds those with no
+vector or with `embedding_text` different from `concept_text` now: concepts added through
+`graph::add_concepts` alone, and concepts renamed by `update_concept`. Batches of 64, one
+`vector_set_embeddings` statement each; a write conflict is retried up to 5 times (outside a
+caller's transaction). The write only lands on a concept whose name and description still match
+the text embedded, so a rename between the read and the write leaves it stale for the next sync
+(`Synced.skipped`), never with a vector of the old text. A second sync with nothing changed embeds
+nothing.
+
+**Who triggers a sync.** `embed::add_concepts` and `embed::update_concept` (the `update_concept`
+query, then a sync) sync themselves. Anything that writes concepts another way
+(`graph::add_concepts` alone, the raw `update_concept` query) leaves them for the next sync: the
+MCP layer (T3.1) must call the `embed` wrappers, or `embed::sync_embeddings` after its own writes.
+Until then a renamed concept keeps its old vector (still found by its new words through the
+keyword half).
+
+**Cost of a sync, and its bounds.** Every sync reads one row per concept (name, description,
+stored text; never the vectors) and embeds all that need it, 64 per batch and statement. There is
+no cap per call: the first sync after many concepts were added without an embedder embeds all of
+them in that call, and holds the caller's connection (a `StoreConn`, which pins the store in the
+cache) until it is done. At about 4 ms per text in a batch (see Cost), a few hundred concepts take
+about a second; a bulk import of thousands should call `sync_embeddings` itself, off the request
+path.
+
+**Search.** `embed::search_concepts(conn, embedder, text, limit)` is hybrid: the vector half
+(`vector_search_nearest`) and the keyword half over `concept_text` (`vector_search_keyword`), each
+fetching `2 x limit` candidates, fused by reciprocal rank (`1 / (60 + rank)` from each half,
+ties by id). Relate's own `COMBINE` fusion is behind a preview gate (`RELATE_PREVIEW`, process
+wide), so the fusion is in Rust. Each `ConceptHit` carries the fused `score`, the `similarity`
+when the vector half found it and the raw BM25 `keyword_score` when the keyword half did, so a
+concept with no vector yet is still found by its words. `embed::similar_concepts` is the vector
+half alone, ranked by similarity, for duplicate candidates (the spike found true duplicates and
+merely related concepts both score about 0.89-0.95, so the caller decides). Both are reads and work
+on a read-only store. Bounds: `limit` is capped at 50 (`embed::MAX_RESULTS`), 0 returns nothing;
+the text is cut to 1,000 characters; the keyword half gets at most 32 distinct lower-cased words,
+with every quote, operator, wildcard, field prefix and parenthesis removed, because Relate's
+full-text parser rejects or interprets them (`"x`, `AND`, `name:`, `(` are syntax errors).
+
+**Cost** (one run, this machine, `cargo test --test embed -- --ignored --nocapture`; ONNX Runtime
+uses every core): loading the model from the cache about 1.1 s, embedding one short text about
+24 ms, 32 texts in one batch about 130 ms. So embed once per process (share the `FastEmbedder`;
+it is `Send + Sync`, a mutex serialises calls) and in batches. The vector scan is linear in the
+concepts, far below the model's cost at study-guide sizes.
+
+**Tests.** `tests/embed.rs` uses `HashEmbedder` except `real_model_embeds_on_add_persists_and_refuses_other_stores`,
+which is `#[ignore]` because its first run downloads about 128 MB (into `HF_HOME` if set, else
+`FASTEMBED_CACHE_DIR`, else `.fastembed_cache` in the crate directory, which is git-ignored): run
+it with `cargo test --test embed -- --ignored`.
+
 ## Who can read the answer keys
 
 Keystone never returns a key before the question has been answered: grading happens inside
@@ -388,7 +488,8 @@ file itself.
 
 ## Schema versions
 
-`SCHEMA_VERSION` is 4 (version 3 kept every key as one `AnswerKey.key` string, had no
+`SCHEMA_VERSION` is 5 (version 4 had no `Concept.embedding`, `Concept.embedding_text` or
+`concept_embedding` vector index; version 3 kept every key as one `AnswerKey.key` string, had no
 `Question.choice_ids` and took `Answer.day` from the caller; version 2 had no `GraphClock`;
 version 1 kept the key on `Question` and had no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,
 before changing anything, if the store's version is not exactly this build's: a newer store may

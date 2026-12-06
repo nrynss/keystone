@@ -334,6 +334,17 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "questions_evidence" => params([("concept_id", s("k"))]),
             "meta_check_timezone" => params([("timezone", s("UTC"))]),
+            "vector_concept_index" => params([("dim", Value::Int(384)), ("metric", s("cosine"))]),
+            "vector_search_nearest" => {
+                let v = Value::List(std::sync::Arc::new(vec![Value::Float(0.05); 384]));
+                params([
+                    ("embedding", v),
+                    ("dim", Value::Int(384)),
+                    ("limit", Value::Int(5)),
+                ])
+            }
+            "vector_search_keyword" => params([("text", s("k")), ("limit", Value::Int(5))]),
+            "vector_read_embedding" => params([("id", s("k"))]),
             _ => Params::new(),
         }
     };
@@ -1036,24 +1047,24 @@ fn schema_version_mismatch_is_refused() {
     let config = StoreConfig::default();
     {
         let (db, meta) = schema::open(&path, &config).unwrap();
-        assert_eq!(meta.schema_version, 4);
-        assert_eq!(schema::SCHEMA_VERSION, 4);
+        assert_eq!(meta.schema_version, 5);
+        assert_eq!(schema::SCHEMA_VERSION, 5);
         db.connect()
             .unwrap()
-            .query("MATCH (m:Meta) SET m.schema_version = 5")
+            .query("MATCH (m:Meta) SET m.schema_version = 6")
             .unwrap();
     }
     for _ in 0..2 {
         assert!(matches!(
             schema::open(&path, &config),
             Err(Error::SchemaVersion {
-                stored: 5,
-                supported: 4
+                stored: 6,
+                supported: 5
             })
         ));
         assert!(matches!(
             schema::open_read_only(&path),
-            Err(Error::SchemaVersion { stored: 5, .. })
+            Err(Error::SchemaVersion { stored: 6, .. })
         ));
     }
     // Nothing was applied on the refused open: the store was not touched.
@@ -1064,16 +1075,16 @@ fn schema_version_mismatch_is_refused() {
             c.query("MATCH (m:Meta) RETURN m.schema_version")
                 .unwrap()
                 .rows,
-            vec![vec![Value::Int(5)]]
+            vec![vec![Value::Int(6)]]
         );
-        c.query("MATCH (m:Meta) SET m.schema_version = 3").unwrap();
+        c.query("MATCH (m:Meta) SET m.schema_version = 4").unwrap();
     }
-    // An older store has no migration either.
+    // An older store (here one from before embeddings) has no migration either.
     assert!(matches!(
         schema::open(&path, &config),
         Err(Error::SchemaVersion {
-            stored: 3,
-            supported: 4
+            stored: 4,
+            supported: 5
         })
     ));
 }
@@ -1281,6 +1292,7 @@ fn guarded_writes_never_refuse_silently() {
             "record_answer",
             "questions_grade_free_text",
             "record_mastery_change",
+            "vector_set_embeddings",
         ]
     );
     let q = |text: &'static str| Query { name: "t", text };

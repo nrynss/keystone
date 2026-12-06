@@ -8,7 +8,7 @@ use keystone::grade::{self, Choice, Key, NewQuestion};
 use keystone::queries::{self, Params, Query, params, s};
 use keystone::relate::{Connection, QueryResult, Value};
 use keystone::schema::{self, EmbeddingContract, StoreConfig};
-use keystone::{Error, graph, graph_walk, time};
+use keystone::{Error, embed, graph, graph_walk, time};
 
 fn names(conn: &mut Connection, show: &str) -> BTreeSet<String> {
     conn.query(&format!("{show} YIELD name RETURN name"))
@@ -61,7 +61,12 @@ const EXPECTED_CONSTRAINTS: &[&str] = &[
     "question_id_unique",
     "graph_clock_key_unique",
 ];
-const EXPECTED_INDEXES: &[&str] = &["answer_answered_at", "concept_status", "concept_text"];
+const EXPECTED_INDEXES: &[&str] = &[
+    "answer_answered_at",
+    "concept_status",
+    "concept_text",
+    "concept_embedding",
+];
 
 #[test]
 fn every_query_file_is_registered_and_loads_by_name() {
@@ -686,6 +691,34 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         ] {
             r.ran.insert(q.name);
         }
+        // Embeddings (src/embed.rs). The seed wrote concepts with raw queries, so none has a
+        // vector until the first sync; schema::apply ran the vector index statements.
+        for q in [
+            queries::VECTOR_CONCEPT_INDEX,
+            queries::VECTOR_INDEX_CONFIG,
+            queries::VECTOR_EMBEDDING_STATE,
+            queries::VECTOR_SET_EMBEDDINGS,
+            queries::VECTOR_SEARCH_NEAREST,
+            queries::VECTOR_SEARCH_KEYWORD,
+            queries::VECTOR_READ_EMBEDDING,
+        ] {
+            r.ran.insert(q.name);
+        }
+        let fake = embed::HashEmbedder::with_contract(contract.embedding.clone());
+        assert!(
+            embed::stored_embedding(&mut r.conn, "fractions")
+                .unwrap()
+                .is_none()
+        );
+        let synced = embed::sync_embeddings(&mut r.conn, &fake).unwrap();
+        assert_eq!(synced.embedded.len(), 5);
+        assert!(
+            embed::stored_embedding(&mut r.conn, "fractions")
+                .unwrap()
+                .is_some()
+        );
+        let hits = embed::search_concepts(&mut r.conn, &fake, "parts of a whole", 3).unwrap();
+        assert_eq!(hits[0].id, "fractions");
         let n = graph::change(&mut r.conn, |_| Ok(())).unwrap().1;
         assert_eq!(n, 3, "fractions, division and ratios gain dependents");
         let deps: Vec<_> = graph_walk::concept_dependents(&mut r.conn, "fractions")

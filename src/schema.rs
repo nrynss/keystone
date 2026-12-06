@@ -12,7 +12,7 @@ use crate::time;
 use crate::{Error, Result};
 
 /// Version of the graph model in `docs/graph-model.md`, stored on the Meta node.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// The embedding model, dimension and vector convention a store's vectors are made with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,17 +97,23 @@ pub fn open(path: impl AsRef<Path>, config: &StoreConfig) -> Result<(Database, M
     Ok((db, meta))
 }
 
-/// Opens an existing store read-only, without applying anything, and returns its Meta.
+/// Opens an existing store read-only, without applying anything, and returns its Meta. The
+/// concept vector index is checked against the Meta contract ([`Error::VectorIndexMismatch`]).
 /// This is what the dashboard uses. Fails with [`Error::SchemaVersion`] on a version mismatch
 /// and [`Error::MissingMeta`] if the file was never opened with [`open`].
 pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Database, Meta)> {
     let path = path.as_ref().to_string_lossy();
     let db = Database::open_read_only(path.as_ref())?;
-    let meta = meta(&mut db.connect()?)?;
+    let mut conn = db.connect()?;
+    let meta = meta(&mut conn)?;
+    crate::embed::check_vector_index(&mut conn, &meta.embedding)?;
+    drop(conn);
     Ok((db, meta))
 }
 
-/// Applies every schema statement, then creates the Meta and GraphClock nodes if they are missing.
+/// Applies every schema statement, then creates the Meta and GraphClock nodes if they are missing,
+/// then the concept vector index sized from the stored Meta ([`crate::embed::apply_vector_index`],
+/// which refuses an existing index of another size with [`Error::VectorIndexMismatch`]).
 /// Returns the Meta node as stored (which may hold a different embedding contract).
 ///
 /// A store written by another schema version is refused before anything is changed.
@@ -141,6 +147,7 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
     // An existing store keeps its own timezone, which an older build may have accepted.
     check_store_timezone(conn, &meta.timezone)?;
     queries::GRAPH_CLOCK_INIT.run_applied(conn, Default::default())?;
+    crate::embed::apply_vector_index(conn, &meta.embedding)?;
     Ok(meta)
 }
 
