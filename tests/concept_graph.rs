@@ -353,6 +353,15 @@ fn dependents_on_the_4x9_diamond_are_correct_and_fast() {
         .run(&mut st.conn, Default::default())
         .unwrap();
     assert_eq!(r.rows, vec![vec![s("L8_0"), Value::Int(0), Value::Int(32)]]);
+
+    // A missing stored count is reported too, not hidden by `n <> null`.
+    st.conn
+        .query("MATCH (c:Concept {id: 'L8_0'}) REMOVE c.dependents")
+        .unwrap();
+    let r = queries::AUDIT_DEPENDENTS
+        .run(&mut st.conn, Default::default())
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![s("L8_0"), Value::Null, Value::Int(32)]]);
 }
 
 #[test]
