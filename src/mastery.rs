@@ -1,9 +1,10 @@
-//! Mastery ladder earned from Keystone-graded evidence.
+//! Mastery ladder and spaced-repetition review intervals earned from Keystone-graded evidence.
 //!
 //! A concept's status moves one rung per Keystone-graded answer along:
 //! `not_started` -> `seen` -> `practising` -> `mastered`, with demotion to `slipped` on a
-//! wrong answer from `mastered` or `due`. Model-graded (`free_text`) answers never count as
-//! evidence and never trigger a mastery change or slip.
+//! wrong answer from `mastered` or `due`, and transition `mastered` -> `due` via
+//! [`apply_due_reviews`] once its review interval elapses. Model-graded (`free_text`) answers
+//! never count as evidence and never trigger a mastery change or slip.
 //!
 //! # Scoring and gates
 //!
@@ -47,6 +48,10 @@ pub const MIN_DISTINCT_DAYS: i64 = 3;
 pub const SPREAD_CAP_DAYS: i64 = 14;
 /// Post-slip cooldown duration, in hours (2 UTC days).
 pub const COOLDOWN_HOURS: i64 = 48;
+/// Initial review interval (in days) for new concepts and after a slip.
+pub const INITIAL_REVIEW_INTERVAL_DAYS: i64 = 3;
+/// Safe upper bound on `review_interval_days` (100 years) so `interval * 86_400` never overflows.
+pub const MAX_REVIEW_INTERVAL_DAYS: i64 = 36_500;
 
 const CAP_SECS: i128 = (SPREAD_CAP_DAYS as i128) * 86_400;
 
@@ -110,6 +115,20 @@ pub struct LadderReport {
     pub gates_met: bool,
     pub cooldown_until: Option<String>,
     pub in_cooldown: bool,
+    pub review_interval_days: i64,
+    pub due_at: Option<String>,
+}
+
+/// A `mastered` concept whose review interval has elapsed as of the query timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueConcept {
+    pub id: String,
+    pub name: String,
+    pub review_interval_days: i64,
+    pub last_correct_at: Option<String>,
+    pub mastered_at: Option<String>,
+    pub due_at: String,
+    pub dependents: i64,
 }
 
 /// A persisted `MasteryChange` written when a graded answer moved the concept to another rung.
@@ -174,6 +193,7 @@ pub struct Decision {
     pub set_last_correct: bool,
     pub set_mastered: bool,
     pub set_slipped: bool,
+    pub next_review_interval_days: Option<i64>,
 }
 
 /// Pure state-machine and gate decision for one newly graded Keystone answer (`answer_id` in
@@ -188,11 +208,20 @@ pub fn decide(
     subject_start: Option<&str>,
     history_cooldown_until: Option<&str>,
     slipped_at: Option<&str>,
+    review_interval_days: i64,
+    last_correct_at: Option<&str>,
+    mastered_at: Option<&str>,
 ) -> Result<Decision> {
     if prior_slips < 0 {
         return Err(Error::BadValue {
             field: "prior_slips",
             value: prior_slips.to_string(),
+        });
+    }
+    if review_interval_days < 1 {
+        return Err(Error::BadValue {
+            field: "review_interval_days",
+            value: review_interval_days.to_string(),
         });
     }
     let parsed = parse_evidence_answers(evidence)?;
@@ -224,6 +253,12 @@ pub fn decide(
     let slipped_ts = slipped_at
         .map(|s| parse_utc_str("slipped_at", s))
         .transpose()?;
+    let prior_last_correct_ts = last_correct_at
+        .map(|s| parse_utc_str("last_correct_at", s))
+        .transpose()?;
+    let prior_mastered_ts = mastered_at
+        .map(|s| parse_utc_str("mastered_at", s))
+        .transpose()?;
 
     let base = compute_report(
         concept_id,
@@ -234,6 +269,9 @@ pub fn decide(
         subject_start_ts,
         history_cooldown_ts,
         slipped_ts,
+        review_interval_days,
+        prior_last_correct_ts,
+        prior_mastered_ts,
     )?;
     let mastered_eligible = base.score >= MASTERED_SCORE && base.gates_met && !base.in_cooldown;
     let next_status = match (current_status, trigger.correct) {
@@ -260,6 +298,40 @@ pub fn decide(
     let slipped_now = transitioned && next_status == Status::Slipped;
     let set_slipped = slipped_now || (current_status == Status::Slipped && !trigger.correct);
 
+    let effective_last_correct_ts = if set_last_correct {
+        max_opt(prior_last_correct_ts, Some(at_ts))
+    } else {
+        prior_last_correct_ts
+    };
+    let effective_mastered_ts = if set_mastered {
+        max_opt(prior_mastered_ts, Some(at_ts))
+    } else {
+        prior_mastered_ts
+    };
+
+    let next_review_interval_days = if slipped_now {
+        Some(INITIAL_REVIEW_INTERVAL_DAYS)
+    } else if current_status == Status::Mastered && trigger.correct && is_newest {
+        match prior_last_correct_ts.or(prior_mastered_ts) {
+            Some(anchor) => {
+                let due_ts = add_interval_days(anchor, review_interval_days)?;
+                if at_ts > anchor && at_ts < due_ts {
+                    Some(
+                        review_interval_days
+                            .saturating_mul(2)
+                            .min(MAX_REVIEW_INTERVAL_DAYS),
+                    )
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let effective_interval = next_review_interval_days.unwrap_or(review_interval_days);
+
     if slipped_now {
         let slips = prior_slips + 1;
         let effective_slipped_ts = max_opt(slipped_ts, Some(at_ts));
@@ -272,6 +344,9 @@ pub fn decide(
             subject_start_ts,
             history_cooldown_ts,
             effective_slipped_ts,
+            effective_interval,
+            effective_last_correct_ts,
+            effective_mastered_ts,
         )?;
         let cooldown = add_cooldown(at_ts)?.to_string();
         let reason = format!(
@@ -292,6 +367,7 @@ pub fn decide(
             set_last_correct,
             set_mastered,
             set_slipped,
+            next_review_interval_days,
         });
     }
 
@@ -308,6 +384,9 @@ pub fn decide(
             subject_start_ts,
             history_cooldown_ts,
             effective_slipped_ts,
+            effective_interval,
+            effective_last_correct_ts,
+            effective_mastered_ts,
         )?;
         return Ok(Decision {
             report,
@@ -316,6 +395,7 @@ pub fn decide(
             set_last_correct,
             set_mastered,
             set_slipped,
+            next_review_interval_days,
         });
     }
 
@@ -342,6 +422,13 @@ pub fn decide(
         };
         let mut report = base;
         report.status = next_status;
+        report.review_interval_days = effective_interval;
+        report.due_at = compute_due_at(
+            next_status,
+            effective_interval,
+            effective_last_correct_ts,
+            effective_mastered_ts,
+        )?;
         return Ok(Decision {
             report,
             next_status,
@@ -356,16 +443,27 @@ pub fn decide(
             set_last_correct,
             set_mastered,
             set_slipped,
+            next_review_interval_days,
         });
     }
 
+    let mut report = base;
+    report.review_interval_days = effective_interval;
+    report.due_at = compute_due_at(
+        next_status,
+        effective_interval,
+        effective_last_correct_ts,
+        effective_mastered_ts,
+    )?;
+
     Ok(Decision {
-        report: base,
+        report,
         next_status,
         transition: None,
         set_last_correct,
         set_mastered,
         set_slipped,
+        next_review_interval_days,
     })
 }
 
@@ -388,12 +486,129 @@ pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Re
         subject_start,
         history.cooldown_until,
         concept.slipped_at,
+        concept.review_interval_days,
+        concept.last_correct_at,
+        concept.mastered_at,
     )
 }
 
+/// Lists all `mastered` concepts whose review interval has elapsed as of `now` (UTC RFC 3339
+/// with a `Z`), ordered by overdue elapsed time descending (then concept id ascending).
+///
+/// Read-only; works on connections opened with [`crate::schema::open_read_only`].
+pub fn list_due_for_review(conn: &mut Connection, now: &str) -> Result<Vec<DueConcept>> {
+    time::check_utc("now", Some(&s(now)))?;
+    let r = queries::DUE_FOR_REVIEW.run(conn, params([("now", s(now))]))?;
+    let mut out = Vec::with_capacity(r.rows.len());
+    for row in 0..r.rows.len() {
+        let id = string_at(&r, row, "id")?;
+        let name = string_at(&r, row, "name")?;
+        let status = Status::parse(&string_at(&r, row, "status")?)?;
+        if status != Status::Mastered {
+            return Err(Error::BadValue {
+                field: "status",
+                value: status.as_str().to_string(),
+            });
+        }
+        let review_interval_days = int_at(&r, row, "review_interval_days")?;
+        if review_interval_days < 1 {
+            return Err(Error::BadValue {
+                field: "review_interval_days",
+                value: review_interval_days.to_string(),
+            });
+        }
+        let last_correct_ts = opt_ts_at(&r, row, "last_correct_at")?;
+        let mastered_ts = opt_ts_at(&r, row, "mastered_at")?;
+        let anchor = last_correct_ts
+            .or(mastered_ts)
+            .ok_or_else(|| Error::BadValue {
+                field: "last_correct_at",
+                value: "missing anchor".into(),
+            })?;
+        let due_at = add_interval_days(anchor, review_interval_days)?.to_string();
+        let dependents = int_at(&r, row, "dependents")?;
+        out.push(DueConcept {
+            id,
+            name,
+            review_interval_days,
+            last_correct_at: last_correct_ts.map(|ts| ts.to_string()),
+            mastered_at: mastered_ts.map(|ts| ts.to_string()),
+            due_at,
+            dependents,
+        });
+    }
+    Ok(out)
+}
+
+/// Transitions every `mastered` concept whose review interval has elapsed as of `now` (UTC RFC
+/// 3339 with a `Z`) to `due`, writing a `MasteryChange` with `evidence: []` for each.
+///
+/// Runs inside one transaction (retrying on `relate::Error::Conflict` up to
+/// [`crate::graph::MAX_ATTEMPTS`] times when no transaction is open, or joining the caller's
+/// transaction and rolling the whole transaction back with [`Error::RolledBack`] on failure).
+/// `change_id_for` receives each due concept's id and may be called again on conflict retry; each
+/// generated id is validated with [`grade::check_id`]. Idempotent: re-running at the same or
+/// later `now` returns an empty `Vec`.
+pub fn apply_due_reviews(
+    conn: &mut Connection,
+    now: &str,
+    mut change_id_for: impl FnMut(&str) -> String,
+) -> Result<Vec<Transition>> {
+    time::check_utc("now", Some(&s(now)))?;
+    in_tx(conn, |conn| {
+        let due = list_due_for_review(conn, now)?;
+        let mut transitions = Vec::with_capacity(due.len());
+        for item in due {
+            let change_id = change_id_for(&item.id);
+            grade::check_id("mastery_change", &change_id)?;
+            let report = evaluate_concept(conn, &item.id, now)?;
+            let reason = format!("review interval {}d elapsed", item.review_interval_days);
+            let r = queries::RECORD_MASTERY_CHANGE.run(
+                conn,
+                params([
+                    ("id", s(&change_id)),
+                    ("concept_id", s(&item.id)),
+                    ("to", s(Status::Due.as_str())),
+                    ("at", s(now)),
+                    ("reason", s(&reason)),
+                    ("evidence", str_list(std::iter::empty::<&str>())),
+                    ("score", Value::Int(report.score)),
+                    ("distinct_questions", Value::Int(report.distinct_questions)),
+                    ("distinct_days", Value::Int(report.distinct_days)),
+                    ("spread_met", Value::Bool(report.spread_met)),
+                    ("cooldown_until", Value::Null),
+                ]),
+            )?;
+            let linked = int_at(&r, 0, "linked")?;
+            if linked != 0 {
+                return Err(Error::BadValue {
+                    field: "linked",
+                    value: format!("{linked} != 0"),
+                });
+            }
+            transitions.push(Transition {
+                id: change_id,
+                from: Status::Mastered,
+                to: Status::Due,
+                at: now.to_string(),
+                reason,
+                score: report.score,
+                distinct_questions: report.distinct_questions,
+                distinct_days: report.distinct_days,
+                spread_met: report.spread_met,
+                cooldown_until: None,
+                evidence: Vec::new(),
+                linked,
+            });
+        }
+        Ok(transitions)
+    })
+}
+
 /// Evaluates the mastery ladder for `concept_id` after `answer_id` was recorded, updating
-/// concept timestamps monotonically and writing a `MasteryChange` (with `change_id`) if the
-/// status changed.
+/// concept timestamps monotonically, updating `review_interval_days` (doubling on an on-time
+/// `mastered` review or resetting to [`INITIAL_REVIEW_INTERVAL_DAYS`] on a slip), and writing a
+/// `MasteryChange` (with `change_id`) if the status changed.
 ///
 /// Runs inside one transaction: when `conn` has no open transaction, retries on
 /// `relate::Error::Conflict` up to [`crate::graph::MAX_ATTEMPTS`] times and rolls back on error;
@@ -444,6 +659,9 @@ fn evaluate_after_answer_in_tx(
             subject_start,
             history.cooldown_until,
             concept.slipped_at,
+            concept.review_interval_days,
+            concept.last_correct_at,
+            concept.mastered_at,
         )?;
         return Ok(Evaluation {
             report,
@@ -467,6 +685,8 @@ fn evaluate_after_answer_in_tx(
     let subject_start_str = subject_start.map(|ts| ts.to_string());
     let history_cooldown_str = history.cooldown_until.map(|ts| ts.to_string());
     let slipped_at_str = concept.slipped_at.map(|ts| ts.to_string());
+    let last_correct_at_str = concept.last_correct_at.map(|ts| ts.to_string());
+    let mastered_at_str = concept.mastered_at.map(|ts| ts.to_string());
 
     let decision = decide(
         concept_id,
@@ -477,6 +697,9 @@ fn evaluate_after_answer_in_tx(
         subject_start_str.as_deref(),
         history_cooldown_str.as_deref(),
         slipped_at_str.as_deref(),
+        concept.review_interval_days,
+        last_correct_at_str.as_deref(),
+        mastered_at_str.as_deref(),
     )?;
 
     if decision.set_last_correct || decision.set_mastered || decision.set_slipped {
@@ -488,6 +711,16 @@ fn evaluate_after_answer_in_tx(
                 ("set_last_correct", Value::Bool(decision.set_last_correct)),
                 ("set_mastered", Value::Bool(decision.set_mastered)),
                 ("set_slipped", Value::Bool(decision.set_slipped)),
+            ]),
+        )?;
+    }
+
+    if let Some(days) = decision.next_review_interval_days {
+        queries::MASTERY_SET_REVIEW_INTERVAL.run(
+            conn,
+            params([
+                ("concept_id", s(concept_id)),
+                ("review_interval_days", Value::Int(days)),
             ]),
         )?;
     }
@@ -592,6 +825,9 @@ pub fn submit_and_evaluate(
 
 struct ConceptState {
     status: Status,
+    review_interval_days: i64,
+    last_correct_at: Option<Timestamp>,
+    mastered_at: Option<Timestamp>,
     slipped_at: Option<Timestamp>,
 }
 
@@ -673,6 +909,35 @@ fn add_cooldown(ts: Timestamp) -> Result<Timestamp> {
         })
 }
 
+fn add_interval_days(ts: Timestamp, days: i64) -> Result<Timestamp> {
+    let secs = days.checked_mul(86_400).ok_or_else(|| Error::BadValue {
+        field: "review_interval_days",
+        value: days.to_string(),
+    })?;
+    ts.checked_add(SignedDuration::from_secs(secs))
+        .map_err(|_| Error::BadValue {
+            field: "due_at",
+            value: ts.to_string(),
+        })
+}
+
+fn compute_due_at(
+    status: Status,
+    review_interval_days: i64,
+    last_correct_at: Option<Timestamp>,
+    mastered_at: Option<Timestamp>,
+) -> Result<Option<String>> {
+    if !matches!(status, Status::Mastered | Status::Due) {
+        return Ok(None);
+    }
+    let Some(anchor) = last_correct_at.or(mastered_at) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        add_interval_days(anchor, review_interval_days)?.to_string(),
+    ))
+}
+
 fn max_opt(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.max(y)),
@@ -691,7 +956,16 @@ fn compute_report(
     subject_start: Option<Timestamp>,
     history_cooldown: Option<Timestamp>,
     slipped_at: Option<Timestamp>,
+    review_interval_days: i64,
+    last_correct_at: Option<Timestamp>,
+    mastered_at: Option<Timestamp>,
 ) -> Result<LadderReport> {
+    if review_interval_days < 1 {
+        return Err(Error::BadValue {
+            field: "review_interval_days",
+            value: review_interval_days.to_string(),
+        });
+    }
     let mut distinct_questions = BTreeSet::new();
     let mut distinct_days = BTreeSet::new();
     let mut min_correct_ts: Option<Timestamp> = None;
@@ -730,6 +1004,7 @@ fn compute_report(
     let slip_cooldown = slipped_at.map(add_cooldown).transpose()?;
     let cooldown_ts = max_opt(history_cooldown, slip_cooldown);
     let in_cooldown = cooldown_ts.is_some_and(|cu| at_ts < cu);
+    let due_at = compute_due_at(status, review_interval_days, last_correct_at, mastered_at)?;
 
     Ok(LadderReport {
         concept_id: concept_id.to_string(),
@@ -745,6 +1020,8 @@ fn compute_report(
         gates_met,
         cooldown_until: cooldown_ts.map(|ts| ts.to_string()),
         in_cooldown,
+        review_interval_days,
+        due_at,
     })
 }
 
@@ -755,6 +1032,9 @@ fn read_concept(conn: &mut Connection, concept_id: &str) -> Result<ConceptState>
     }
     Ok(ConceptState {
         status: Status::parse(&string_at(&r, 0, "status")?)?,
+        review_interval_days: int_at(&r, 0, "review_interval_days")?,
+        last_correct_at: opt_ts_at(&r, 0, "last_correct_at")?,
+        mastered_at: opt_ts_at(&r, 0, "mastered_at")?,
         slipped_at: opt_ts_at(&r, 0, "slipped_at")?,
     })
 }

@@ -448,6 +448,7 @@ queries! {
     QUESTIONS_GRADE_FREE_TEXT => "questions_grade_free_text",
     RECORD_MASTERY_CHANGE => "record_mastery_change",
     MASTERY_TOUCH_TIMESTAMPS => "mastery_touch_timestamps",
+    MASTERY_SET_REVIEW_INTERVAL => "mastery_set_review_interval",
     // Reads.
     READ_CONCEPT => "read_concept",
     LIST_CONCEPTS => "list_concepts",
@@ -463,6 +464,7 @@ queries! {
     CONCEPT_HISTORY => "concept_history",
     MASTERY_SUBJECT_START => "mastery_subject_start",
     MASTERY_ANSWER_TIMESTAMP => "mastery_answer_timestamp",
+    DUE_FOR_REVIEW => "due_for_review",
     // Embeddings and concept search (src/embed.rs). The vector index is created by
     // `schema::apply` after the Meta node, sized from it, so it is not in `SCHEMA`.
     VECTOR_CONCEPT_INDEX => "vector_concept_index",
