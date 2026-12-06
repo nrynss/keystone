@@ -54,7 +54,7 @@ test("loads a student's data and updates without a reload after an answer", asyn
 
   submitAnswer();
   await expect(page.getByTestId("answers-total")).toHaveText("1");
-  await expect(page.getByTestId("answer-a1")).toContainText("answer number 1");
+  await expect(page.getByTestId("answer-a1")).toContainText("0.4");
   await expect(page.getByTestId("answer-a1")).toContainText("incorrect");
 
   submitAnswer();
@@ -113,5 +113,5 @@ for (const scheme of ["light", "dark"] as const) {
     });
     expect(violations).toEqual([]);
   });
-}
+  });
 }

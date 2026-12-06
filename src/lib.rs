@@ -4,6 +4,8 @@
 //! ([`schema`]) and the named Cypher queries in `queries/*.cypher` ([`queries`]).
 
 pub mod dashboard;
+pub mod embed;
+pub mod grade;
 pub mod graph;
 pub mod graph_walk;
 pub mod queries;
@@ -43,6 +45,25 @@ pub enum Error {
     UnknownConcept(String),
     #[error("no material `{0}`")]
     UnknownMaterial(String),
+    #[error("no question `{0}`")]
+    UnknownQuestion(String),
+    #[error("invalid question `{id}`: {why}")]
+    BadQuestion { id: String, why: String },
+    #[error("cannot grade this answer to `{question}`: {why}; nothing was recorded")]
+    BadAnswer { question: String, why: String },
+    #[error("the key of question `{0}` is hidden until the question has been answered")]
+    KeyHidden(String),
+    #[error("invalid {what} id `{id}`: {why}")]
+    BadId {
+        what: &'static str,
+        id: String,
+        why: &'static str,
+    },
+    #[error(
+        "`{query}` uses `${param}` inside a temporal function in a form Keystone cannot check; \
+         pass it as the whole argument of datetime(...) or date(...)"
+    )]
+    UncheckedTimeParam { query: &'static str, param: String },
     #[error(
         "{cause}; the concept-graph change ran inside the caller's transaction, \
          so that whole transaction was rolled back"
@@ -65,6 +86,19 @@ pub enum Error {
     SchemaVersion { stored: i64, supported: i64 },
     #[error("unexpected value in `{field}`: {value}")]
     BadValue { field: &'static str, value: String },
+    #[error("embedding model failed: {0}")]
+    Embedding(String),
+    #[error(
+        "vector index `{index}` is {index_dim} dims, {index_metric}, but the store's embedding \
+         contract says {dim} dims, {metric}; the store was changed outside Keystone"
+    )]
+    VectorIndexMismatch {
+        index: &'static str,
+        index_dim: i64,
+        index_metric: String,
+        dim: i64,
+        metric: String,
+    },
     #[error(
         "embedding contract mismatch: store was embedded with {stored_model} ({stored_dim} dims, \
          {stored_metric}, normalized: {stored_normalized}), this build uses {model} ({dim} dims, \

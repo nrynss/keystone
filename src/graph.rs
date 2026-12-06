@@ -174,8 +174,8 @@ pub fn add_concepts(
                 let r = queries::LINK_CONCEPT_MATERIAL.run(
                     conn,
                     params([("concept_id", s(&c.id)), ("material_id", s(m))]),
-                )?;
-                if r.rows.is_empty() {
+                );
+                if refused(r)?.is_none() {
                     return Err(Error::UnknownMaterial(m.clone()));
                 }
             }
@@ -207,8 +207,8 @@ pub fn add_requires(conn: &mut Connection, from: &str, to: &str) -> Result<usize
 /// harmless), and [`Error::UnknownConcept`] when either concept does not exist.
 pub fn remove_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
     Ok(change(conn, |conn| {
-        let r = queries::DELETE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]))?;
-        if r.rows.is_empty() {
+        let r = queries::DELETE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]));
+        if refused(r)?.is_none() {
             check_concepts_exist(conn, [from, to])?;
             return Ok(false);
         }
@@ -220,8 +220,8 @@ pub fn remove_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bo
 /// Runs the guarded `create_requires`: `true` if it created the edge, `false` if the edge was
 /// already there, and when it refuses, a typed error that says why.
 fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
-    let r = queries::CREATE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]))?;
-    if !r.rows.is_empty() {
+    let r = queries::CREATE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]));
+    if let Some(r) = refused(r)? {
         return flag(&r, "created");
     }
     check_concepts_exist(conn, [from, to])?;
@@ -248,6 +248,16 @@ fn check_concepts_exist<'a>(
         }
     }
     Ok(())
+}
+
+/// A guarded write's result with its refusal ([`Error::NotApplied`]) as `None`, for the callers
+/// here that work out why it was refused.
+fn refused(r: Result<QueryResult>) -> Result<Option<QueryResult>> {
+    match r {
+        Ok(r) => Ok(Some(r)),
+        Err(Error::NotApplied { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The boolean column `name` of the first row.

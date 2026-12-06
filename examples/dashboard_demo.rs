@@ -13,8 +13,7 @@ use std::sync::Arc;
 
 use keystone::dashboard::{self, ChangeFeed, ChangeKind};
 use keystone::graph::{self, NewConcept};
-use keystone::queries::{self, params, s};
-use keystone::relate::Value;
+use keystone::grade::{self, Key, NewQuestion};
 use keystone::schema::StoreConfig;
 use keystone::store::StoreManager;
 
@@ -44,17 +43,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             NOW,
         )?;
-        queries::CREATE_QUESTION.run_applied(
+        grade::create_question(
             conn,
-            params([
-                ("id", s("q1")),
-                ("concept_id", s("fractions")),
-                ("kind", s("short_exact")),
-                ("prompt", s("What is 1/2 as a decimal?")),
-                ("key", s("0.5")),
-                ("choices", Value::Null),
-                ("now", s(NOW)),
-            ]),
+            &NewQuestion {
+                id: "q1".into(),
+                concept_id: "fractions".into(),
+                prompt: "What is 1/2 as a decimal?".into(),
+                choices: vec![],
+                key: Key::ShortExact {
+                    accepted: vec!["0.5".into()],
+                    case_sensitive: false,
+                },
+            },
+            NOW,
         )?;
         Ok(())
     })?;
@@ -69,18 +70,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
                 n += 1;
+                // Odd answers are wrong, even ones right ("0.5").
+                let said = if n % 2 == 0 { "0.5" } else { "0.4" };
                 let res = manager.with_connection("ann", |conn| {
-                    queries::RECORD_ANSWER.run_applied(
+                    grade::submit_answer(
                         conn,
-                        params([
-                            ("id", s(&format!("a{n}"))),
-                            ("question_id", s("q1")),
-                            ("verbatim", s(&format!("answer number {n}"))),
-                            ("correct", Value::Bool(n % 2 == 0)),
-                            ("grader", s("keystone")),
-                            ("answered_at", s(&format!("2026-12-01T10:{n:02}:00Z"))),
-                            ("day", s("2026-12-01")),
-                        ]),
+                        "q1",
+                        &format!("a{n}"),
+                        said,
+                        &format!("2026-12-01T10:{n:02}:00Z"),
                     )?;
                     Ok(())
                 });

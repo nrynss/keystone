@@ -9,8 +9,7 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use keystone::dashboard::{self, ChangeFeed, ChangeKind};
 use keystone::graph::{self, NewConcept};
-use keystone::queries::{self, params, s};
-use keystone::relate::Value;
+use keystone::grade::{self, Key, NewQuestion};
 use keystone::schema::StoreConfig;
 use keystone::store::StoreManager;
 use serde_json::Value as Json;
@@ -47,17 +46,19 @@ fn fixture() -> Fixture {
                 ],
                 NOW,
             )?;
-            queries::CREATE_QUESTION.run_applied(
+            grade::create_question(
                 conn,
-                params([
-                    ("id", s("q1")),
-                    ("concept_id", s("fractions")),
-                    ("kind", s("short_exact")),
-                    ("prompt", s("What is 1/2 as a decimal?")),
-                    ("key", s(SECRET)),
-                    ("choices", Value::Null),
-                    ("now", s(NOW)),
-                ]),
+                &NewQuestion {
+                    id: "q1".into(),
+                    concept_id: "fractions".into(),
+                    prompt: "What is 1/2 as a decimal?".into(),
+                    choices: vec![],
+                    key: Key::ShortExact {
+                        accepted: vec![SECRET.into()],
+                        case_sensitive: false,
+                    },
+                },
+                NOW,
             )?;
             Ok(())
         })
@@ -99,21 +100,12 @@ async fn get_json(app: &Router, uri: &str) -> (StatusCode, Json) {
     (status, serde_json::from_str(&body).unwrap())
 }
 
-fn record_answer(f: &Fixture, id: &str, verbatim: &str, correct: bool, at: &str) {
+/// Records an answer the way a writer does: `grade::submit_answer`. (Wrong guesses only: the
+/// accepted answer is the secret, which must never reach a response.)
+fn record_answer(f: &Fixture, id: &str, verbatim: &str, at: &str) {
     f.manager
         .with_connection("ann", |conn| {
-            queries::RECORD_ANSWER.run_applied(
-                conn,
-                params([
-                    ("id", s(id)),
-                    ("question_id", s("q1")),
-                    ("verbatim", s(verbatim)),
-                    ("correct", Value::Bool(correct)),
-                    ("grader", s("keystone")),
-                    ("answered_at", s(at)),
-                    ("day", s("2026-12-01")),
-                ]),
-            )?;
+            grade::submit_answer(conn, "q1", id, verbatim, at)?;
             Ok(())
         })
         .unwrap();
@@ -224,7 +216,7 @@ async fn json_endpoints_read_the_named_queries() {
 #[tokio::test]
 async fn answer_keys_are_never_in_any_response() {
     let f = fixture();
-    record_answer(&f, "a1", "0.5", true, "2026-12-01T10:00:00Z");
+    record_answer(&f, "a1", "0.5", "2026-12-01T10:00:00Z");
     for uri in [
         "/api/students",
         "/api/students/ann/concepts",
@@ -240,14 +232,15 @@ async fn answer_keys_are_never_in_any_response() {
 #[tokio::test]
 async fn answers_are_newest_first_with_timestamps_and_a_limit() {
     let f = fixture();
-    record_answer(&f, "a1", "0.4", false, "2026-12-01T10:00:00Z");
-    record_answer(&f, "a2", "0.5", true, "2026-12-01T11:00:00Z");
+    record_answer(&f, "a1", "0.4", "2026-12-01T10:00:00Z");
+    record_answer(&f, "a2", "0.5", "2026-12-01T11:00:00Z");
     let (status, body) = get_json(&f.app, "/api/students/ann/answers").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["total"], 2);
     assert_eq!(body["answers"][0]["id"], "a2");
     assert_eq!(body["answers"][0]["verbatim"], "0.5");
-    assert_eq!(body["answers"][0]["correct"], true);
+    assert_eq!(body["answers"][0]["correct"], false);
+    assert_eq!(body["answers"][0]["grader"], "keystone");
     assert_eq!(body["answers"][0]["concept_id"], "fractions");
     let at = body["answers"][0]["answered_at"].as_str().unwrap();
     assert!(at.starts_with("2026-12-01T11:00:00"), "{at}");
@@ -271,7 +264,7 @@ async fn sse_client_hears_an_answer_and_a_fresh_fetch_shows_it() {
     // Another student's change is not delivered to this stream.
     f.feed.publish("someone-else", ChangeKind::Answer);
     // The writer commits, then publishes.
-    record_answer(&f, "a1", "0.5", true, "2026-12-01T10:00:00Z");
+    record_answer(&f, "a1", "0.5", "2026-12-01T10:00:00Z");
     f.feed.publish("ann", ChangeKind::Answer);
 
     let frame = sse.next_frame().await;

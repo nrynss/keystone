@@ -10,3 +10,4 @@
 /web/static/theme-init.js
 /web/test-results/
 /web/playwright-report/
+/.fastembed_cache/
