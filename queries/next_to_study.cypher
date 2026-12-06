@@ -9,7 +9,7 @@ WITH c, collect(p) AS prereqs
 WHERE all(p IN prereqs WHERE p.status = 'mastered')
 OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)
   WHERE a.grader = 'keystone'
-WITH c, max(a.answered_at) AS last_practiced_at, count(a) AS evidence_count
+WITH c, max(a.answered_at) AS last_practiced_at, count(DISTINCT a) AS evidence_count
 ORDER BY CASE c.status WHEN 'slipped' THEN 0 WHEN 'due' THEN 1 ELSE 2 END ASC,
          c.dependents DESC,
          CASE WHEN last_practiced_at IS NULL THEN 1 ELSE 0 END ASC,

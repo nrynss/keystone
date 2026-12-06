@@ -307,9 +307,9 @@ Review scheduling tracks when a `mastered` concept needs a refresher without run
 
 ## Study order and why
 
-`src/study.rs` implements read-only study recommendation (`study::next_to_study`) and mastery/blocker inspection (`study::why`). Both functions work on `schema::open_read_only`, validate `$now` with `time::check_utc`, and never mutate the graph or award mastery.
+`src/study.rs` implements read-only study recommendation (`study::next_to_study`) and mastery/blocker inspection (`study::why`). Both functions work on `schema::open_read_only`, validate `now` with `time::check_utc`, and never mutate the graph or award mastery.
 
-- **Frontier (`queries/next_to_study.cypher`).** Parameter-free read query runnable directly in the `relate` CLI. Selects every `Concept` `c` with `c.status <> 'mastered'` whose direct prerequisites all have `status = 'mastered'`, attaches Keystone-graded answers (`a.grader = 'keystone'`, ignoring `model`-graded free-text answers) to compute `last_practiced_at = max(a.answered_at)` and `evidence_count = count(a)`, and orders by:
+- **Frontier (`queries/next_to_study.cypher`).** Parameter-free read query runnable directly in the `relate` CLI. Selects every `Concept` `c` with `c.status <> 'mastered'` whose direct prerequisites all have `status = 'mastered'`, attaches Keystone-graded answers (`a.grader = 'keystone'`, ignoring `model`-graded free-text answers) to compute `last_practiced_at = max(a.answered_at)` and `evidence_count = count(DISTINCT a)`, and orders by:
   1. `CASE c.status WHEN 'slipped' THEN 0 WHEN 'due' THEN 1 ELSE 2 END ASC` (`slipped`, then `due`, then `not_started` / `seen` / `practising`)
   2. `c.dependents DESC`
   3. `CASE WHEN last_practiced_at IS NULL THEN 1 ELSE 0 END ASC, last_practiced_at ASC` (practiced longest ago first, then never-practiced)

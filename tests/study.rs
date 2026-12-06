@@ -141,23 +141,25 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
     let mut st = store();
 
     // Graph topology:
-    // - slip_low: slipped, 0 dependents, practiced recently
-    // - due_high: due, 3 dependents (dep_d1, dep_d2, dep_d3), practiced older
-    // - other_high: not_started, 2 dependents (dep_o1, dep_o2), never practiced
+    // - slip_low: slipped, 0 dependents, practiced recently (2026-12-04)
+    // - due_high: due, 4 dependents (dep_d1, dep_d2, dep_d3, blocked), practiced older (2026-01-16)
+    // - due_low: due, 0 dependents, practiced recently (2026-12-04, newer than seen_new)
+    // - other_high: not_started, 3 dependents (dep_o1, dep_o2, blocked), never practiced
     // - prac_old: practising, 1 dependent (dep_p1), practiced at 2026-12-01
     // - seen_new: seen, 1 dependent (dep_s1), practiced at 2026-12-03
     // - never_a / never_b: not_started, 1 dependent each, never practiced (tie -> id ASC)
     // - tie_a / tie_b: seen, 1 dependent each, practiced at same timestamp (tie -> id ASC)
-    // - blocked: requires `due_high` (and later `other_high`), excluded until prereqs mastered
+    // - blocked: requires both `due_high` and `other_high`, excluded until both are mastered
     graph::add_concepts(
         &mut st.conn,
         &[],
         &[
             concept("slip_low", "Slip Low", &[]),
             concept("due_high", "Due High", &[]),
+            concept("due_low", "Due Low", &[]),
             concept("dep_d1", "Dep D1", &["due_high"]),
             concept("dep_d2", "Dep D2", &["due_high"]),
-            concept("dep_d3", "Dep D3", &["dep_d2"]), // transitive dep on due_high (deps=3)
+            concept("dep_d3", "Dep D3", &["dep_d2"]), // transitive dep on due_high (deps=4 with blocked)
             concept("other_high", "Other High", &[]),
             concept("dep_o1", "Dep O1", &["other_high"]),
             concept("dep_o2", "Dep O2", &["other_high"]),
@@ -173,7 +175,7 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
             concept("dep_tb", "Dep TB", &["tie_b"]),
             concept("tie_a", "Tie A", &[]),
             concept("dep_ta", "Dep TA", &["tie_a"]),
-            concept("blocked", "Blocked", &["other_high"]),
+            concept("blocked", "Blocked", &["due_high", "other_high"]),
         ],
         T0,
     )
@@ -189,14 +191,16 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
         "m-sl-wrong",
     );
 
-    // Master `due_high` early (last correct 2026-01-16), then mark due on 2026-12-01.
+    // Master `due_high` early (last correct 2026-01-16) and `due_low` recently (last correct
+    // 2026-12-04, newer than `seen_new`), then mark both due on 2026-12-07 (3 days after due_low).
     earn_mastery(&mut st.conn, "due_high", 1, "dh");
-    let due_tr = mastery::apply_due_reviews(&mut st.conn, "2026-12-01T00:00:00Z", |id| {
+    earn_mastery(&mut st.conn, "due_low", 297, "dl");
+    let due_tr = mastery::apply_due_reviews(&mut st.conn, "2026-12-07T10:00:00Z", |id| {
         format!("m-due-{id}")
     })
     .unwrap();
-    assert_eq!(due_tr.len(), 1);
-    assert_eq!(due_tr[0].to, Status::Due);
+    assert_eq!(due_tr.len(), 2);
+    assert!(due_tr.iter().all(|tr| tr.to == Status::Due));
 
     // `prac_old`: practising, last practiced 2026-12-01
     add_num_question(&mut st.conn, "q-po-1", "prac_old");
@@ -256,7 +260,7 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
     .unwrap();
     grade::grade_free_text(&mut st.conn, &ft.id, true, "2026-12-01T01:00:00Z").unwrap();
 
-    let now = "2026-12-05T10:00:00Z";
+    let now = "2026-12-07T10:00:00Z";
     let items = study::next_to_study(&mut st.conn, now, 50).unwrap();
     let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
     // Note: `dep_o1`, `dep_o2`, `dep_p1`, `dep_s1`, `dep_na`, `dep_nb`, `dep_ta`, `dep_tb`,
@@ -264,20 +268,35 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
     assert_eq!(
         ids,
         [
-            "slip_low",   // status = slipped (tier 0)
-            "due_high",   // status = due (tier 1)
-            "other_high", // tier 2, dependents = 3 (dep_o1, dep_o2, blocked)
-            "prac_old",   // tier 2, dependents = 1, practiced 2026-12-01
-            "tie_a",      // tier 2, dependents = 1, practiced 2026-12-02, id "tie_a" < "tie_b"
-            "tie_b",      // tier 2, dependents = 1, practiced 2026-12-02
-            "seen_new",   // tier 2, dependents = 1, practiced 2026-12-03
-            "never_a",    // tier 2, dependents = 1, never practiced, id "never_a" < "never_b"
-            "never_b",    // tier 2, dependents = 1, never practiced
+            "slip_low",   // status = slipped (tier 0), dependents = 0, practiced 2026-12-04
+            "due_high",   // status = due (tier 1), dependents = 4, practiced 2026-01-16
+            "due_low", // status = due (tier 1), dependents = 0, practiced 2026-12-04 (beats other_high!)
+            "other_high", // tier 2, dependents = 3 (dep_o1, dep_o2, blocked), never practiced
+            "prac_old", // tier 2, dependents = 1, practiced 2026-12-01
+            "tie_a",   // tier 2, dependents = 1, practiced 2026-12-02, id "tie_a" < "tie_b"
+            "tie_b",   // tier 2, dependents = 1, practiced 2026-12-02
+            "seen_new", // tier 2, dependents = 1, practiced 2026-12-03
+            "never_a", // tier 2, dependents = 1, never practiced, id "never_a" < "never_b"
+            "never_b", // tier 2, dependents = 1, never practiced
         ]
     );
 
+    // Verify `Slipped` and `Due` StudyItem explanation formatting.
+    assert_eq!(
+        items[0].explanation,
+        "Slip Low, slipped, practised 5 times, 3 days ago"
+    );
+    assert_eq!(
+        items[1].explanation,
+        "Dep D3 → rests on → Dep D2 → rests on → Due High, due for review, practised 4 times, 325 days ago"
+    );
+    assert_eq!(
+        items[2].explanation,
+        "Due Low, due for review, practised 4 times, 3 days ago"
+    );
+
     // Check free-text isolation on `other_high`: still never practiced by Keystone.
-    let oh = &items[2];
+    let oh = &items[3];
     assert_eq!(oh.evidence_count, 0);
     assert_eq!(oh.last_practiced_at, None);
     assert_eq!(oh.days_since_last_practice, None);
@@ -303,21 +322,23 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
     let top3 = study::next_to_study(&mut st.conn, now, 3).unwrap();
     assert_eq!(
         top3.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
-        ["slip_low", "due_high", "other_high"]
+        ["slip_low", "due_high", "due_low"]
     );
 
-    // Mastering `other_high` removes it from the frontier and immediately unlocks `dep_o1`,
-    // `dep_o2`, and `blocked`!
+    // Mastering `other_high` removes it from the frontier and immediately unlocks `dep_o1` and
+    // `dep_o2`, while `blocked` (which also requires `due_high`) stays excluded when only 1 of 2
+    // prerequisites is mastered!
     earn_mastery(&mut st.conn, "other_high", 10, "oh");
     let after = study::next_to_study(&mut st.conn, "2026-12-10T10:00:00Z", 50).unwrap();
     let after_ids: Vec<&str> = after.iter().map(|i| i.id.as_str()).collect();
     assert!(!after_ids.contains(&"other_high"));
     assert!(after_ids.contains(&"dep_o1"));
     assert!(after_ids.contains(&"dep_o2"));
-    assert!(after_ids.contains(&"blocked"));
+    assert!(!after_ids.contains(&"blocked"));
 
-    // Recovering `due_high` back to `mastered` removes it and unlocks `dep_d1` and `dep_d2`,
-    // while `dep_d3` (which depends on `dep_d2`) remains blocked!
+    // Recovering `due_high` back to `mastered` removes it and unlocks `dep_d1`, `dep_d2`, AND
+    // `blocked` (now that both prerequisites are mastered), while `dep_d3` (which depends on
+    // `dep_d2`) remains blocked!
     ok_answer(
         &mut st.conn,
         "q-due_high-dh-1",
@@ -330,6 +351,7 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
     assert!(!after2_ids.contains(&"due_high"));
     assert!(after2_ids.contains(&"dep_d1"));
     assert!(after2_ids.contains(&"dep_d2"));
+    assert!(after2_ids.contains(&"blocked"));
     assert!(!after2_ids.contains(&"dep_d3"));
 }
 
@@ -403,8 +425,7 @@ fn path_explanations_and_leaf_formatting() {
     )
     .unwrap();
 
-    // First remove `rates` and `speed`? Keep them in a separate scenario or test both!
-    // Here `fractions` has depth-2 chain Speed -> Rates -> Fractions and depth-1 Ratios -> Fractions.
+    // `fractions` starts with depth-2 chain Speed -> Rates -> Fractions and depth-1 Ratios -> Fractions.
     add_num_question(&mut st.conn, "q-frac", "fractions");
     ok_answer(
         &mut st.conn,
@@ -492,6 +513,71 @@ fn path_explanations_and_leaf_formatting() {
     );
 }
 
+#[test]
+fn seen_multi_evidence_explanation_and_rests_on_id_tie_breaker() {
+    let mut st = store();
+    // Insert `dep_z` ("Alpha") before `dep_a` ("Zeta") so name order and insertion order both
+    // favour `dep_z`, isolating `Reverse(r.id)` when `(depth, dependents)` ties.
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("root", "Root", &[]),
+            concept("dep_z", "Alpha", &["root"]),
+            concept("dep_a", "Zeta", &["root"]),
+        ],
+        T0,
+    )
+    .unwrap();
+
+    // 1 correct + 1 wrong Keystone answer keeps status at `Seen` with `evidence_count == 2`.
+    add_num_question(&mut st.conn, "q-root", "root");
+    ok_answer(
+        &mut st.conn,
+        "q-root",
+        "a-r-1",
+        "2026-12-01T10:00:00Z",
+        "m-r-1",
+    );
+    wrong_answer(
+        &mut st.conn,
+        "q-root",
+        "a-r-2",
+        "2026-12-02T10:00:00Z",
+        "m-r-2",
+    );
+
+    let items1 = study::next_to_study(&mut st.conn, "2026-12-05T10:00:00Z", 10).unwrap();
+    assert_eq!(items1.len(), 1);
+    let r1 = &items1[0];
+    assert_eq!(r1.status, Status::Seen);
+    assert_eq!(r1.evidence_count, 2);
+    assert_eq!(r1.rests_on_path, vec!["Zeta", "Root"]);
+    assert_eq!(
+        r1.explanation,
+        "Zeta → rests on → Root, seen, practised 2 times, 3 days ago"
+    );
+
+    // Also verify depth-2 `(depth=2, dependents=0)` tie breaks by `Reverse(r.id)`.
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("top_b", "Top B", &["dep_z"]),
+            concept("top_a", "Top A", &["dep_a"]),
+        ],
+        T0,
+    )
+    .unwrap();
+    let items2 = study::next_to_study(&mut st.conn, "2026-12-05T10:00:00Z", 10).unwrap();
+    let r2 = items2.iter().find(|i| i.id == "root").unwrap();
+    assert_eq!(r2.rests_on_path, vec!["Top A", "Zeta", "Root"]);
+    assert_eq!(
+        r2.explanation,
+        "Top A → rests on → Zeta → rests on → Root, seen, practised 2 times, 3 days ago"
+    );
+}
+
 // 4. `why` gates across every status, cooldown, and Cartesian isolation ----------------------------
 
 #[test]
@@ -571,7 +657,7 @@ fn why_reports_all_gates_across_statuses_and_cooldown() {
     assert_eq!(w2.gates.spread.required_secs, 27_000);
     assert!(w2.gates.spread.met);
 
-    // 4) mastered (4th day, score = 4 + 4 = 8; subject span > 14d so required_secs caps at 14d)
+    // 4) mastered (4th day, score = 4 + 4 = 8)
     ok_answer(&mut st.conn, "q1", "a3", "2026-12-03T10:00:00Z", "m3");
     ok_answer(&mut st.conn, "q2", "a4", "2026-12-20T10:00:00Z", "m4");
     let wm = study::why(&mut st.conn, "k", "2026-12-21T10:00:00Z").unwrap();
@@ -655,6 +741,32 @@ fn why_reports_all_gates_across_statuses_and_cooldown() {
     let ws_after = study::why(&mut st.conn, "k", "2026-12-30T10:00:00Z").unwrap();
     assert_eq!(ws_after.status, Status::Slipped);
     assert!(!ws_after.gates.cooldown.in_cooldown);
+
+    // 7) Slipped -> Mastered recovery: slipped_at, last_slipped_at, and slips == 1 are preserved,
+    // cooldown is expired, and due_at reflects the reset 3-day review interval.
+    ok_answer(&mut st.conn, "q1", "a6", "2026-12-30T10:00:00Z", "m6");
+    let ws_still = study::why(&mut st.conn, "k", "2026-12-30T10:00:00Z").unwrap();
+    assert_eq!(ws_still.status, Status::Slipped);
+    assert_eq!(ws_still.gates.score.current, 7); // 6 days + 2*2 questions - 3*1 slip
+
+    ok_answer(&mut st.conn, "q2", "a7", "2026-12-31T10:00:00Z", "m7");
+    let w_rec = study::why(&mut st.conn, "k", "2026-12-31T10:00:00Z").unwrap();
+    assert_eq!(w_rec.status, Status::Mastered);
+    assert_eq!(w_rec.slipped_at.as_deref(), Some("2026-12-28T10:00:00Z"));
+    assert_eq!(
+        w_rec.gates.cooldown.last_slipped_at.as_deref(),
+        Some("2026-12-28T10:00:00Z")
+    );
+    assert_eq!(w_rec.gates.score.slips, 1);
+    assert_eq!(w_rec.gates.score.current, 8); // 7 days + 2*2 questions - 3*1 slip
+    assert!(!w_rec.gates.cooldown.in_cooldown);
+    assert_eq!(w_rec.review_interval_days, 3);
+    assert_eq!(w_rec.mastered_at.as_deref(), Some("2026-12-31T10:00:00Z"));
+    assert_eq!(
+        w_rec.last_correct_at.as_deref(),
+        Some("2026-12-31T10:00:00Z")
+    );
+    assert_eq!(w_rec.due_at.as_deref(), Some("2027-01-03T10:00:00Z"));
 }
 
 // 5. Blocking chains, deep chains (> 12), and diamond shortcuts ---------------------------------
@@ -666,7 +778,7 @@ fn why_blocking_chains_deep_and_diamond_graphs() {
     // interest -> percent -> ratios -> fractions (not_started)
     //                             \--> division  (mastered)
     // interest -> algebra -> geometry (not_started)
-    // interest -> shortcut -> geometry (diamond shortcut)
+    // interest -> geometry (diamond shortcut)
     graph::add_concepts(
         &mut st.conn,
         &[],
@@ -784,6 +896,52 @@ fn why_blocking_chains_deep_and_diamond_graphs() {
         );
         assert_eq!(chain.len(), 9);
     }
+}
+
+#[test]
+fn why_blocking_chains_traverse_mastered_intermediates() {
+    let mut st = store();
+    // target -> mastered_mid -> due_leaf
+    // `mastered_mid` is Mastered while `due_leaf` is Due, so `blocking` contains only `due_leaf`
+    // and `build_blocking_chains` must traverse `prerequisites` (`by_id`) across the Mastered
+    // intermediate node `mastered_mid` to produce `["target", "mastered_mid", "due_leaf"]`.
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("due_leaf", "Due Leaf", &[]),
+            concept("mastered_mid", "Mastered Mid", &["due_leaf"]),
+            concept("target", "Target", &["mastered_mid"]),
+        ],
+        T0,
+    )
+    .unwrap();
+
+    earn_mastery(&mut st.conn, "due_leaf", 1, "dl");
+    earn_mastery(&mut st.conn, "mastered_mid", 10, "mm");
+    // At 2026-01-26: `due_leaf` (last_correct 2026-01-16, 3d interval) is due, while
+    // `mastered_mid` (last_correct 2026-01-25, 3d interval) stays mastered.
+    let due_tr = mastery::apply_due_reviews(&mut st.conn, "2026-01-26T00:00:00Z", |id| {
+        format!("m-due-{id}")
+    })
+    .unwrap();
+    assert_eq!(due_tr.len(), 1);
+    assert_eq!(due_tr[0].id, "m-due-due_leaf");
+    assert_eq!(due_tr[0].to, Status::Due);
+
+    let w = study::why(&mut st.conn, "target", "2026-01-26T00:00:00Z").unwrap();
+    assert_eq!(w.direct_prerequisites, vec!["mastered_mid"]);
+    assert_eq!(w.prerequisites.len(), 2);
+    assert_eq!(w.prerequisites[0].id, "mastered_mid");
+    assert_eq!(w.prerequisites[0].status, Status::Mastered);
+    assert_eq!(w.prerequisites[1].id, "due_leaf");
+    assert_eq!(w.prerequisites[1].status, Status::Due);
+    assert_eq!(w.blocking.len(), 1);
+    assert_eq!(w.blocking[0].id, "due_leaf");
+    assert_eq!(
+        w.blocking_chains,
+        vec![vec!["target", "mastered_mid", "due_leaf"]]
+    );
 }
 
 // 6. Error handling ------------------------------------------------------------------------------
