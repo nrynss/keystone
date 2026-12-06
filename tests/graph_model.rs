@@ -1,0 +1,538 @@
+//! T1.1 acceptance: the schema applies to a fresh `.rl` and is idempotent on reopen,
+//! every query file loads by name, and every query runs on a fixture graph across reopens.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+
+use keystone::queries::{self, Params, Query, params, s};
+use keystone::relate::{Connection, QueryResult, Value};
+use keystone::schema::{self, EmbeddingContract};
+
+fn names(conn: &mut Connection, show: &str) -> BTreeSet<String> {
+    conn.query(&format!("{show} YIELD name RETURN name"))
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::String(n) => n.to_string(),
+            v => panic!("name {v:?}"),
+        })
+        .collect()
+}
+
+fn count(conn: &mut Connection, q: &str) -> i64 {
+    match conn.query(q).unwrap().rows[0][0] {
+        Value::Int(n) => n,
+        ref v => panic!("count {v:?}"),
+    }
+}
+
+fn col<'a>(r: &'a QueryResult, row: usize, name: &str) -> &'a Value {
+    let i = r
+        .header
+        .columns
+        .iter()
+        .position(|c| c == name)
+        .unwrap_or_else(|| panic!("no column {name} in {:?}", r.header.columns));
+    &r.rows[row][i]
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    match v {
+        Value::List(xs) => xs
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => s.to_string(),
+                v => panic!("{v:?}"),
+            })
+            .collect(),
+        v => panic!("not a list: {v:?}"),
+    }
+}
+
+const EXPECTED_CONSTRAINTS: &[&str] = &[
+    "answer_id_unique",
+    "concept_id_unique",
+    "mastery_change_id_unique",
+    "material_id_unique",
+    "meta_key_unique",
+    "question_id_unique",
+];
+const EXPECTED_INDEXES: &[&str] = &["answer_answered_at", "concept_status", "concept_text"];
+
+#[test]
+fn every_query_file_is_registered_and_loads_by_name() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("queries");
+    let mut on_disk = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("cypher"),
+            "{path:?}"
+        );
+        let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let q = queries::get(&name).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(q.text, std::fs::read_to_string(&path).unwrap(), "{name}");
+        on_disk.insert(name);
+    }
+    let registered: BTreeSet<String> = queries::ALL.iter().map(|q| q.name.to_string()).collect();
+    assert_eq!(registered.len(), queries::ALL.len(), "duplicate names");
+    assert_eq!(on_disk, registered);
+    for q in queries::SCHEMA {
+        assert!(q.name.starts_with("schema_"), "{}", q.name);
+    }
+    let schema_files = on_disk.iter().filter(|n| n.starts_with("schema_")).count();
+    assert_eq!(schema_files, queries::SCHEMA.len());
+    assert!(matches!(
+        queries::get("no_such_query"),
+        Err(keystone::Error::UnknownQuery(_))
+    ));
+}
+
+/// Every variable-length relationship pattern must be bounded to `*1..12` (or `*0..12`).
+#[test]
+fn every_variable_length_walk_is_bounded() {
+    for q in queries::ALL {
+        let code: String = q
+            .text
+            .lines()
+            .map(|l| l.split("//").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rest = code.as_str();
+        while let Some(i) = rest.find("-[") {
+            let end = rest[i..].find(']').expect("unclosed [") + i;
+            let rel = &rest[i..end];
+            if let Some(star) = rel.find('*') {
+                let bound = rel[star..].trim();
+                assert!(
+                    bound == "*1..12" || bound == "*0..12",
+                    "{}: unbounded or non-standard walk `{rel}]`",
+                    q.name
+                );
+            }
+            rest = &rest[end..];
+        }
+    }
+}
+
+#[test]
+fn schema_applies_to_fresh_store_and_is_idempotent_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guide.rl");
+    let contract = EmbeddingContract::default();
+
+    let (db, meta) = schema::open(&path, &contract).unwrap();
+    assert!(path.exists());
+    assert_eq!(meta.schema_version, schema::SCHEMA_VERSION);
+    assert_eq!(meta.embedding, contract);
+    let mut c = db.connect().unwrap();
+    let constraints = names(&mut c, "SHOW CONSTRAINTS");
+    let indexes = names(&mut c, "SHOW INDEXES");
+    for n in EXPECTED_CONSTRAINTS {
+        assert!(
+            constraints.contains(*n),
+            "missing constraint {n}: {constraints:?}"
+        );
+    }
+    for n in EXPECTED_INDEXES {
+        assert!(indexes.contains(*n), "missing index {n}: {indexes:?}");
+    }
+    // Applying again on the same handle changes nothing.
+    schema::apply(&mut c, &contract).unwrap();
+    assert_eq!(names(&mut c, "SHOW CONSTRAINTS"), constraints);
+    assert_eq!(names(&mut c, "SHOW INDEXES"), indexes);
+    assert_eq!(count(&mut c, "MATCH (m:Meta) RETURN count(m)"), 1);
+    drop(c);
+    drop(db);
+
+    // Reopen twice, the second time with a different contract: the stored one wins.
+    for _ in 0..2 {
+        let other = EmbeddingContract {
+            model: "other/model".into(),
+            dim: 768,
+        };
+        let (db, meta) = schema::open(&path, &other).unwrap();
+        assert_eq!(meta.embedding, contract);
+        assert!(meta.check_embedding(&contract).is_ok());
+        assert!(matches!(
+            meta.check_embedding(&other),
+            Err(keystone::Error::EmbeddingMismatch {
+                stored_dim: 384,
+                dim: 768,
+                ..
+            })
+        ));
+        let mut c = db.connect().unwrap();
+        assert_eq!(names(&mut c, "SHOW CONSTRAINTS"), constraints);
+        assert_eq!(names(&mut c, "SHOW INDEXES"), indexes);
+        assert_eq!(count(&mut c, "MATCH (m:Meta) RETURN count(m)"), 1);
+        assert_eq!(schema::embedding_contract(&mut c).unwrap(), contract);
+    }
+}
+
+#[test]
+fn constraints_reject_duplicate_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = schema::open(dir.path().join("g.rl"), &EmbeddingContract::default()).unwrap();
+    let mut c = db.connect().unwrap();
+    let err = c
+        .query("CREATE (:Question {id: 'q'}), (:Question {id: 'q'})")
+        .unwrap_err();
+    assert!(err.to_string().contains("question_id_unique"), "{err}");
+}
+
+/// Runs named queries and records which ones ran, so the test can check it covered them all.
+struct Runner<'a> {
+    conn: Connection,
+    ran: &'a mut HashSet<&'static str>,
+}
+
+impl Runner<'_> {
+    fn run(&mut self, q: Query, p: Params) -> QueryResult {
+        self.ran.insert(q.name);
+        // Load by name, not through the constant, to exercise the registry.
+        queries::run(&mut self.conn, q.name, p).unwrap_or_else(|e| panic!("{}: {e}", q.name))
+    }
+}
+
+const NOW: &str = "2026-12-01T09:00:00Z";
+
+fn seed(r: &mut Runner) {
+    use queries::*;
+    let concepts = [
+        ("fractions", "Fractions", "Parts of a whole"),
+        ("division", "Division", "Splitting into equal groups"),
+        ("ratios", "Ratios", "Comparing two quantities"),
+        ("percent", "Percentages", "Ratios out of a hundred"),
+        ("rates", "Rates", "Ratios with units"),
+    ];
+    for (id, name, desc) in concepts {
+        let res = r.run(
+            CREATE_CONCEPT,
+            params([
+                ("id", s(id)),
+                ("name", s(name)),
+                ("description", s(desc)),
+                ("now", s(NOW)),
+            ]),
+        );
+        assert_eq!(col(&res, 0, "status"), &s("not_started"));
+    }
+    // Re-adding keeps the original.
+    let res = r.run(
+        CREATE_CONCEPT,
+        params([
+            ("id", s("fractions")),
+            ("name", s("Renamed")),
+            ("description", s("x")),
+            ("now", s(NOW)),
+        ]),
+    );
+    assert_eq!(col(&res, 0, "name"), &s("Fractions"));
+
+    for (from, to) in [
+        ("ratios", "fractions"),
+        ("ratios", "division"),
+        ("percent", "ratios"),
+        ("rates", "ratios"),
+        ("rates", "division"),
+    ] {
+        let res = r.run(CREATE_REQUIRES, params([("from", s(from)), ("to", s(to))]));
+        assert_eq!(res.rows.len(), 1, "{from}->{to}");
+    }
+    // A cycle, a self-loop and a missing concept write nothing.
+    for (from, to) in [
+        ("fractions", "percent"),
+        ("ratios", "ratios"),
+        ("ratios", "nope"),
+    ] {
+        let res = r.run(CREATE_REQUIRES, params([("from", s(from)), ("to", s(to))]));
+        assert!(res.rows.is_empty(), "{from}->{to} should be refused");
+    }
+
+    r.run(
+        CREATE_MATERIAL,
+        params([
+            ("id", s("ch3")),
+            ("title", s("Chapter 3: Ratios")),
+            ("source", s("textbook.pdf")),
+            ("now", s(NOW)),
+        ]),
+    );
+    for cid in ["ratios", "percent"] {
+        let res = r.run(
+            LINK_CONCEPT_MATERIAL,
+            params([("concept_id", s(cid)), ("material_id", s("ch3"))]),
+        );
+        assert_eq!(res.rows.len(), 1);
+    }
+
+    for (qid, cid, kind, key, choices) in [
+        ("q-frac-1", "fractions", "numeric", "0.5", Value::Null),
+        (
+            "q-frac-2",
+            "fractions",
+            "mcq",
+            "b",
+            str_list(["a: 1/3", "b: 1/2", "c: 2/3"]),
+        ),
+        ("q-ratio-1", "ratios", "short_exact", "3:4", Value::Null),
+        ("q-rate-1", "rates", "free_text", "", Value::Null),
+    ] {
+        let res = r.run(
+            CREATE_QUESTION,
+            params([
+                ("id", s(qid)),
+                ("concept_id", s(cid)),
+                ("kind", s(kind)),
+                ("prompt", s(&format!("Prompt for {qid}"))),
+                ("key", s(key)),
+                ("choices", choices),
+                ("now", s(NOW)),
+            ]),
+        );
+        assert_eq!(res.rows.len(), 1);
+    }
+
+    for (aid, qid, verbatim, correct, grader, at) in [
+        (
+            "a1",
+            "q-frac-1",
+            "0.5",
+            Value::Bool(true),
+            "keystone",
+            "2026-12-01T10:00:00Z",
+        ),
+        (
+            "a2",
+            "q-frac-2",
+            "b",
+            Value::Bool(true),
+            "keystone",
+            "2026-12-02T10:00:00Z",
+        ),
+        (
+            "a3",
+            "q-frac-1",
+            "0.4",
+            Value::Bool(false),
+            "keystone",
+            "2026-12-03T10:00:00Z",
+        ),
+        (
+            "a4",
+            "q-rate-1",
+            "speed per hour",
+            Value::Null,
+            "model",
+            "2026-12-03T11:00:00Z",
+        ),
+    ] {
+        let res = r.run(
+            RECORD_ANSWER,
+            params([
+                ("id", s(aid)),
+                ("question_id", s(qid)),
+                ("verbatim", s(verbatim)),
+                ("correct", correct.clone()),
+                ("grader", s(grader)),
+                ("answered_at", s(at)),
+            ]),
+        );
+        assert_eq!(col(&res, 0, "correct"), &correct);
+    }
+
+    for (mid, to, at, evidence, reason) in [
+        (
+            "m1",
+            "seen",
+            "2026-12-01T10:00:00Z",
+            vec!["a1"],
+            "first correct answer",
+        ),
+        (
+            "m2",
+            "practising",
+            "2026-12-02T10:00:00Z",
+            vec!["a1", "a2"],
+            "score 3",
+        ),
+        (
+            "m3",
+            "slipped",
+            "2026-12-03T10:00:00Z",
+            vec!["a3"],
+            "wrong answer",
+        ),
+        ("m4", "seen", "2026-12-03T10:05:00Z", vec![], "no evidence"),
+    ] {
+        let n = evidence.len() as i64;
+        let res = r.run(
+            RECORD_MASTERY_CHANGE,
+            params([
+                ("id", s(mid)),
+                ("concept_id", s("fractions")),
+                ("to", s(to)),
+                ("at", s(at)),
+                ("reason", s(reason)),
+                ("evidence", str_list(evidence)),
+            ]),
+        );
+        assert_eq!(res.rows.len(), 1, "{mid}");
+        assert_eq!(col(&res, 0, "to"), &s(to));
+        assert_eq!(col(&res, 0, "evidence"), &Value::Int(n), "{mid}");
+    }
+}
+
+fn check_reads(r: &mut Runner) {
+    use queries::*;
+    let res = r.run(LIST_CONCEPTS, Params::new());
+    let ids: Vec<_> = (0..res.rows.len())
+        .map(|i| col(&res, i, "id").clone())
+        .collect();
+    assert_eq!(
+        ids,
+        ["division", "fractions", "percent", "rates", "ratios"].map(s)
+    );
+
+    let res = r.run(READ_CONCEPT, params([("id", s("ratios"))]));
+    assert_eq!(res.rows.len(), 1);
+    let mut pre = strs(col(&res, 0, "prerequisites"));
+    pre.sort();
+    assert_eq!(pre, ["division", "fractions"]);
+    let mut by = strs(col(&res, 0, "required_by"));
+    by.sort();
+    assert_eq!(by, ["percent", "rates"]);
+    assert_eq!(col(&res, 0, "questions"), &Value::Int(1));
+    assert_eq!(col(&res, 0, "dependents"), &Value::Int(0));
+
+    let res = r.run(READ_CONCEPT, params([("id", s("fractions"))]));
+    assert_eq!(col(&res, 0, "status"), &s("seen"));
+    assert_eq!(col(&res, 0, "questions"), &Value::Int(2));
+
+    let res = r.run(LIST_REQUIRES, Params::new());
+    assert_eq!(res.rows.len(), 5);
+
+    let res = r.run(CONCEPT_PREREQUISITES, params([("id", s("percent"))]));
+    let got: Vec<_> = (0..res.rows.len())
+        .map(|i| (col(&res, i, "id").clone(), col(&res, i, "depth").clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (s("ratios"), Value::Int(1)),
+            (s("division"), Value::Int(2)),
+            (s("fractions"), Value::Int(2)),
+        ]
+    );
+
+    let res = r.run(GET_QUESTION, params([("id", s("q-frac-2"))]));
+    assert_eq!(col(&res, 0, "concept_id"), &s("fractions"));
+    assert_eq!(strs(col(&res, 0, "choices")).len(), 3);
+    assert!(
+        !res.header.columns.iter().any(|c| c == "key"),
+        "get_question must not return the key"
+    );
+    let res = r.run(READ_QUESTION_KEY, params([("id", s("q-frac-2"))]));
+    assert_eq!(col(&res, 0, "key"), &s("b"));
+
+    let res = r.run(LIST_ANSWERS, Params::new());
+    let ids: Vec<_> = (0..res.rows.len())
+        .map(|i| col(&res, i, "id").clone())
+        .collect();
+    assert_eq!(ids, ["a4", "a3", "a2", "a1"].map(s));
+    assert_eq!(col(&res, 0, "grader"), &s("model"));
+    assert_eq!(col(&res, 0, "correct"), &Value::Null);
+
+    let res = r.run(CONCEPT_HISTORY, params([("id", s("fractions"))]));
+    let hist: Vec<_> = (0..res.rows.len())
+        .map(|i| {
+            let mut ev = strs(col(&res, i, "evidence"));
+            ev.sort();
+            (col(&res, i, "from").clone(), col(&res, i, "to").clone(), ev)
+        })
+        .collect();
+    assert_eq!(
+        hist,
+        vec![
+            (s("not_started"), s("seen"), vec!["a1".to_string()]),
+            (s("seen"), s("practising"), vec!["a1".into(), "a2".into()]),
+            (s("practising"), s("slipped"), vec!["a3".into()]),
+            (s("slipped"), s("seen"), vec![]),
+        ]
+    );
+
+    let res = r.run(META_READ, Params::new());
+    assert_eq!(col(&res, 0, "embedding_dim"), &Value::Int(384));
+}
+
+#[test]
+fn open_reopen_and_run_every_query_on_fixture_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.rl");
+    let contract = EmbeddingContract::default();
+    let mut ran = HashSet::new();
+
+    {
+        let (db, _) = schema::open(&path, &contract).unwrap();
+        let mut r = Runner {
+            conn: db.connect().unwrap(),
+            ran: &mut ran,
+        };
+        seed(&mut r);
+        check_reads(&mut r);
+    }
+    // Reopen: everything written survives, and the reads give the same answers.
+    {
+        let (db, _) = schema::open(&path, &contract).unwrap();
+        let mut r = Runner {
+            conn: db.connect().unwrap(),
+            ran: &mut ran,
+        };
+        check_reads(&mut r);
+        // Schema statements and meta_init, run by name on the reopened store.
+        for q in queries::SCHEMA {
+            r.run(*q, Params::new());
+        }
+        let res = r.run(
+            queries::META_INIT,
+            params([
+                ("schema_version", Value::Int(99)),
+                ("embedding_model", s("other")),
+                ("embedding_dim", Value::Int(1)),
+            ]),
+        );
+        assert_eq!(col(&res, 0, "schema_version"), &Value::Int(1));
+    }
+    // Read-only reopen sees the same graph.
+    {
+        let db = keystone::relate::Database::open_read_only(path.to_str().unwrap()).unwrap();
+        let mut c = db.connect().unwrap();
+        assert_eq!(count(&mut c, "MATCH (c:Concept) RETURN count(c)"), 5);
+        assert_eq!(count(&mut c, "MATCH (a:Answer) RETURN count(a)"), 4);
+        assert_eq!(
+            count(
+                &mut c,
+                "MATCH (:MasteryChange)-[e:EVIDENCE]->(:Answer) RETURN count(e)"
+            ),
+            4
+        );
+        // The full-text index survives reopening and covers name and description.
+        let hits = c
+            .query(
+                "MATCH (c:Concept) SEARCH c IN (FULLTEXT INDEX concept_text FOR 'whole' LIMIT 5) \
+                 RETURN c.id",
+            )
+            .unwrap();
+        assert_eq!(hits.rows, vec![vec![s("fractions")]]);
+    }
+
+    let missing: Vec<_> = queries::ALL
+        .iter()
+        .map(|q| q.name)
+        .filter(|n| !ran.contains(n))
+        .collect();
+    assert!(missing.is_empty(), "queries never run: {missing:?}");
+}
