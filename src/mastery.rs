@@ -1,0 +1,823 @@
+//! Mastery ladder earned from Keystone-graded evidence.
+//!
+//! A concept's status moves one rung per Keystone-graded answer along:
+//! `not_started` -> `seen` -> `practising` -> `mastered`, with demotion to `slipped` on a
+//! wrong answer from `mastered` or `due`. Model-graded (`free_text`) answers never count as
+//! evidence and never trigger a mastery change or slip.
+//!
+//! # Scoring and gates
+//!
+//! Evidence metrics are computed strictly from stored **correct** Keystone-graded answers
+//! (`questions_evidence.cypher`, `grader = 'keystone'`), using each answer's stored local
+//! `Answer.day` (never recomputed in Rust):
+//!
+//! ```text
+//! score = distinct_days * 1 + distinct_questions * 2 - slips * 3
+//! ```
+//!
+//! Advancing to [`Status::Mastered`] requires all of:
+//! - `score >= MASTERED_SCORE` (8)
+//! - `distinct_questions >= MIN_DISTINCT_QUESTIONS` (2)
+//! - `distinct_days >= MIN_DISTINCT_DAYS` (3)
+//! - `spread_met`: correct answers for this concept span `> 0` seconds and either at least
+//!   `SPREAD_CAP_DAYS` (14 days = 1,209,600 s) or at least 30% of the student's elapsed time on
+//!   the subject (`at - min(Answer.answered_at)`), checked with exact `i128` rational math
+//! - `!in_cooldown`: `at >= cooldown_until` (exact 48 hours from the latest slip)
+
+use std::collections::BTreeSet;
+
+use jiff::{SignedDuration, Timestamp};
+use relate::{Connection, QueryResult, Value};
+
+use crate::grade::{self, Grader, Submitted};
+use crate::queries::{self, params, s, str_list};
+use crate::{Error, Result, time};
+
+/// Minimum evidence score required to advance from [`Status::Seen`] to [`Status::Practising`].
+pub const PRACTISING_SCORE: i64 = 3;
+/// Minimum evidence score required to advance to [`Status::Mastered`].
+pub const MASTERED_SCORE: i64 = 8;
+/// Minimum distinct questions with a correct Keystone-graded answer required for [`Status::Mastered`].
+pub const MIN_DISTINCT_QUESTIONS: i64 = 2;
+/// Minimum distinct stored local days with a correct Keystone-graded answer required for [`Status::Mastered`].
+pub const MIN_DISTINCT_DAYS: i64 = 3;
+/// Cap on the required spread window, in days.
+pub const SPREAD_CAP_DAYS: i64 = 14;
+/// Post-slip cooldown duration, in hours (2 UTC days).
+pub const COOLDOWN_HOURS: i64 = 48;
+
+const CAP_SECS: i128 = (SPREAD_CAP_DAYS as i128) * 86_400;
+
+/// A concept's position on the mastery ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    NotStarted,
+    Seen,
+    Practising,
+    Mastered,
+    Slipped,
+    Due,
+}
+
+impl Status {
+    /// The stored status name in the graph (`not_started`, `seen`, `practising`, `mastered`,
+    /// `slipped`, `due`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Status::NotStarted => "not_started",
+            Status::Seen => "seen",
+            Status::Practising => "practising",
+            Status::Mastered => "mastered",
+            Status::Slipped => "slipped",
+            Status::Due => "due",
+        }
+    }
+
+    /// Parses a stored status name. [`Error::BadValue`] for anything else.
+    pub fn parse(s: &str) -> Result<Status> {
+        Ok(match s {
+            "not_started" => Status::NotStarted,
+            "seen" => Status::Seen,
+            "practising" => Status::Practising,
+            "mastered" => Status::Mastered,
+            "slipped" => Status::Slipped,
+            "due" => Status::Due,
+            other => {
+                return Err(Error::BadValue {
+                    field: "status",
+                    value: other.to_string(),
+                });
+            }
+        })
+    }
+}
+
+/// Gate and score evaluation of a concept at a given timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LadderReport {
+    pub concept_id: String,
+    pub status: Status,
+    pub score: i64,
+    pub distinct_questions: i64,
+    pub distinct_days: i64,
+    pub slips: i64,
+    pub concept_span_secs: i64,
+    pub subject_span_secs: i64,
+    pub required_span_secs: i64,
+    pub spread_met: bool,
+    pub gates_met: bool,
+    pub cooldown_until: Option<String>,
+    pub in_cooldown: bool,
+}
+
+/// A persisted `MasteryChange` written when a graded answer moved the concept to another rung.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub id: String,
+    pub from: Status,
+    pub to: Status,
+    pub at: String,
+    pub reason: String,
+    pub score: i64,
+    pub distinct_questions: i64,
+    pub distinct_days: i64,
+    pub spread_met: bool,
+    pub cooldown_until: Option<String>,
+    pub evidence: Vec<String>,
+    pub linked: i64,
+}
+
+/// Result of evaluating the ladder after an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    pub report: LadderReport,
+    pub transition: Option<Transition>,
+}
+
+/// Result of atomically submitting an answer and evaluating the mastery ladder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubmittedWithMastery {
+    pub submitted: Submitted,
+    /// `None` for model-graded (`free_text`) answers; `Some` for Keystone-graded answers.
+    pub evaluation: Option<Evaluation>,
+}
+
+/// One Keystone-graded answer input for [`decide`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceAnswer {
+    pub id: String,
+    pub question_id: String,
+    pub correct: bool,
+    pub answered_at: String,
+    pub day: String,
+}
+
+/// Planned `MasteryChange` emitted by [`decide`] when a graded answer changes rungs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionPlan {
+    pub from: Status,
+    pub to: Status,
+    pub at: String,
+    pub reason: String,
+    pub evidence: Vec<String>,
+    pub cooldown_until: Option<String>,
+}
+
+/// Pure ladder decision produced by [`decide`] for one newly graded Keystone answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub report: LadderReport,
+    pub next_status: Status,
+    pub transition: Option<TransitionPlan>,
+    pub set_last_correct: bool,
+    pub set_mastered: bool,
+    pub set_slipped: bool,
+}
+
+/// Pure state-machine and gate decision for one newly graded Keystone answer (`answer_id` in
+/// `evidence`). Used by [`evaluate_after_answer`] and directly testable with table-driven inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn decide(
+    concept_id: &str,
+    current_status: Status,
+    answer_id: &str,
+    evidence: &[EvidenceAnswer],
+    prior_slips: i64,
+    subject_start: Option<&str>,
+    history_cooldown_until: Option<&str>,
+    slipped_at: Option<&str>,
+) -> Result<Decision> {
+    if prior_slips < 0 {
+        return Err(Error::BadValue {
+            field: "prior_slips",
+            value: prior_slips.to_string(),
+        });
+    }
+    let parsed = parse_evidence_answers(evidence)?;
+    let trigger = parsed
+        .iter()
+        .find(|e| e.id == answer_id)
+        .ok_or_else(|| Error::BadValue {
+            field: "answer_id",
+            value: answer_id.to_string(),
+        })?;
+    let at_ts = trigger.answered_at;
+    let at_str = at_ts.to_string();
+    let subject_start_ts = subject_start
+        .map(|s| parse_utc_str("subject_start", s))
+        .transpose()?;
+    let history_cooldown_ts = history_cooldown_until
+        .map(|s| parse_utc_str("cooldown_until", s))
+        .transpose()?;
+    let slipped_ts = slipped_at
+        .map(|s| parse_utc_str("slipped_at", s))
+        .transpose()?;
+
+    let base = compute_report(
+        concept_id,
+        current_status,
+        at_ts,
+        &parsed,
+        prior_slips,
+        subject_start_ts,
+        history_cooldown_ts,
+        slipped_ts,
+    )?;
+    let mastered_eligible = base.score >= MASTERED_SCORE && base.gates_met && !base.in_cooldown;
+    let next_status = match (current_status, trigger.correct) {
+        (Status::NotStarted, true) => Status::Seen,
+        (Status::NotStarted, false) => Status::NotStarted,
+        (Status::Seen, true) if base.score >= PRACTISING_SCORE => Status::Practising,
+        (Status::Seen, _) => Status::Seen,
+        (Status::Practising, true) if mastered_eligible => Status::Mastered,
+        (Status::Practising, _) => Status::Practising,
+        (Status::Mastered, true) => Status::Mastered,
+        (Status::Mastered, false) => Status::Slipped,
+        (Status::Due, true) if mastered_eligible => Status::Mastered,
+        (Status::Due, true) => Status::Due,
+        (Status::Due, false) => Status::Slipped,
+        (Status::Slipped, true) if mastered_eligible => Status::Mastered,
+        (Status::Slipped, _) => Status::Slipped,
+    };
+
+    let transitioned = next_status != current_status;
+    let set_last_correct = trigger.correct;
+    let set_mastered = transitioned && next_status == Status::Mastered;
+    let slipped_now = transitioned && next_status == Status::Slipped;
+    let set_slipped = slipped_now || (current_status == Status::Slipped && !trigger.correct);
+
+    if slipped_now {
+        let slips = prior_slips + 1;
+        let report = compute_report(
+            concept_id,
+            Status::Slipped,
+            at_ts,
+            &parsed,
+            slips,
+            subject_start_ts,
+            history_cooldown_ts,
+            Some(at_ts),
+        )?;
+        let cooldown = add_cooldown(at_ts)?.to_string();
+        let reason = format!(
+            "wrong Keystone answer `{answer_id}` from {}; {COOLDOWN_HOURS}h cooldown",
+            current_status.as_str()
+        );
+        return Ok(Decision {
+            report,
+            next_status,
+            transition: Some(TransitionPlan {
+                from: current_status,
+                to: next_status,
+                at: at_str,
+                reason,
+                evidence: vec![answer_id.to_string()],
+                cooldown_until: Some(cooldown),
+            }),
+            set_last_correct,
+            set_mastered,
+            set_slipped,
+        });
+    }
+
+    if current_status == Status::Slipped && !trigger.correct {
+        // Repeated wrong answers while slipped extend the effective 48h cooldown without writing a
+        // duplicate MasteryChange.
+        let report = compute_report(
+            concept_id,
+            Status::Slipped,
+            at_ts,
+            &parsed,
+            prior_slips,
+            subject_start_ts,
+            history_cooldown_ts,
+            Some(at_ts),
+        )?;
+        return Ok(Decision {
+            report,
+            next_status,
+            transition: None,
+            set_last_correct,
+            set_mastered,
+            set_slipped,
+        });
+    }
+
+    if transitioned {
+        let correct_ids = parsed
+            .iter()
+            .filter(|e| e.correct)
+            .map(|e| e.id.clone())
+            .collect();
+        let reason = match next_status {
+            Status::Seen => format!(
+                "correct Keystone answer `{answer_id}`; score {}",
+                base.score
+            ),
+            Status::Practising => format!(
+                "correct Keystone answer `{answer_id}`; score {} >= {PRACTISING_SCORE}",
+                base.score
+            ),
+            Status::Mastered => format!(
+                "score {} >= {MASTERED_SCORE}, {} questions across {} days, spread met",
+                base.score, base.distinct_questions, base.distinct_days
+            ),
+            _ => unreachable!("only promotions enter this branch"),
+        };
+        let mut report = base;
+        report.status = next_status;
+        return Ok(Decision {
+            report,
+            next_status,
+            transition: Some(TransitionPlan {
+                from: current_status,
+                to: next_status,
+                at: at_str,
+                reason,
+                evidence: correct_ids,
+                cooldown_until: None,
+            }),
+            set_last_correct,
+            set_mastered,
+            set_slipped,
+        });
+    }
+
+    Ok(Decision {
+        report: base,
+        next_status,
+        transition: None,
+        set_last_correct,
+        set_mastered,
+        set_slipped,
+    })
+}
+
+/// Read-only gate and score report for `concept_id` evaluated at UTC timestamp `at`.
+///
+/// Validates `at` with [`time::check_utc`] and fails with [`Error::UnknownConcept`] if the
+/// concept does not exist.
+pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Result<LadderReport> {
+    time::check_utc("at", Some(&s(at)))?;
+    let at_ts: Timestamp = at.parse().map_err(|_| Error::BadTimestamp {
+        param: "at".into(),
+        value: at.to_string(),
+    })?;
+    let concept = read_concept(conn, concept_id)?;
+    let evidence = read_evidence(conn, concept_id)?;
+    let history = read_history(conn, concept_id)?;
+    let subject_start = read_subject_start(conn)?;
+    compute_report(
+        concept_id,
+        concept.status,
+        at_ts,
+        &evidence,
+        history.slips,
+        subject_start,
+        history.cooldown_until,
+        concept.slipped_at,
+    )
+}
+
+/// Evaluates the mastery ladder for `concept_id` after `answer_id` was recorded, updating
+/// concept timestamps and writing a `MasteryChange` (with `change_id`) if the status changed.
+///
+/// Runs inside a single transaction (joining if `conn` already has one open, otherwise starting and
+/// committing one with rollback on error). Validates `change_id` with [`grade::check_id`]. If
+/// `answer_id` is not in Keystone-graded evidence (for instance, a model-graded free-text answer),
+/// verifies the concept exists and returns a no-op with `transition: None`.
+pub fn evaluate_after_answer(
+    conn: &mut Connection,
+    concept_id: &str,
+    answer_id: &str,
+    change_id: &str,
+) -> Result<Evaluation> {
+    grade::check_id("mastery_change", change_id)?;
+    in_tx(conn, |conn| {
+        let concept = read_concept(conn, concept_id)?;
+        let evidence = read_evidence(conn, concept_id)?;
+        let Some(trigger) = evidence.iter().find(|e| e.id == answer_id) else {
+            let history = read_history(conn, concept_id)?;
+            let subject_start = read_subject_start(conn)?;
+            let at_ts = find_answer_timestamp(conn, answer_id)?
+                .or_else(|| evidence.iter().map(|e| e.answered_at).max())
+                .or(subject_start)
+                .unwrap_or_else(Timestamp::now);
+            let report = compute_report(
+                concept_id,
+                concept.status,
+                at_ts,
+                &evidence,
+                history.slips,
+                subject_start,
+                history.cooldown_until,
+                concept.slipped_at,
+            )?;
+            return Ok(Evaluation {
+                report,
+                transition: None,
+            });
+        };
+
+        let at_str = trigger.answered_at.to_string();
+        let history = read_history(conn, concept_id)?;
+        let subject_start = read_subject_start(conn)?;
+        let evidence_inputs: Vec<EvidenceAnswer> = evidence
+            .iter()
+            .map(|e| EvidenceAnswer {
+                id: e.id.clone(),
+                question_id: e.question_id.clone(),
+                correct: e.correct,
+                answered_at: e.answered_at.to_string(),
+                day: e.day.clone(),
+            })
+            .collect();
+        let subject_start_str = subject_start.map(|ts| ts.to_string());
+        let history_cooldown_str = history.cooldown_until.map(|ts| ts.to_string());
+        let slipped_at_str = concept.slipped_at.map(|ts| ts.to_string());
+
+        let decision = decide(
+            concept_id,
+            concept.status,
+            answer_id,
+            &evidence_inputs,
+            history.slips,
+            subject_start_str.as_deref(),
+            history_cooldown_str.as_deref(),
+            slipped_at_str.as_deref(),
+        )?;
+
+        if decision.set_last_correct || decision.set_mastered || decision.set_slipped {
+            queries::MASTERY_TOUCH_TIMESTAMPS.run(
+                conn,
+                params([
+                    ("concept_id", s(concept_id)),
+                    ("at", s(&at_str)),
+                    ("set_last_correct", Value::Bool(decision.set_last_correct)),
+                    ("set_mastered", Value::Bool(decision.set_mastered)),
+                    ("set_slipped", Value::Bool(decision.set_slipped)),
+                ]),
+            )?;
+        }
+
+        let transition = if let Some(plan) = decision.transition {
+            let cooldown_param = match &plan.cooldown_until {
+                Some(cu) => s(cu),
+                None => Value::Null,
+            };
+            let ev_refs: Vec<&str> = plan.evidence.iter().map(String::as_str).collect();
+            let r = queries::RECORD_MASTERY_CHANGE.run(
+                conn,
+                params([
+                    ("id", s(change_id)),
+                    ("concept_id", s(concept_id)),
+                    ("to", s(plan.to.as_str())),
+                    ("at", s(&plan.at)),
+                    ("reason", s(&plan.reason)),
+                    ("evidence", str_list(ev_refs)),
+                    ("score", Value::Int(decision.report.score)),
+                    (
+                        "distinct_questions",
+                        Value::Int(decision.report.distinct_questions),
+                    ),
+                    ("distinct_days", Value::Int(decision.report.distinct_days)),
+                    ("spread_met", Value::Bool(decision.report.spread_met)),
+                    ("cooldown_until", cooldown_param),
+                ]),
+            )?;
+            let linked = int_at(&r, 0, "linked")?;
+            let expected = i64::try_from(plan.evidence.len()).unwrap_or(i64::MAX);
+            if linked != expected {
+                return Err(Error::BadValue {
+                    field: "linked",
+                    value: format!("{linked} != {expected}"),
+                });
+            }
+            Some(Transition {
+                id: change_id.to_string(),
+                from: plan.from,
+                to: plan.to,
+                at: plan.at,
+                reason: plan.reason,
+                score: decision.report.score,
+                distinct_questions: decision.report.distinct_questions,
+                distinct_days: decision.report.distinct_days,
+                spread_met: decision.report.spread_met,
+                cooldown_until: plan.cooldown_until,
+                evidence: plan.evidence,
+                linked,
+            })
+        } else {
+            None
+        };
+
+        Ok(Evaluation {
+            report: decision.report,
+            transition,
+        })
+    })
+}
+
+/// Atomically submits an answer ([`grade::submit_answer`]) and evaluates the mastery ladder
+/// ([`evaluate_after_answer`]) in a single transaction.
+///
+/// Joins an already open transaction on `conn`, or begins one and commits (rolling back on any
+/// error). Validates `change_id` before writing anything. Free-text (`Grader::Model`) answers are
+/// recorded with `evaluation: None`.
+pub fn submit_and_evaluate(
+    conn: &mut Connection,
+    question_id: &str,
+    answer_id: &str,
+    verbatim: &str,
+    answered_at: &str,
+    change_id: &str,
+) -> Result<SubmittedWithMastery> {
+    grade::check_id("mastery_change", change_id)?;
+    in_tx(conn, |conn| {
+        let submitted = grade::submit_answer(conn, question_id, answer_id, verbatim, answered_at)?;
+        let evaluation = match submitted.grader {
+            Grader::Model => None,
+            Grader::Keystone => {
+                let q = grade::get_question(conn, question_id)?;
+                Some(evaluate_after_answer(
+                    conn,
+                    &q.concept_id,
+                    &submitted.id,
+                    change_id,
+                )?)
+            }
+        };
+        Ok(SubmittedWithMastery {
+            submitted,
+            evaluation,
+        })
+    })
+}
+
+// Internal helpers -------------------------------------------------------------------------------
+
+struct ConceptState {
+    status: Status,
+    slipped_at: Option<Timestamp>,
+}
+
+struct StoredEvidence {
+    id: String,
+    question_id: String,
+    correct: bool,
+    answered_at: Timestamp,
+    day: String,
+}
+
+struct HistorySummary {
+    slips: i64,
+    cooldown_until: Option<Timestamp>,
+}
+
+fn in_tx<T>(conn: &mut Connection, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    if conn.in_transaction() {
+        return f(conn);
+    }
+    conn.begin()?;
+    match f(conn).and_then(|v| Ok(conn.commit().map(|_| v)?)) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if conn.in_transaction() {
+                let _ = conn.rollback();
+            }
+            Err(e)
+        }
+    }
+}
+
+fn parse_utc_str(field: &'static str, value: &str) -> Result<Timestamp> {
+    if !value.ends_with('Z') {
+        return Err(Error::BadTimestamp {
+            param: field.into(),
+            value: format!("`{value}`"),
+        });
+    }
+    value.parse::<Timestamp>().map_err(|_| Error::BadTimestamp {
+        param: field.into(),
+        value: format!("`{value}`"),
+    })
+}
+
+fn parse_evidence_answers(evidence: &[EvidenceAnswer]) -> Result<Vec<StoredEvidence>> {
+    evidence
+        .iter()
+        .map(|e| {
+            Ok(StoredEvidence {
+                id: e.id.clone(),
+                question_id: e.question_id.clone(),
+                correct: e.correct,
+                answered_at: parse_utc_str("answered_at", &e.answered_at)?,
+                day: e.day.clone(),
+            })
+        })
+        .collect()
+}
+
+fn add_cooldown(ts: Timestamp) -> Result<Timestamp> {
+    ts.checked_add(SignedDuration::from_hours(COOLDOWN_HOURS))
+        .map_err(|_| Error::BadValue {
+            field: "cooldown_until",
+            value: ts.to_string(),
+        })
+}
+
+fn max_opt(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_report(
+    concept_id: &str,
+    status: Status,
+    at_ts: Timestamp,
+    evidence: &[StoredEvidence],
+    slips: i64,
+    subject_start: Option<Timestamp>,
+    history_cooldown: Option<Timestamp>,
+    slipped_at: Option<Timestamp>,
+) -> Result<LadderReport> {
+    let mut distinct_questions = BTreeSet::new();
+    let mut distinct_days = BTreeSet::new();
+    let mut min_correct_ts: Option<Timestamp> = None;
+    let mut max_correct_ts: Option<Timestamp> = None;
+
+    for e in evidence {
+        if !e.correct {
+            continue;
+        }
+        distinct_questions.insert(e.question_id.as_str());
+        distinct_days.insert(e.day.as_str());
+        min_correct_ts = Some(min_correct_ts.map_or(e.answered_at, |m| m.min(e.answered_at)));
+        max_correct_ts = Some(max_correct_ts.map_or(e.answered_at, |m| m.max(e.answered_at)));
+    }
+
+    let dq = distinct_questions.len() as i64;
+    let dd = distinct_days.len() as i64;
+    let score = dd + dq * 2 - slips * 3;
+
+    let concept_span_secs = match (min_correct_ts, max_correct_ts) {
+        (Some(min_ts), Some(max_ts)) => (max_ts - min_ts).as_secs().max(0),
+        _ => 0,
+    };
+    let subject_span_secs = match subject_start {
+        Some(first) => (at_ts - first).as_secs().max(0),
+        None => 0,
+    };
+
+    let c_span = i128::from(concept_span_secs);
+    let s_span = i128::from(subject_span_secs);
+    let spread_met = c_span > 0 && (c_span >= CAP_SECS || c_span * 10 >= s_span * 3);
+    let required_span_secs = ((s_span * 3 + 9) / 10).min(CAP_SECS) as i64;
+
+    let gates_met = dq >= MIN_DISTINCT_QUESTIONS && dd >= MIN_DISTINCT_DAYS && spread_met;
+
+    let slip_cooldown = slipped_at.map(add_cooldown).transpose()?;
+    let cooldown_ts = max_opt(history_cooldown, slip_cooldown);
+    let in_cooldown = cooldown_ts.is_some_and(|cu| at_ts < cu);
+
+    Ok(LadderReport {
+        concept_id: concept_id.to_string(),
+        status,
+        score,
+        distinct_questions: dq,
+        distinct_days: dd,
+        slips,
+        concept_span_secs,
+        subject_span_secs,
+        required_span_secs,
+        spread_met,
+        gates_met,
+        cooldown_until: cooldown_ts.map(|ts| ts.to_string()),
+        in_cooldown,
+    })
+}
+
+fn read_concept(conn: &mut Connection, concept_id: &str) -> Result<ConceptState> {
+    let r = queries::READ_CONCEPT.run(conn, params([("id", s(concept_id))]))?;
+    if r.rows.is_empty() {
+        return Err(Error::UnknownConcept(concept_id.to_string()));
+    }
+    Ok(ConceptState {
+        status: Status::parse(&string_at(&r, 0, "status")?)?,
+        slipped_at: opt_ts_at(&r, 0, "slipped_at")?,
+    })
+}
+
+fn read_evidence(conn: &mut Connection, concept_id: &str) -> Result<Vec<StoredEvidence>> {
+    let r = queries::QUESTIONS_EVIDENCE.run(conn, params([("concept_id", s(concept_id))]))?;
+    (0..r.rows.len())
+        .map(|row| {
+            Ok(StoredEvidence {
+                id: string_at(&r, row, "id")?,
+                question_id: string_at(&r, row, "question_id")?,
+                correct: bool_at(&r, row, "correct")?,
+                answered_at: ts_at(&r, row, "answered_at")?,
+                day: string_at(&r, row, "day")?,
+            })
+        })
+        .collect()
+}
+
+fn read_history(conn: &mut Connection, concept_id: &str) -> Result<HistorySummary> {
+    let r = queries::CONCEPT_HISTORY.run(conn, params([("id", s(concept_id))]))?;
+    let mut slips = 0i64;
+    let mut cooldown_until: Option<Timestamp> = None;
+    for row in 0..r.rows.len() {
+        if Status::parse(&string_at(&r, row, "to")?)? == Status::Slipped {
+            slips += 1;
+        }
+        if let Some(cu) = opt_ts_at(&r, row, "cooldown_until")? {
+            cooldown_until = Some(cooldown_until.map_or(cu, |prev| prev.max(cu)));
+        }
+    }
+    Ok(HistorySummary {
+        slips,
+        cooldown_until,
+    })
+}
+
+fn read_subject_start(conn: &mut Connection) -> Result<Option<Timestamp>> {
+    let r = queries::MASTERY_SUBJECT_START.run(conn, Default::default())?;
+    if r.rows.is_empty() {
+        return Ok(None);
+    }
+    opt_ts_at(&r, 0, "first_answered_at")
+}
+
+fn find_answer_timestamp(conn: &mut Connection, answer_id: &str) -> Result<Option<Timestamp>> {
+    let r = queries::LIST_ANSWERS.run(conn, Default::default())?;
+    for row in 0..r.rows.len() {
+        if string_at(&r, row, "id")? == answer_id {
+            return ts_at(&r, row, "answered_at").map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn col<'a>(r: &'a QueryResult, row: usize, name: &'static str) -> Result<&'a Value> {
+    r.header
+        .columns
+        .iter()
+        .position(|c| c == name)
+        .and_then(|i| r.rows.get(row).map(|r| &r[i]))
+        .ok_or(Error::BadValue {
+            field: name,
+            value: "missing".into(),
+        })
+}
+
+fn string_at(r: &QueryResult, row: usize, name: &'static str) -> Result<String> {
+    match col(r, row, name)? {
+        Value::String(v) => Ok(v.to_string()),
+        v => Err(Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        }),
+    }
+}
+
+fn bool_at(r: &QueryResult, row: usize, name: &'static str) -> Result<bool> {
+    match col(r, row, name)? {
+        Value::Bool(b) => Ok(*b),
+        v => Err(Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        }),
+    }
+}
+
+fn int_at(r: &QueryResult, row: usize, name: &'static str) -> Result<i64> {
+    match col(r, row, name)? {
+        Value::Int(n) => Ok(*n),
+        v => Err(Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        }),
+    }
+}
+
+fn ts_at(r: &QueryResult, row: usize, name: &'static str) -> Result<Timestamp> {
+    let v = col(r, row, name)?;
+    v.to_display_string()
+        .parse::<Timestamp>()
+        .map_err(|_| Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        })
+}
+
+fn opt_ts_at(r: &QueryResult, row: usize, name: &'static str) -> Result<Option<Timestamp>> {
+    match col(r, row, name)? {
+        Value::Null => Ok(None),
+        _ => ts_at(r, row, name).map(Some),
+    }
+}

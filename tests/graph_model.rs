@@ -645,6 +645,9 @@ fn check_reads(r: &mut Runner) {
     // 4 answers and 4 mastery changes share one counter.
     assert_eq!(col(&res, 0, "seq"), &Value::Int(8));
 
+    let res = r.run(MASTERY_SUBJECT_START, Params::new());
+    assert!(format!("{:?}", col(&res, 0, "first_answered_at")).contains("2026-12-01T10:00:00"));
+
     let res = r.run(READ_CONCEPT, params([("id", s("division"))]));
     assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));
     for f in ["last_correct_at", "mastered_at", "slipped_at"] {
@@ -765,6 +768,17 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         let res = r.run(queries::GRAPH_CLOCK_INIT, Params::new());
         assert_eq!(col(&res, 0, "version"), &Value::Int(3));
         // Schema statements and meta_init, run by name on the reopened store.
+        let res = r.run(
+            queries::MASTERY_TOUCH_TIMESTAMPS,
+            params([
+                ("concept_id", s("fractions")),
+                ("at", s(NOW)),
+                ("set_last_correct", Value::Bool(false)),
+                ("set_mastered", Value::Bool(false)),
+                ("set_slipped", Value::Bool(false)),
+            ]),
+        );
+        assert_eq!(col(&res, 0, "id"), &s("fractions"));
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
         }
