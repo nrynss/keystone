@@ -13,6 +13,7 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
 | Label | Properties | Notes |
 |---|---|---|
 | `Meta` | `key` (`'keystone'`), `schema_version`, `embedding_model`, `embedding_dim`, `embedding_metric`, `embedding_normalized`, `timezone`, `seq`, `created_at` | One per store. The embedding contract (model, dimension, metric `'cosine'`, normalised `true`) and the student's IANA `timezone` (default `'UTC'`) are written when the store is created and never changed; `Meta::check_embedding` refuses a different contract. `seq` is the counter behind `Answer.seq` and `MasteryChange.seq` |
+| `GraphClock` | `key` (`'keystone'`), `version` | One per store, created by `schema::apply`. Every concept-graph change increments `version` first, in its own transaction, so two overlapping changes always write the same node and Relate makes the second one conflict (see Concept-graph writes). Separate from Meta because every answer bumps `Meta.seq`, and answers must not conflict with graph changes |
 | `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3) |
 | `Question` | `id`, `kind`, `prompt`, `choices`, `created_at` | `kind` is `mcq`, `numeric`, `short_exact` (graded by Keystone) or `free_text` (model-graded). It holds no key |
 | `AnswerKey` | `key`, `created_at` | The answer key (or free-text rubric) of one question, fixed at creation. Reached only through `HAS_KEY`, and only `read_question_key` follows it |
@@ -61,6 +62,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 | Statement | Kind |
 |---|---|
 | `schema_meta_key_unique` | Uniqueness constraint on `Meta.key` |
+| `schema_graph_clock_key_unique` | Uniqueness constraint on `GraphClock.key` |
 | `schema_concept_id_unique`, `schema_question_id_unique`, `schema_answer_id_unique`, `schema_mastery_change_id_unique`, `schema_material_id_unique` | Uniqueness constraints on `id`; each owns the range index used for id lookups |
 | `schema_concept_status_index` | Range index on `Concept.status` |
 | `schema_answer_answered_at_index` | Range index on `Answer.answered_at` |
@@ -71,11 +73,11 @@ from the Meta node's `embedding_dim`.
 
 ## Rules for queries
 
-- Variable-length walks are bounded to `*1..12` (or `*0..12`), with one narrow exemption: the
+- Variable-length walks are bounded to `*1..12` (or `*0..12`), with two narrow exemptions: the
   cycle check in `create_requires` is an unbounded `EXISTS { MATCH p = shortestPath((b)-[:REQUIRES*1..]->(a)) RETURN p }`,
-  marked `// walk-exempt: existential cycle check` on its line. A test allows that marker only
-  there, only on an unbounded walk inside `EXISTS` and `shortestPath(`, and fails on any other
-  use. Why `shortestPath`: a plain `EXISTS { (b)-[:REQUIRES*1..]->(a) }` is unbounded too, but when
+  and `audit_dependents` (see Dependents) uses the same form as a reachability test. Each is
+  marked `// walk-exempt: ...` on its line. A test allows that marker only in those two queries,
+  only on an unbounded walk inside `EXISTS` and `shortestPath(`, and fails on any other use. Why `shortestPath`: a plain `EXISTS { (b)-[:REQUIRES*1..]->(a) }` is unbounded too, but when
   there is no path (the usual case for a valid edge) Relate enumerates paths, which took 30 s on
   a 4 x 13 diamond DAG. `shortestPath` is a search with a visited set and takes microseconds there.
   Counting or listing over a bounded walk also enumerates paths (see `spike/SPIKE.md`).
@@ -86,7 +88,9 @@ from the Meta node's `embedding_dim`.
   prerequisites of a list of ids (`$frontier`); Rust keeps a visited set, so each concept is
   expanded once, the cost is polynomial in the reachable subgraph and there is no depth limit.
   `dependent_layer` is the same query the other way (`graph_walk::concept_dependents`: what rests
-  on a concept).
+  on a concept). Each `Reached` carries `via`, the concept one step nearer the root through which
+  it was first reached (smallest id on ties), so following `via` back gives a shortest path such
+  as "Ratios -> rests on -> Fractions".
 - **Layer queries seek the `Concept.id` index**: `UNWIND $frontier AS fid MATCH (c:Concept {id: fid})-[:REQUIRES]->...`.
   The T1.1 form, `MATCH (c)-[:REQUIRES]->(p) WHERE c.id IN $frontier`, planned as an `Expand`
   over every `REQUIRES` edge with a filter (EXPLAIN shows no index), so each layer cost
@@ -114,19 +118,39 @@ from the Meta node's `embedding_dim`.
 
 ## Concept-graph writes
 
-`src/graph.rs` is the write path for concepts and prerequisites. Every call is one Relate
-transaction (`Connection::begin` / `commit`; `graph::atomically`) holding the change **and** the
-dependents recompute, so a refusal or a failure anywhere (a guard, a statement, the recompute's own
-write) rolls everything back: no half-added batch, no stale `dependents`. Reads inside the
-transaction see its uncommitted writes, which is what lets the recompute count the new edges. If
-the caller already has a transaction open, the call joins it and the caller commits.
+`src/graph.rs` is the write path for concepts and prerequisites, and the only code that runs
+`create_requires` or `delete_requires` (a test fails if any other file under `src/` names them),
+so no edge change skips the recompute. Every call is one Relate transaction (`Connection::begin`
+/ `commit`) holding a bump of the `GraphClock`, the change **and** the dependents recompute, so a
+refusal or a failure anywhere (a guard, a statement, the recompute's own write) rolls everything
+back: no half-added batch, no stale `dependents`. Reads inside the transaction see its uncommitted
+writes, which is what lets the recompute count the new edges.
+
+**Concurrent changes.** Relate's snapshot isolation refuses two transactions only when they write
+the same node or relationship. Without the clock, two changes on different concepts both commit,
+each checked and recomputed on a snapshot without the other's edge. Verified with two connections:
+A adds x->y while B adds y->z, both commit and z is stored with 1 dependent instead of 2; A adds
+u->v while B adds v->u, both commit and a 2-cycle is stored. With the clock bumped first, the
+second commit fails with `relate::Error::Conflict`:
+
+- **Own transaction** (none open on the connection): the whole change is retried on a fresh
+  snapshot, up to `graph::MAX_ATTEMPTS` (5) attempts, then returned as `Error::GraphConflict`. On
+  the retry the second change sees the first one's edge: its count includes it, or its cycle check
+  refuses it.
+- **Joined** (the caller already has a transaction open): the change runs inside it and the caller
+  commits, so a conflict surfaces at the caller's `commit` for the caller to retry.
+
+**A joined call that fails rolls back the caller's whole transaction.** Its earlier writes (and
+the caller's own) are already in that transaction and cannot be undone alone, and committing them
+would persist half a batch. So the call rolls the transaction back and returns
+`Error::RolledBack { cause }`; the connection is no longer in a transaction.
 
 | Call | Does |
 |---|---|
-| `add_concepts(conn, materials, concepts, now)` | Creates the materials, the concepts, their `FROM_MATERIAL` links and their `REQUIRES` edges (prerequisites may be in the same call or already stored), then recomputes. Idempotent: existing concepts, materials and edges are kept |
+| `add_concepts(conn, materials, concepts, now)` | Creates the materials, the concepts, their `FROM_MATERIAL` links and their `REQUIRES` edges (prerequisites may be in the same call or already stored), then recomputes. Idempotent: existing concepts, materials and edges are kept. The returned `Added` lists `new_concepts` and `existing_concepts`, `new_edges` and `existing_edges` (from `created` flags returned by `create_concept` and `create_requires`), so the caller can tell what changed. Stored edges a later extraction no longer names are not removed |
 | `add_requires(conn, from, to)` | One edge, then recompute |
-| `remove_requires(conn, from, to)` | Deletes one edge, then recomputes; `false` (and nothing written) when there was no such edge |
-| `change(conn, f)` | Any other concept-graph change `f`, then recompute, atomically |
+| `remove_requires(conn, from, to)` | Deletes one edge, then recomputes; `false` (nothing changes) when both concepts exist but the edge does not, `Error::UnknownConcept` when either concept does not exist |
+| `change(conn, f)` | Any other concept-graph change `f`, then recompute, atomically; `f` may run once per attempt |
 | `recompute_dependents(conn)` | The recompute on its own, inside the caller's transaction |
 
 A refused edge is a typed error, worked out after `create_requires` returns no row:
@@ -145,6 +169,14 @@ counts that changed, in one `set_dependents` statement (`UNWIND $rows ... SET`).
 bitset dynamic programming over a topological order (`graph::count_reachable`): a concept's
 dependents are the union of its direct dependents and theirs, one OR of n/64 words per edge.
 Nothing enumerates paths, so the dense diamond costs no more than a chain.
+
+**Checking the stored counts.** `queries/audit_dependents.cypher` recounts every concept's
+dependents from scratch, independently of the Rust count (a `shortestPath` existence test per
+pair of concepts), and returns a row `id, stored, actual` for each concept whose stored count is
+wrong: **no rows means every stored count is right**. Judges can run it on any `.rl` in the
+`relate` CLI; it takes no parameters. It is O(concepts²) searches, so it is a check, not a hot
+path. The tests run it after every scenario, including the diamond and the concurrency tests,
+and check that it reports a count corrupted on purpose.
 
 **Whole store, every change.** Only the changed edge's target and its prerequisites can change
 count, so recomputing just those looks cheaper, but counting them still needs every concept above
@@ -211,8 +243,8 @@ file itself.
 
 ## Schema versions
 
-`SCHEMA_VERSION` is 2 (version 1 kept the key on `Question` and had no timezone, `day`, `seq` or
-ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,
+`SCHEMA_VERSION` is 3 (version 2 had no `GraphClock`; version 1 kept the key on `Question` and had
+no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,
 before changing anything, if the store's version is not exactly this build's: a newer store may
 mean things this build does not know, and there is no migration for an older one. `schema::open_read_only(path)`
 opens a store without applying anything (for the dashboard) and returns its Meta, with the same
