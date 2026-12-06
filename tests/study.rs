@@ -1478,11 +1478,200 @@ fn load_bearing_warnings_singular_due_and_ordering() {
         ]
     );
 
+    let raw_lb = queries::LOAD_BEARING
+        .run(&mut st.conn, Params::new())
+        .unwrap();
+    assert_eq!(raw_lb.rows.len(), 3);
+    assert_eq!(
+        raw_lb
+            .rows
+            .iter()
+            .map(|r| (&r[0], &r[1], &r[2], &r[3]))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                &Value::String("plural_due".into()),
+                &Value::String("Plural Due".into()),
+                &Value::String("due".into()),
+                &Value::Int(3),
+            ),
+            (
+                &Value::String("singular_due".into()),
+                &Value::String("Singular Due".into()),
+                &Value::String("due".into()),
+                &Value::Int(1),
+            ),
+            (
+                &Value::String("singular_slip".into()),
+                &Value::String("Singular Slip".into()),
+                &Value::String("slipped".into()),
+                &Value::Int(1),
+            ),
+        ]
+    );
+    assert_eq!(raw_lb.rows[0][4], Value::Null);
+    assert_eq!(raw_lb.rows[1][4], Value::Null);
+    assert!(
+        format!("{:?}", raw_lb.rows[2][4]).contains("2026-01-26T10:00:00"),
+        "{:?}",
+        raw_lb.rows[2][4]
+    );
+    assert_ne!(raw_lb.rows[0][5], Value::Null);
+    assert_ne!(raw_lb.rows[1][5], Value::Null);
+    assert_ne!(raw_lb.rows[2][5], Value::Null);
+
     drop(st.conn);
     drop(st._db);
     let (ro_db, _) = schema::open_read_only(st.dir.path().join("t.rl")).unwrap();
     let mut ro = ro_db.connect().unwrap();
     assert_eq!(study::load_bearing_warnings(&mut ro).unwrap(), warnings);
+    assert_eq!(
+        queries::LOAD_BEARING
+            .run(&mut ro, Params::new())
+            .unwrap()
+            .rows,
+        raw_lb.rows
+    );
+}
+
+#[test]
+fn at_risk_excludes_due_prereqs_and_non_mastered_dependents() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("due_root", "Due Root", &[]),
+            concept("due_child_mastered", "Due Child Mastered", &["due_root"]),
+            concept("slip_root", "Slip Root", &[]),
+            concept("dep_not_started", "Dep Not Started", &["slip_root"]),
+            concept("dep_seen", "Dep Seen", &["slip_root"]),
+            concept("dep_practising", "Dep Practising", &["slip_root"]),
+            concept("dep_due", "Dep Due", &["slip_root"]),
+            concept("dep_mastered", "Dep Mastered", &["slip_root"]),
+        ],
+        T0,
+    )
+    .unwrap();
+
+    // Early mastery (last_correct 2026-01-16 -> due on 2026-01-20).
+    earn_mastery(&mut st.conn, "due_root", 1, "dr");
+    earn_mastery(&mut st.conn, "dep_due", 1, "dd");
+    // Later mastery (last_correct 2026-01-25 -> stays mastered on 2026-01-20).
+    earn_mastery(&mut st.conn, "due_child_mastered", 10, "dcm");
+    earn_mastery(&mut st.conn, "dep_mastered", 10, "dm");
+    earn_mastery(&mut st.conn, "slip_root", 10, "sr");
+
+    let due_tr = mastery::apply_due_reviews(&mut st.conn, "2026-01-20T00:00:00Z", |id| {
+        format!("m-due-{id}")
+    })
+    .unwrap();
+    assert_eq!(due_tr.len(), 2);
+    assert_eq!(
+        study::why(&mut st.conn, "due_root", "2026-01-20T00:00:00Z")
+            .unwrap()
+            .status,
+        Status::Due
+    );
+    assert_eq!(
+        study::why(&mut st.conn, "dep_due", "2026-01-20T00:00:00Z")
+            .unwrap()
+            .status,
+        Status::Due
+    );
+
+    // Move `dep_seen` to `Status::Seen` and `dep_practising` to `Status::Practising`.
+    add_num_question(&mut st.conn, "q-dep-seen", "dep_seen");
+    ok_answer(
+        &mut st.conn,
+        "q-dep-seen",
+        "a-dep-seen-1",
+        "2026-01-20T10:00:00Z",
+        "m-dep-seen-1",
+    );
+    assert_eq!(
+        study::why(&mut st.conn, "dep_seen", "2026-01-20T10:00:00Z")
+            .unwrap()
+            .status,
+        Status::Seen
+    );
+
+    add_num_question(&mut st.conn, "q-dep-prac", "dep_practising");
+    ok_answer(
+        &mut st.conn,
+        "q-dep-prac",
+        "a-dep-prac-1",
+        "2026-01-20T10:00:00Z",
+        "m-dep-prac-1",
+    );
+    ok_answer(
+        &mut st.conn,
+        "q-dep-prac",
+        "a-dep-prac-2",
+        "2026-01-21T10:00:00Z",
+        "m-dep-prac-2",
+    );
+    assert_eq!(
+        study::why(&mut st.conn, "dep_practising", "2026-01-21T10:00:00Z")
+            .unwrap()
+            .status,
+        Status::Practising
+    );
+
+    // `due_root` is `Status::Due` with a `Mastered` dependent (`due_child_mastered`), which must
+    // trigger a load-bearing warning but MUST NOT trigger `study::at_risk` or `queries::AT_RISK`.
+    let due_lb = study::load_bearing_warnings(&mut st.conn).unwrap();
+    assert_eq!(due_lb.len(), 1);
+    assert_eq!(due_lb[0].id, "due_root");
+    assert_eq!(due_lb[0].status, Status::Due);
+    assert!(study::at_risk(&mut st.conn).unwrap().is_empty());
+    assert!(
+        queries::AT_RISK
+            .run(&mut st.conn, Params::new())
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // Now slip `slip_root`: only `dep_mastered` is returned; `NotStarted`, `Seen`, `Practising`,
+    // and `Due` dependents (plus `due_child_mastered` under `due_root`) are all excluded by both
+    // `study::at_risk` and `queries::AT_RISK`.
+    wrong_answer(
+        &mut st.conn,
+        "q-slip_root-sr-1",
+        "a-sr-slip",
+        "2026-01-26T10:00:00Z",
+        "m-sr-slip",
+    );
+    let expected = vec![study::AtRiskConcept {
+        id: "dep_mastered".into(),
+        name: "Dep Mastered".into(),
+        dependents: 0,
+        slipped_prerequisites: vec![study::SlippedCause {
+            id: "slip_root".into(),
+            name: "Slip Root".into(),
+            slipped_at: Some("2026-01-26T10:00:00Z".into()),
+            depth: 1,
+            path: vec!["dep_mastered".into(), "slip_root".into()],
+        }],
+    }];
+    assert_eq!(study::at_risk(&mut st.conn).unwrap(), expected);
+
+    let raw_risk = queries::AT_RISK.run(&mut st.conn, Params::new()).unwrap();
+    assert_eq!(raw_risk.rows.len(), 1);
+    assert_eq!(raw_risk.rows[0][0], Value::String("dep_mastered".into()));
+    assert_eq!(raw_risk.rows[0][2], Value::Int(0));
+    assert_eq!(raw_risk.rows[0][3], Value::String("slip_root".into()));
+
+    // Verify `study::at_risk` still resolves `slipped_at` via `READ_CONCEPT` fallback if a slipped
+    // concept's stored `dependents` count were ever out of sync (e.g., 0, so omitted from
+    // `LOAD_BEARING`).
+    st.conn.begin().unwrap();
+    st.conn
+        .query("MATCH (c:Concept {id: 'slip_root'}) SET c.dependents = 0")
+        .unwrap();
+    assert_eq!(study::at_risk(&mut st.conn).unwrap(), expected);
+    st.conn.rollback().unwrap();
 }
 
 #[test]
@@ -1597,6 +1786,72 @@ fn at_risk_deep_chain_dense_diamond_and_multiple_slipped_causes() {
     let expected_dia_path: Vec<String> = (0..9).map(|l| format!("l{l}_0")).collect();
     assert_eq!(cause.path, expected_dia_path);
 
+    // Master all remaining 31 concepts in layers 0..8 so `l8_0` has all `4 * 8 = 32` mastered
+    // dependents, and verify `queries::AT_RISK` directly runs fast (`FrontierNfa`, no exponential
+    // blowup) and returns the exact 32 mastered dependents in order.
+    for l in 0..8 {
+        for i in 0..4 {
+            if l == 0 && i == 0 {
+                continue;
+            }
+            earn_mastery(
+                &mut st_dia.conn,
+                &format!("l{l}_{i}"),
+                1,
+                &format!("l{l}{i}"),
+            );
+        }
+    }
+
+    let t_cypher = Instant::now();
+    let cypher_dia = queries::AT_RISK
+        .run(&mut st_dia.conn, Params::new())
+        .unwrap();
+    assert!(
+        t_cypher.elapsed() < Duration::from_secs(2),
+        "queries::AT_RISK took {:?}",
+        t_cypher.elapsed()
+    );
+    let expected_dia_rows: Vec<(String, i64, String)> = (0..8)
+        .rev()
+        .flat_map(|l| {
+            let deps = (l as i64) * 4;
+            (0..4).map(move |i| (format!("l{l}_{i}"), deps, "l8_0".to_string()))
+        })
+        .collect();
+    assert_eq!(expected_dia_rows.len(), 32);
+    let got_cypher_rows: Vec<(String, i64, String)> = cypher_dia
+        .rows
+        .iter()
+        .map(|row| match (&row[0], &row[2], &row[3]) {
+            (Value::String(cid), Value::Int(deps), Value::String(sid)) => {
+                (cid.to_string(), *deps, sid.to_string())
+            }
+            other => panic!("unexpected at_risk row: {other:?}"),
+        })
+        .collect();
+    assert_eq!(got_cypher_rows, expected_dia_rows);
+
+    let t_rust = Instant::now();
+    let dia_all_risk = study::at_risk(&mut st_dia.conn).unwrap();
+    assert!(
+        t_rust.elapsed() < Duration::from_secs(2),
+        "study::at_risk took {:?}",
+        t_rust.elapsed()
+    );
+    let got_rust_rows: Vec<(String, i64, String)> = dia_all_risk
+        .iter()
+        .map(|c| {
+            assert_eq!(c.slipped_prerequisites.len(), 1);
+            (
+                c.id.clone(),
+                c.dependents,
+                c.slipped_prerequisites[0].id.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(got_rust_rows, expected_dia_rows);
+
     // 3) Multiple slipped prerequisites affecting the same mastered concept, sorted by
     // (depth ASC, id ASC), plus tie-breaking on (dependents DESC, id ASC).
     let mut st_multi = store();
@@ -1702,6 +1957,8 @@ fn at_risk_deep_chain_dense_diamond_and_multiple_slipped_causes() {
         "m-mid-slip",
     );
     let multi_risk_with_mid = study::at_risk(&mut st_multi.conn).unwrap();
+    let multi_ids: Vec<&str> = multi_risk_with_mid.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(multi_ids, ["top_a", "top_b"]);
     let top_b_causes: Vec<(&str, i64)> = multi_risk_with_mid[1]
         .slipped_prerequisites
         .iter()
@@ -1710,5 +1967,27 @@ fn at_risk_deep_chain_dense_diamond_and_multiple_slipped_causes() {
     assert_eq!(
         top_b_causes,
         vec![("mid", 1), ("s_a", 1), ("s_b", 1), ("s_far", 2)]
+    );
+
+    let cypher_multi = queries::AT_RISK
+        .run(&mut st_multi.conn, Params::new())
+        .unwrap();
+    let cypher_multi_pairs: Vec<(&str, &str)> = cypher_multi
+        .rows
+        .iter()
+        .map(|row| match (&row[0], &row[3]) {
+            (Value::String(cid), Value::String(sid)) => (cid.as_ref(), sid.as_ref()),
+            other => panic!("unexpected at_risk row: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        cypher_multi_pairs,
+        vec![
+            ("top_a", "s_b"),
+            ("top_b", "mid"),
+            ("top_b", "s_a"),
+            ("top_b", "s_b"),
+            ("top_b", "s_far"),
+        ]
     );
 }
