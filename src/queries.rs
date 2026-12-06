@@ -81,13 +81,31 @@ impl Query {
     /// arguments and nested expressions. Each is reported once per innermost temporal call, as
     /// [`TemporalParam`]: `direct` when the parameter is that call's whole argument
     /// (`datetime($now)`, `date( $day )`). [`check_time_params`] checks each of them.
+    /// A backtick-quoted function name (`` `datetime`($x) ``) is found too.
+    ///
+    /// Only parameters written inside the call are found: a parameter that reaches a temporal
+    /// call through a variable (`WITH $w AS w RETURN datetime(w)`, `UNWIND $rows AS r ...
+    /// datetime(r.at)`) is not. For registered queries a test rules that out (every temporal
+    /// call's argument is a literal, a parameter, a stored node property, or a map or temporal
+    /// call of those: see [`Query::temporal_calls`]).
     pub fn temporal_params(&self) -> Vec<TemporalParam> {
+        self.scan_temporal().0
+    }
+
+    /// Every call to a temporal function, as `(function, argument text)`, innermost first. The
+    /// argument text has comments removed and string literals blanked to `''`.
+    pub fn temporal_calls(&self) -> Vec<(&'static str, String)> {
+        self.scan_temporal().1
+    }
+
+    fn scan_temporal(&self) -> (Vec<TemporalParam>, Vec<(&'static str, String)>) {
         struct Frame {
             func: Option<&'static str>,
             start: usize,
             params: Vec<String>,
         }
-        let code = self.bare();
+        let code = strip(self.text, true, true);
+        let mut calls = Vec::new();
         let chars: Vec<(usize, char)> = code.char_indices().collect();
         let mut found: Vec<TemporalParam> = Vec::new();
         let mut stack: Vec<Frame> = Vec::new();
@@ -141,6 +159,7 @@ impl Query {
                         && let Some(func) = f.func
                     {
                         let arg = code[f.start..pos].trim();
+                        calls.push((func, arg.to_string()));
                         for name in f.params {
                             let direct = arg == format!("${name}");
                             let p = TemporalParam { func, name, direct };
@@ -154,19 +173,19 @@ impl Query {
             }
             i += 1;
         }
-        found
+        (found, calls)
     }
 
     /// The query text without comments (`// ...` and `/* ... */`); string literals, including a
     /// `//` or `/*` inside them, are kept.
     pub fn code(&self) -> String {
-        strip(self.text, false)
+        strip(self.text, false, false)
     }
 
     /// Like [`Query::code`], and the contents of string literals and backtick-quoted names are
     /// blanked too, so nothing inside a literal counts as code.
     fn bare(&self) -> String {
-        strip(self.text, true)
+        strip(self.text, true, false)
     }
 
     /// Whether the query code (outside comments and string literals) uses the parameter `$name`.
@@ -263,8 +282,9 @@ pub fn check_time_params(query: &Query, params: &Params) -> Result<()> {
 
 /// `text` without `//` and `/* */` comments. String literals (`'...'`, `"..."`, with backslash
 /// escapes) and backtick-quoted names are kept whole, so a `//` inside one is not a comment; with
-/// `blank`, their contents are dropped (the quotes stay).
-fn strip(text: &str, blank: bool) -> String {
+/// `blank`, their contents are dropped (the quotes stay). With `names`, a backtick-quoted simple
+/// name is written without its backticks (for the temporal scan, so `` `datetime`($x) `` is seen).
+fn strip(text: &str, blank: bool, names: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -287,6 +307,21 @@ fn strip(text: &str, blank: bool) -> String {
                     prev = c;
                 }
                 out.push(' ');
+            }
+            '`' if names => {
+                // A backtick-quoted name, unquoted: `datetime`(...) is a call to datetime.
+                let mut name = String::new();
+                for d in chars.by_ref() {
+                    if d == '`' {
+                        break;
+                    }
+                    name.push(d);
+                }
+                if !name.is_empty() && name.chars().all(|d| d.is_alphanumeric() || d == '_') {
+                    out.push_str(&name);
+                } else {
+                    out.push_str("`x`");
+                }
             }
             '\'' | '"' | '`' => {
                 out.push(c);

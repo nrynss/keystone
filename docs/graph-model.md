@@ -39,9 +39,18 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
   argument of `date(...)` as a day, and `$timezone` (`queries::TIMEZONE_PARAMS`) as a zone. Any
   other form (`datetime({datetime: $x})`, `datetime({epochSeconds: $x})`,
   `datetime(coalesce($x, ...))`, `localdatetime($x)`, `time($x)`) cannot be checked, so `run`
-  refuses the query with `Error::UncheckedTimeParam` before it reaches Relate. A test also checks,
+  refuses the query with `Error::UncheckedTimeParam` before it reaches Relate. A backtick-quoted
+  function name (`` `datetime`($x) ``) is a call like any other. A test also checks,
   independently, that every parameter named like a time (`*_at`, `*_until`, `at`, `now`, `day`,
   `timezone`) is on a checked list.
+- **What is and is not guaranteed.** The scan sees parameters written inside a temporal call. It
+  cannot see one that reaches the call through a variable (`WITH $w AS w RETURN datetime(w)`,
+  `UNWIND $rows AS r ... datetime(r.at)`), so `run` does not refuse such text on its own. For the
+  registered queries a test closes that gap: every temporal call's argument
+  (`Query::temporal_calls`) must be a literal, a `$param`, a property of a node the query MATCHes
+  (a stored value such as `meta.timezone`), or a map or temporal call made only of those. A new
+  query in `queries/` that passes anything else (a variable, an UNWIND row, `toString($x)`) fails
+  that test. A `Query` built at run time from other text gets only the scan.
 - **The one accepted form** is `YYYY-MM-DDTHH:MM:SSZ`, optionally with 1 to 9 fractional digits
   (`2026-12-01T09:00:00.25Z`), on a real date, seconds 00 to 59, year 1900 to 9998
   (`time::check_utc`). Relate would also take `T09:00Z` (no seconds), a leap second `T23:59:60Z`
@@ -184,9 +193,15 @@ key is fixed when it is created; no query changes a key.
   `0.10000000000000009`), so the comparison adds a rounding allowance of one machine epsilon
   (2^-52) times `abs(answer) + abs(value) + tolerance`. That bounds the error the
   decimal-to-binary conversion of the three numbers (half an ulp each) and the subtraction can
-  introduce, about one ulp of the operands and never more: 2.6 and 2.4 are right for
-  2.5 +/- 0.1 and 2.6000001 is not; 1e15 +/- 1 accepts 1e15 + 1 but not 1e15 + 2. An answer must
-  be a plain number (`42`, `-0.5`, `.5`, `6.02e23`, surrounding
+  introduce. Precisely, when the answer and key are close, the allowance is about
+  `2 * 2^-52 * m` for the magnitude `m`, which is **2 to 4 ulps of `m`** (an ulp of `m` is
+  between `2^-53 * m` and `2^-52 * m`): an answer that far beyond the tolerance is accepted even
+  when no rounding happened. So 2.6 and 2.4 are right for 2.5 +/- 0.1 and 2.6000001 is not;
+  1e15 +/- 1 accepts 1e15 + 1 but not 1e15 + 2; 1e15 +/- 0.001 accepts 1000000000000000.25 (2 ulps
+  of 0.125) but not .5; 1e6 +/- 1e-300 accepts 1000000.0000000001. The allowance is summed term by
+  term (each term finite) and used only when the widened bound is finite, and an infinite
+  difference is wrong, so at the edge of the float range nothing overflows into a match (key
+  f64::MAX +/- 1 rejects -f64::MAX). An answer must be a plain number (`42`, `-0.5`, `.5`, `6.02e23`, surrounding
   spaces allowed): units, thousands separators, fractions, `NaN`, `inf` and overflowing values
   (`1e999`) are refused with `Error::BadAnswer`, nothing recorded.
 - **Short exact.** `grade::normalize_short` applies Unicode NFC (so a precomposed `café` and

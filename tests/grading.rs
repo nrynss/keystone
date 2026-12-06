@@ -225,8 +225,8 @@ fn numeric_is_graded_with_an_absolute_inclusive_tolerance() {
     assert!(!st.correct("int2", "123456789012346"));
     assert!(!st.correct("int2", "123456789012344"));
     // With a tolerance, the allowance stays within the rounding that conversion and subtraction
-    // can introduce (about an ulp of the operands): 1e15 +/- 1 takes +1 but not +2, and small
-    // keys gain nothing visible.
+    // can introduce (2 to 4 ulps of the larger operand): 1e15 +/- 1 takes +1 but not +2, and
+    // small keys gain nothing visible.
     st.create(question("big1", vec![], numeric(1e15, 1.0)));
     assert!(st.correct("big1", "1000000000000001"));
     assert!(st.correct("big1", "999999999999999"));
@@ -235,6 +235,37 @@ fn numeric_is_graded_with_an_absolute_inclusive_tolerance() {
     st.create(question("small", vec![], numeric(0.3, 1e-9)));
     assert!(st.correct("small", "0.300000001"));
     assert!(!st.correct("small", "0.3000000011"));
+    // The documented reach of the allowance at large magnitude: 1e15 +/- 0.001 takes +0.25
+    // (2 ulps), not +0.5.
+    st.create(question("reach", vec![], numeric(1e15, 0.001)));
+    assert!(st.correct("reach", "1000000000000000.25"));
+    assert!(!st.correct("reach", "1000000000000000.5"));
+
+    // Review round 2, item 1: at extreme magnitudes the difference or the widened bound
+    // overflows to infinity, and inf <= inf must not mark an answer right.
+    let max = f64::MAX;
+    for (i, (key, tol, answer, want)) in [
+        (max, 1.0, -max, false),
+        (-max, 1.0, max, false),
+        (max, 1e300, -max, false),
+        (max, max, -max, false),
+        // Finite difference, but |answer| + |key| overflows: still graded on the plain bound.
+        (max, 1.0, max / 2.0, false),
+        (max, max, 0.0, true),
+        (max, 1.0, max, true),
+        (-max, 0.0, -max, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("ext{i}");
+        st.create(question(&id, vec![], numeric(key, tol)));
+        assert_eq!(
+            st.correct(&id, &format!("{answer:e}")),
+            want,
+            "key {key:e} tol {tol:e} answer {answer:e}"
+        );
+    }
 
     assert_eq!(parse_numeric(" 42 "), Some(42.0));
     assert_eq!(parse_numeric(".5"), Some(0.5));

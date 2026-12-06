@@ -8,7 +8,10 @@
 //                         allowance of one machine epsilon times (|$number| + |k.value| +
 //                         k.tolerance), a bound on the error the decimal-to-binary conversion of
 //                         the three numbers and the subtraction can introduce, so an answer
-//                         written exactly on the boundary (2.6 for 2.5 +/- 0.1) is accepted
+//                         written exactly on the boundary (2.6 for 2.5 +/- 0.1) is accepted.
+//                         An infinite difference (|$number - k.value| overflows) is wrong, and
+//                         the allowance is summed term by term (each finite) and used only when
+//                         the widened bound is finite, so inf <= inf never marks an answer right
 //   short_exact  $exact   the answer normalised keeping case, $folded the same lower-cased;
 //                         the key's case_sensitive flag picks one, which must be in k.normalized
 // Refuses (no row, nothing written) when the question is unknown or free_text (use
@@ -31,8 +34,15 @@ WITH q, k, meta,
        WHEN 'numeric' THEN
          CASE WHEN NOT abs($number) <= 1.7976931348623157e308 THEN null
               WHEN k.tolerance = 0.0 THEN $number = k.value
-              ELSE abs($number - k.value) <= k.tolerance + 2.220446049250313e-16 *
-                   (abs($number) + abs(k.value) + k.tolerance)
+              ELSE abs($number - k.value) <= 1.7976931348623157e308
+                   AND (abs($number - k.value) <= k.tolerance
+                        OR (k.tolerance + 2.220446049250313e-16 * abs($number)
+                              + 2.220446049250313e-16 * abs(k.value)
+                              + 2.220446049250313e-16 * k.tolerance <= 1.7976931348623157e308
+                            AND abs($number - k.value) <= k.tolerance
+                              + 2.220446049250313e-16 * abs($number)
+                              + 2.220446049250313e-16 * abs(k.value)
+                              + 2.220446049250313e-16 * k.tolerance))
          END
        WHEN 'short_exact' THEN
          CASE WHEN $exact <> '' AND $folded <> ''

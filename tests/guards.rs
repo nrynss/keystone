@@ -1549,8 +1549,9 @@ fn timezones_relate_rejects_are_refused_on_open() {
     for tz in ["Factory", "posixrules"] {
         assert!(time::check_timezone(tz).is_ok(), "jiff knows {tz}");
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.rl");
         let r = schema::open(
-            dir.path().join("t.rl"),
+            &path,
             &StoreConfig {
                 timezone: tz.into(),
                 ..Default::default()
@@ -1558,6 +1559,15 @@ fn timezones_relate_rejects_are_refused_on_open() {
         );
         assert!(
             matches!(r, Err(Error::BadTimezone(ref z)) if z == tz),
+            "{tz}"
+        );
+        // Review round 2, item 4: the zone is refused before the new store records it, so the
+        // failed open leaves no Meta node (and so no bad zone) behind.
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        let mut c = db.connect().unwrap();
+        assert_eq!(
+            c.query("MATCH (m:Meta) RETURN count(m)").unwrap().rows,
+            vec![vec![Value::Int(0)]],
             "{tz}"
         );
     }
@@ -1575,4 +1585,150 @@ fn timezones_relate_rejects_are_refused_on_open() {
         schema::open(&path, &StoreConfig::default()),
         Err(Error::BadTimezone(_))
     ));
+}
+
+/// An allowed temporal-call argument: a literal, a `$param`, a property of a node the query
+/// MATCHes (a stored value, `meta.timezone`), or a map, list of arguments or temporal call made
+/// of those. Anything else (a variable, an UNWIND row, a function call) could carry an unchecked
+/// parameter in.
+fn allowed_temporal_arg(arg: &str, code: &str) -> bool {
+    let arg = arg.trim();
+    let split_top = |s: &str| -> Vec<String> {
+        let (mut depth, mut parts, mut cur) = (0, Vec::new(), String::new());
+        for c in s.chars() {
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        parts.push(cur);
+        parts
+    };
+    if arg == "''" || arg == "\"\"" {
+        return true;
+    }
+    if !arg.is_empty()
+        && arg.chars().next().unwrap().is_ascii_digit()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '-' | '+'))
+    {
+        return true;
+    }
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if let Some(p) = arg.strip_prefix('$') {
+        return ident(p);
+    }
+    if let Some(inner) = arg.strip_prefix('{').and_then(|a| a.strip_suffix('}')) {
+        return split_top(inner).iter().all(|kv| {
+            kv.split_once(':')
+                .is_some_and(|(k, v)| ident(k.trim()) && allowed_temporal_arg(v, code))
+        });
+    }
+    if let Some((var, prop)) = arg.split_once('.')
+        && ident(var)
+        && ident(prop)
+    {
+        return code.contains(&format!("({var}:"));
+    }
+    if let Some(open) = arg.find('(')
+        && arg.ends_with(')')
+    {
+        let name = arg[..open].trim().trim_matches('`').to_lowercase();
+        let base = name.split('.').next().unwrap_or("");
+        return queries::TEMPORAL_FUNCTIONS.contains(&base)
+            && split_top(&arg[open + 1..arg.len() - 1])
+                .iter()
+                .all(|a| allowed_temporal_arg(a, code));
+    }
+    false
+}
+
+/// Review round 2, item 3: a parameter can reach a temporal call through a variable (`WITH $w AS
+/// w RETURN datetime(w)`) or a backtick-quoted name, where the scan cannot see it. No registered
+/// query does that: every temporal call's argument is a literal, a parameter, a stored node
+/// property, or a map or temporal call of those.
+#[test]
+fn every_temporal_call_argument_in_a_registered_query_is_checkable() {
+    let mut calls = 0;
+    for q in queries::ALL {
+        let code = q.code();
+        for (func, arg) in q.temporal_calls() {
+            assert!(
+                allowed_temporal_arg(&arg, &code),
+                "{}: {func}({arg}) passes something the time check cannot see",
+                q.name
+            );
+            calls += 1;
+        }
+    }
+    assert!(calls >= 15, "{calls}");
+
+    // The rule catches the indirect forms...
+    let calls_of = |text: &'static str| Query { name: "t", text }.temporal_calls();
+    for text in [
+        "WITH $w AS w RETURN datetime(w)",
+        "UNWIND $rows AS r RETURN datetime(r.at)",
+        "RETURN datetime(coalesce($x, '2026-01-01T00:00:00Z'))",
+        "RETURN datetime({datetime: toString($x)})",
+    ] {
+        let code = Query { name: "t", text }.code();
+        let calls = calls_of(text);
+        assert!(!calls.is_empty(), "{text}");
+        assert!(
+            calls.iter().any(|(_, a)| !allowed_temporal_arg(a, &code)),
+            "{text} was allowed"
+        );
+    }
+    // ...and allows the forms the registered queries use.
+    for text in [
+        "RETURN datetime($now)",
+        "MATCH (meta:Meta) RETURN date(datetime({datetime: datetime($a), timezone: meta.timezone}))",
+        "RETURN datetime({datetime: datetime('2000-01-01T00:00:00Z'), timezone: $timezone})",
+    ] {
+        let code = Query { name: "t", text }.code();
+        for (f, a) in calls_of(text) {
+            assert!(allowed_temporal_arg(&a, &code), "{text}: {f}({a})");
+        }
+    }
+
+    // A backtick-quoted function name is still a temporal call, and is checked at run time.
+    let q = Query {
+        name: "t",
+        text: "RETURN `datetime`($x) AS t, `DATE`( $d ) AS d",
+    };
+    let found: Vec<_> = q
+        .temporal_params()
+        .into_iter()
+        .map(|p| (p.func, p.name, p.direct))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("datetime", "x".to_string(), true),
+            ("date", "d".to_string(), true)
+        ]
+    );
+    let mut st = store();
+    assert!(matches!(
+        q.run(
+            &mut st.conn,
+            params([("x", s("2026-12-01T09:00Z")), ("d", s("2026-12-01"))])
+        ),
+        Err(Error::BadTimestamp { .. })
+    ));
+    // A backtick-quoted name is still not a clause keyword.
+    assert!(
+        !Query {
+            name: "t",
+            text: "MATCH (`SET`) RETURN `CREATE`"
+        }
+        .is_write()
+    );
 }
