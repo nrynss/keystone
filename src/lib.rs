@@ -8,6 +8,7 @@ pub mod embed;
 pub mod grade;
 pub mod graph;
 pub mod graph_walk;
+pub mod mastery;
 pub mod queries;
 pub mod schema;
 pub mod store;
@@ -65,7 +66,7 @@ pub enum Error {
     )]
     UncheckedTimeParam { query: &'static str, param: String },
     #[error(
-        "{cause}; the concept-graph change ran inside the caller's transaction, \
+        "{cause}; the change ran inside the caller's transaction, \
          so that whole transaction was rolled back"
     )]
     RolledBack { cause: Box<Error> },

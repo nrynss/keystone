@@ -331,6 +331,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
                 p.insert("frontier".into(), str_list(["k"]));
                 p
             }
+            "mastery_answer_timestamp" => params([("id", s("a1"))]),
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "questions_evidence" => params([("concept_id", s("k"))]),
             "meta_check_timezone" => params([("timezone", s("UTC"))]),
@@ -490,6 +491,17 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
                     p
                 },
                 "cooldown_until",
+            ),
+            (
+                queries::MASTERY_TOUCH_TIMESTAMPS,
+                params([
+                    ("concept_id", s("k")),
+                    ("at", s(NOW)),
+                    ("set_last_correct", Value::Bool(true)),
+                    ("set_mastered", Value::Bool(false)),
+                    ("set_slipped", Value::Bool(false)),
+                ]),
+                "at",
             ),
         ]
     };
@@ -1256,6 +1268,19 @@ fn guarded_writes_never_refuse_silently() {
             .run(&mut st.conn, Store::change_params("m", "nope", "seen", &[])),
         Err(Error::NotApplied { .. })
     ));
+    assert!(matches!(
+        queries::MASTERY_TOUCH_TIMESTAMPS.run(
+            &mut st.conn,
+            params([
+                ("concept_id", s("nope")),
+                ("at", s(NOW)),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(false)),
+                ("set_slipped", Value::Bool(false)),
+            ])
+        ),
+        Err(Error::NotApplied { .. })
+    ));
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 0);
 
     // Reads still return their empty results.
@@ -1292,6 +1317,7 @@ fn guarded_writes_never_refuse_silently() {
             "record_answer",
             "questions_grade_free_text",
             "record_mastery_change",
+            "mastery_touch_timestamps",
             "vector_set_embeddings",
         ]
     );
