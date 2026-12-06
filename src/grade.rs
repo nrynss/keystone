@@ -25,6 +25,7 @@
 //! `docs/graph-model.md`, "Questions and grading".
 
 use relate::{Connection, QueryResult, Value};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::queries::{self, params, s, str_list};
 use crate::{Error, Result};
@@ -147,16 +148,45 @@ pub struct Submitted {
     pub key: Key,
 }
 
-/// Normalises a short exact answer (and each accepted answer): trims, collapses every run of
-/// whitespace to one space, and lower-cases (Unicode) unless `case_sensitive`. Nothing else:
-/// punctuation, accents and inner spacing differences other than run length are significant.
+/// Normalises a short exact answer (and each accepted answer): Unicode NFC (so a precomposed
+/// `café` and one written `cafe` + combining acute match), trims, collapses every run of
+/// whitespace to one space, and lower-cases unless `case_sensitive`. Nothing else: punctuation,
+/// accents and inner spacing differences other than run length are significant.
+///
+/// Lower-casing is Rust's `to_lowercase`, not full case folding: `ß` stays `ß` (so `STRASSE` does
+/// not match `straße`), `ẞ` becomes `ß`, and `İ` (dotted capital I) becomes `i` + combining dot
+/// above, so `İstanbul` does not match `istanbul`.
 pub fn normalize_short(answer: &str, case_sensitive: bool) -> String {
-    let collapsed = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+    let nfc: String = answer.nfc().collect();
+    let collapsed = nfc.split_whitespace().collect::<Vec<_>>().join(" ");
     if case_sensitive {
         collapsed
     } else {
-        collapsed.to_lowercase()
+        collapsed.to_lowercase().nfc().collect()
     }
+}
+
+/// Checks a question or answer id: 1 to 64 characters of `a-z`, `0-9`, `-`, `_`, starting with
+/// a letter or digit (the student-id charset). [`Error::BadId`] otherwise.
+pub fn check_id(what: &'static str, id: &str) -> Result<()> {
+    let bad = |why| Error::BadId {
+        what,
+        id: id.to_string(),
+        why,
+    };
+    if id.is_empty() || id.len() > 64 {
+        return Err(bad("must be 1 to 64 characters"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(bad("only a-z, 0-9, '-' and '_' are allowed"));
+    }
+    if !id.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(bad("must start with a letter or digit"));
+    }
+    Ok(())
 }
 
 /// Parses a numeric answer: a plain decimal or scientific number (`42`, `-0.5`, `+3`, `.5`,
@@ -191,9 +221,7 @@ pub fn create_question(conn: &mut Connection, q: &NewQuestion, now: &str) -> Res
         id: q.id.clone(),
         why: why.to_string(),
     };
-    if q.id.trim().is_empty() {
-        return Err(bad("empty id"));
-    }
+    check_id("question", &q.id)?;
     if q.prompt.trim().is_empty() {
         return Err(bad("empty prompt"));
     }
@@ -327,7 +355,14 @@ pub fn get_question(conn: &mut Connection, id: &str) -> Result<Question> {
 /// statement that records them (`submit_answer`). A free-text answer is recorded ungraded with
 /// grader `model` (`record_answer`) and returned with its rubric; grade it with
 /// [`grade_free_text`]. [`Error::UnknownQuestion`] for an unknown question, and
-/// [`Error::BadAnswer`] (nothing recorded) for an answer that cannot be graded.
+/// [`Error::BadAnswer`] (nothing recorded) for an answer that cannot be graded, and
+/// [`Error::BadId`] for an answer id outside [`check_id`]'s rule.
+///
+/// This is the only supported way to record an answer: the queries trust that the parsed answer
+/// they are given matches `verbatim`. With no transaction open on `conn`, the statement commits
+/// on its own before the key is returned. Inside a caller's transaction the key comes back before
+/// the caller commits; a caller that then rolls back must not show it (the question would still
+/// have no answer). Accepted, and documented in `docs/graph-model.md`.
 pub fn submit_answer(
     conn: &mut Connection,
     question_id: &str,
@@ -335,6 +370,7 @@ pub fn submit_answer(
     verbatim: &str,
     answered_at: &str,
 ) -> Result<Submitted> {
+    check_id("answer", answer_id)?;
     let q = get_question(conn, question_id)?;
     let bad = |why: String| Error::BadAnswer {
         question: question_id.to_string(),
@@ -355,8 +391,10 @@ pub fn submit_answer(
     ]);
     let query = match q.kind {
         Kind::Mcq => {
-            let choice = verbatim.trim().to_lowercase();
-            if !q.choices.iter().any(|c| c.id == choice) {
+            // Option ids are ASCII: lower-case with ASCII rules only, so that no non-ASCII
+            // character (such as the Kelvin sign, which Unicode lower-cases to `k`) can match.
+            let choice = verbatim.trim().to_ascii_lowercase();
+            if !choice.is_ascii() || !q.choices.iter().any(|c| c.id == choice) {
                 let ids: Vec<_> = q.choices.iter().map(|c| c.id.as_str()).collect();
                 return Err(bad(format!(
                     "`{}` is not one of the options ({})",

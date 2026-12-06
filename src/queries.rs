@@ -50,11 +50,13 @@ impl Query {
     }
 
     /// Whether the query writes to the graph: its code (outside comments and string literals)
-    /// uses `CREATE`, `MERGE`, `SET`, `DELETE` or `REMOVE`. Schema statements (`CREATE ... INDEX`,
+    /// uses `CREATE`, `MERGE`, `SET`, `DELETE` or `REMOVE` as a clause (not as a property key,
+    /// label, parameter, map key or alias). Schema statements (`CREATE ... INDEX`,
     /// `CREATE CONSTRAINT`, `DROP ...`) are not writes in this sense: they return no rows and
-    /// are run by [`crate::schema::apply`].
+    /// are run by [`crate::schema::apply`]. Every registered write ends in a `RETURN` (a test
+    /// enforces it), so that an applied write always returns a row.
     pub fn is_write(&self) -> bool {
-        let words = clause_words(&self.code());
+        let words = clause_words(&self.bare());
         let ddl = match words.as_slice() {
             [first, ..] if first == "DROP" => true,
             [first, second, rest @ ..] if first == "CREATE" => {
@@ -69,49 +71,107 @@ impl Query {
             .any(|w| ["CREATE", "MERGE", "SET", "DELETE", "REMOVE"].contains(&w.as_str()))
     }
 
-    /// The parameters the query passes straight to a temporal constructor, `datetime($name)` or
-    /// `date($name)` (whitespace allowed), as `(function, name)`. [`check_time_params`] checks
-    /// each of them, whatever its name.
-    pub fn temporal_params(&self) -> Vec<(&'static str, String)> {
-        let code = self.code();
-        let mut found: Vec<(&'static str, String)> = Vec::new();
-        for func in ["datetime", "date"] {
-            for (i, _) in code.match_indices(func) {
-                let before = code[..i].chars().next_back();
-                if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
-                    continue;
-                }
-                let rest = code[i + func.len()..].trim_start();
-                let Some(rest) = rest.strip_prefix('(') else {
-                    continue;
-                };
-                let Some(rest) = rest.trim_start().strip_prefix('$') else {
-                    continue;
-                };
-                let name: String = rest
-                    .chars()
+    /// Whether the code has a `RETURN` clause.
+    pub fn has_return(&self) -> bool {
+        clause_words(&self.bare()).iter().any(|w| w == "RETURN")
+    }
+
+    /// Every parameter used anywhere inside a call to a temporal function ([`TEMPORAL_FUNCTIONS`],
+    /// also in their namespaced forms such as `datetime.fromepoch(...)`), including inside map
+    /// arguments and nested expressions. Each is reported once per innermost temporal call, as
+    /// [`TemporalParam`]: `direct` when the parameter is that call's whole argument
+    /// (`datetime($now)`, `date( $day )`). [`check_time_params`] checks each of them.
+    pub fn temporal_params(&self) -> Vec<TemporalParam> {
+        struct Frame {
+            func: Option<&'static str>,
+            start: usize,
+            params: Vec<String>,
+        }
+        let code = self.bare();
+        let chars: Vec<(usize, char)> = code.char_indices().collect();
+        let mut found: Vec<TemporalParam> = Vec::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let (pos, c) = chars[i];
+            if c == '$' {
+                let name: String = chars[i + 1..]
+                    .iter()
+                    .map(|(_, c)| *c)
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
-                if !name.is_empty() && !found.iter().any(|(f, n)| *f == func && *n == name) {
-                    found.push((func, name));
+                i += 1 + name.chars().count();
+                if let Some(f) = stack.iter_mut().rev().find(|f| f.func.is_some()) {
+                    f.params.push(name);
                 }
+                continue;
             }
+            if c.is_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].1.is_alphanumeric() || matches!(chars[i].1, '_' | '.'))
+                {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().map(|(_, c)| *c).collect();
+                let mut j = i;
+                while j < chars.len() && chars[j].1.is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j].1 == '(' {
+                    let base = word.split('.').next().unwrap_or("").to_lowercase();
+                    let func = TEMPORAL_FUNCTIONS.iter().copied().find(|f| *f == base);
+                    stack.push(Frame {
+                        func,
+                        start: chars[j].0 + 1,
+                        params: Vec::new(),
+                    });
+                    i = j + 1;
+                }
+                continue;
+            }
+            match c {
+                '(' => stack.push(Frame {
+                    func: None,
+                    start: pos + 1,
+                    params: Vec::new(),
+                }),
+                ')' => {
+                    if let Some(f) = stack.pop()
+                        && let Some(func) = f.func
+                    {
+                        let arg = code[f.start..pos].trim();
+                        for name in f.params {
+                            let direct = arg == format!("${name}");
+                            let p = TemporalParam { func, name, direct };
+                            if !found.contains(&p) {
+                                found.push(p);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
         }
         found
     }
 
-    /// The query text without `//` comments.
+    /// The query text without comments (`// ...` and `/* ... */`); string literals, including a
+    /// `//` or `/*` inside them, are kept.
     pub fn code(&self) -> String {
-        self.text
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
+        strip(self.text, false)
     }
 
-    /// Whether the query text (outside comments) uses the parameter `$name`.
+    /// Like [`Query::code`], and the contents of string literals and backtick-quoted names are
+    /// blanked too, so nothing inside a literal counts as code.
+    fn bare(&self) -> String {
+        strip(self.text, true)
+    }
+
+    /// Whether the query code (outside comments and string literals) uses the parameter `$name`.
     pub fn uses_param(&self, name: &str) -> bool {
-        let code = self.code();
+        let code = self.bare();
         let needle = format!("${name}");
         code.match_indices(&needle).any(|(i, _)| {
             !code[i + needle.len()..]
@@ -122,6 +182,26 @@ impl Query {
     }
 }
 
+/// The temporal functions whose parameters [`Query::temporal_params`] finds.
+pub const TEMPORAL_FUNCTIONS: &[&str] = &[
+    "datetime",
+    "localdatetime",
+    "date",
+    "time",
+    "localtime",
+    "duration",
+];
+
+/// A parameter used inside a temporal function call (see [`Query::temporal_params`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporalParam {
+    /// The innermost temporal function around it, lower-cased (`datetime`, `date`, ...).
+    pub func: &'static str,
+    pub name: String,
+    /// Whether the parameter is the function's whole argument (`datetime($x)`).
+    pub direct: bool,
+}
+
 /// Parameters that must be UTC RFC 3339 with a `Z` and may not be null.
 pub const REQUIRED_TIME_PARAMS: &[&str] = &["now", "at", "answered_at"];
 /// Parameters that are UTC RFC 3339 with a `Z` when present, and may be null.
@@ -129,19 +209,42 @@ pub const OPTIONAL_TIME_PARAMS: &[&str] = &["cooldown_until"];
 /// Parameters that are an ISO date (`YYYY-MM-DD`, the student's local day) and may not be null.
 pub const DAY_PARAMS: &[&str] = &["day"];
 
+/// Parameters that are an IANA timezone name; inside a temporal call they are checked with
+/// [`crate::time::check_timezone`].
+pub const TIMEZONE_PARAMS: &[&str] = &["timezone"];
+
 /// Validates the time parameters `query` uses, before it runs. Every write that takes a
 /// timestamp goes through this, so a null or non-UTC time is a typed error, not a stored value.
 ///
-/// Checked: the parameters named in the lists above, and also every parameter the query passes
-/// to `datetime(...)` (a required timestamp unless it is in [`OPTIONAL_TIME_PARAMS`]) or to
-/// `date(...)` (a day), whatever its name ([`Query::temporal_params`]).
+/// Checked: the parameters named in the lists above, and every parameter used inside a temporal
+/// function call ([`Query::temporal_params`]), whatever its name:
+/// - the whole argument of `datetime(...)`: a UTC timestamp, required unless it is in
+///   [`OPTIONAL_TIME_PARAMS`] (then null is allowed);
+/// - the whole argument of `date(...)`: an ISO day;
+/// - a [`TIMEZONE_PARAMS`] name anywhere in a temporal call: a timezone the store accepts;
+/// - anything else (a parameter in a map argument such as `datetime({epochSeconds: $x})`, in a
+///   nested expression such as `datetime(coalesce($x, ...))`, or given to `time`,
+///   `localdatetime`, `localtime` or `duration`) cannot be checked, so the query is refused with
+///   [`Error::UncheckedTimeParam`] before it runs.
 pub fn check_time_params(query: &Query, params: &Params) -> Result<()> {
-    for (func, name) in query.temporal_params() {
-        let optional = OPTIONAL_TIME_PARAMS.contains(&name.as_str());
-        match func {
-            "date" => crate::time::check_day(&name, params.get(&name))?,
-            _ if optional && matches!(params.get(&name), Some(Value::Null)) => {}
-            _ => crate::time::check_utc(&name, params.get(&name))?,
+    for p in query.temporal_params() {
+        let name = p.name.as_str();
+        let value = params.get(name);
+        match (p.func, p.direct) {
+            _ if TIMEZONE_PARAMS.contains(&name) => match value {
+                Some(Value::String(tz)) => crate::time::check_timezone(tz)?,
+                v => return Err(Error::BadTimezone(format!("{v:?}"))),
+            },
+            ("date", true) => crate::time::check_day(name, value)?,
+            ("datetime", true)
+                if OPTIONAL_TIME_PARAMS.contains(&name) && matches!(value, Some(Value::Null)) => {}
+            ("datetime", true) => crate::time::check_utc(name, value)?,
+            _ => {
+                return Err(Error::UncheckedTimeParam {
+                    query: query.name,
+                    param: p.name,
+                });
+            }
         }
     }
     for name in REQUIRED_TIME_PARAMS.iter().filter(|n| query.uses_param(n)) {
@@ -158,43 +261,104 @@ pub fn check_time_params(query: &Query, params: &Params) -> Result<()> {
     Ok(())
 }
 
-/// The upper-cased words of `code` outside string literals, leaving out words right after `.`,
-/// `:` or `$` (property keys, labels and parameters), so only clause keywords and variables
-/// remain.
-fn clause_words(code: &str) -> Vec<String> {
+/// `text` without `//` and `/* */` comments. String literals (`'...'`, `"..."`, with backslash
+/// escapes) and backtick-quoted names are kept whole, so a `//` inside one is not a comment; with
+/// `blank`, their contents are dropped (the quotes stay).
+fn strip(text: &str, blank: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+                out.push(' ');
+            }
+            '\'' | '"' | '`' => {
+                out.push(c);
+                while let Some(d) = chars.next() {
+                    if d == '\\' && c != '`' {
+                        let e = chars.next();
+                        if !blank {
+                            out.push(d);
+                            out.extend(e);
+                        }
+                        continue;
+                    }
+                    if d == c {
+                        break;
+                    }
+                    if !blank {
+                        out.push(d);
+                    }
+                }
+                if blank && c == '`' {
+                    out.push('x');
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The upper-cased words of `bare` code (comments and literals already removed) that can be
+/// clause keywords: words right after `.`, `:` or `$` (property keys, labels, parameters), words
+/// followed by `:` (map keys) and the word after `AS` (aliases) are left out. A later use of an
+/// alias counts as a keyword only when an identifier follows it (`SET set.x` is a clause and a
+/// variable; `RETURN set` is a variable).
+fn clause_words(bare: &str) -> Vec<String> {
+    let chars: Vec<char> = bare.chars().collect();
     let mut words = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut word = String::new();
-    let mut prev = ' ';
-    let mut skip = false;
-    for c in code.chars().chain([' ']) {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-                prev = c;
-            }
-            continue;
-        }
+    let mut aliases: Vec<String> = Vec::new();
+    let mut prev_sig = ' ';
+    let mut after_as = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
         if c.is_alphanumeric() || c == '_' {
-            if word.is_empty() {
-                skip = matches!(prev, '.' | ':' | '$');
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
             }
-            word.push(c);
+            let word: String = chars[start..i].iter().collect::<String>().to_uppercase();
+            let next_sig = chars[i..].iter().find(|c| !c.is_whitespace()).copied();
+            let alias_use = aliases.contains(&word)
+                && !next_sig.is_some_and(|c| c.is_alphabetic() || c == '_' || c == '`');
+            let skip = matches!(prev_sig, '.' | ':' | '$')
+                || next_sig == Some(':')
+                || after_as
+                || alias_use;
+            if after_as {
+                aliases.push(word.clone());
+            }
+            after_as = word == "AS" && !skip;
+            if !skip {
+                words.push(word);
+            }
+            prev_sig = chars[i - 1];
             continue;
-        }
-        if !word.is_empty() && !skip {
-            words.push(word.to_uppercase());
-        }
-        if !word.is_empty() {
-            prev = word.chars().last().unwrap_or(' ');
-        }
-        word.clear();
-        if matches!(c, '\'' | '"' | '`') {
-            quote = Some(c);
         }
         if !c.is_whitespace() {
-            prev = c;
+            prev_sig = c;
+            after_as = false;
         }
+        i += 1;
     }
     words
 }
@@ -228,6 +392,7 @@ queries! {
     // Meta node (embedding contract).
     META_INIT => "meta_init",
     META_READ => "meta_read",
+    META_CHECK_TIMEZONE => "meta_check_timezone",
     // GraphClock node (serialises concept-graph changes).
     GRAPH_CLOCK_INIT => "graph_clock_init",
     BUMP_GRAPH_CLOCK => "bump_graph_clock",

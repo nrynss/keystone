@@ -630,6 +630,8 @@ fn check_reads(r: &mut Runner) {
         ]
     );
 
+    let res = r.run(META_CHECK_TIMEZONE, params([("timezone", s(FIXTURE_TZ))]));
+    assert_eq!(res.rows.len(), 1);
     let res = r.run(META_READ, Params::new());
     assert_eq!(col(&res, 0, "embedding_dim"), &Value::Int(384));
     assert_eq!(col(&res, 0, "embedding_metric"), &s("cosine"));

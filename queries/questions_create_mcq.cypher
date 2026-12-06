@@ -6,8 +6,9 @@
 // options, texts that do not match the ids one to one, a repeated id, or a key that is not one
 // of the ids. $now is UTC RFC 3339 with a Z. Option ids are checked further in Rust
 // (grade::create_question): 1 to 32 characters of a-z, 0-9, '-', '_'.
+// A null or empty $id is refused too; grade.rs checks ids further (grade::check_id).
 MATCH (c:Concept {id: $concept_id})
-WHERE $now IS NOT NULL AND $prompt IS NOT NULL
+WHERE $now IS NOT NULL AND $prompt IS NOT NULL AND $id IS NOT NULL AND $id <> ''
   AND $choice_ids IS NOT NULL AND $choices IS NOT NULL AND $key_choice IS NOT NULL
   AND size($choice_ids) >= 2 AND size($choices) = size($choice_ids)
   AND ALL(x IN $choice_ids WHERE size([y IN $choice_ids WHERE y = x]) = 1)

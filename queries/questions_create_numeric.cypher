@@ -3,8 +3,9 @@
 // Refuses (no row, nothing written) for an unknown concept, a null field, a value that is NaN or
 // infinite, or a tolerance that is negative, NaN or infinite (a NaN or infinite number fails
 // `abs(x) <= max float`). $now is UTC RFC 3339 with a Z.
+// A null or empty $id is refused too; grade.rs checks ids further (grade::check_id).
 MATCH (c:Concept {id: $concept_id})
-WHERE $now IS NOT NULL AND $prompt IS NOT NULL
+WHERE $now IS NOT NULL AND $prompt IS NOT NULL AND $id IS NOT NULL AND $id <> ''
   AND abs($key_value) <= 1.7976931348623157e308
   AND $key_tolerance >= 0.0 AND $key_tolerance <= 1.7976931348623157e308
 CREATE (q:Question {id: $id, kind: 'numeric', prompt: $prompt,

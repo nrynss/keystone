@@ -3,8 +3,11 @@
 // and it is returned (key_* columns) only in this row, after the write.
 // Rust (grade::submit_answer) parses the answer first; this statement takes the parsed form:
 //   mcq          $choice  the option id (trimmed, lower-cased); must be one of q.choice_ids
-//   numeric      $number  a finite float; correct when |$number - k.value| <= k.tolerance plus a
-//                         rounding allowance of 1e-12 times the larger magnitude, so an answer
+//   numeric      $number  a finite float; with tolerance 0, correct only when exactly equal;
+//                         otherwise when |$number - k.value| <= k.tolerance plus a rounding
+//                         allowance of one machine epsilon times (|$number| + |k.value| +
+//                         k.tolerance), a bound on the error the decimal-to-binary conversion of
+//                         the three numbers and the subtraction can introduce, so an answer
 //                         written exactly on the boundary (2.6 for 2.5 +/- 0.1) is accepted
 //   short_exact  $exact   the answer normalised keeping case, $folded the same lower-cased;
 //                         the key's case_sensitive flag picks one, which must be in k.normalized
@@ -14,17 +17,22 @@
 // grader is 'keystone', question_kind is copied from the question, and day is the student's
 // local date, computed here from $answered_at and Meta.timezone (callers never pass a day).
 // $answered_at is UTC RFC 3339 with a Z. seq comes from the Meta counter.
+// A null or empty $id is refused too; grade.rs checks ids further (grade::check_id).
+// Trust: this statement cannot check that $choice/$number/$exact/$folded were parsed from
+// $verbatim. grade::submit_answer is the only supported entry point; running this by name
+// (queries::run) with hand-made parameters can store a verbatim that does not match its grade.
 MATCH (q:Question {id: $question_id})-[:HAS_KEY]->(k:AnswerKey), (meta:Meta {key: 'keystone'})
-WHERE $answered_at IS NOT NULL AND $verbatim IS NOT NULL
+WHERE $answered_at IS NOT NULL AND $verbatim IS NOT NULL AND $id IS NOT NULL AND $id <> ''
   AND q.kind IN ['mcq', 'numeric', 'short_exact']
 WITH q, k, meta,
      CASE q.kind
        WHEN 'mcq' THEN
          CASE WHEN $choice IN q.choice_ids THEN $choice = k.choice END
        WHEN 'numeric' THEN
-         CASE WHEN abs($number) <= 1.7976931348623157e308
-              THEN abs($number - k.value) <= k.tolerance + 1.0e-12 *
-                   CASE WHEN abs($number) > abs(k.value) THEN abs($number) ELSE abs(k.value) END
+         CASE WHEN NOT abs($number) <= 1.7976931348623157e308 THEN null
+              WHEN k.tolerance = 0.0 THEN $number = k.value
+              ELSE abs($number - k.value) <= k.tolerance + 2.220446049250313e-16 *
+                   (abs($number) + abs(k.value) + k.tolerance)
          END
        WHEN 'short_exact' THEN
          CASE WHEN $exact <> '' AND $folded <> ''

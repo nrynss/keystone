@@ -5,8 +5,9 @@
 // is one of them.
 // Refuses (no row, nothing written) for an unknown concept, a null field, no accepted answer,
 // lists of different lengths, or an empty normalised answer. $now is UTC RFC 3339 with a Z.
+// A null or empty $id is refused too; grade.rs checks ids further (grade::check_id).
 MATCH (c:Concept {id: $concept_id})
-WHERE $now IS NOT NULL AND $prompt IS NOT NULL
+WHERE $now IS NOT NULL AND $prompt IS NOT NULL AND $id IS NOT NULL AND $id <> ''
   AND $key_accepted IS NOT NULL AND $key_normalized IS NOT NULL
   AND $key_case_sensitive IN [true, false]
   AND size($key_accepted) >= 1 AND size($key_normalized) = size($key_accepted)

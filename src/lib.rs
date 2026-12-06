@@ -51,6 +51,17 @@ pub enum Error {
     BadAnswer { question: String, why: String },
     #[error("the key of question `{0}` is hidden until the question has been answered")]
     KeyHidden(String),
+    #[error("invalid {what} id `{id}`: {why}")]
+    BadId {
+        what: &'static str,
+        id: String,
+        why: &'static str,
+    },
+    #[error(
+        "`{query}` uses `${param}` inside a temporal function in a form Keystone cannot check; \
+         pass it as the whole argument of datetime(...) or date(...)"
+    )]
+    UncheckedTimeParam { query: &'static str, param: String },
     #[error(
         "{cause}; the concept-graph change ran inside the caller's transaction, \
          so that whole transaction was rolled back"

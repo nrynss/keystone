@@ -333,6 +333,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
             }
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "questions_evidence" => params([("concept_id", s("k"))]),
+            "meta_check_timezone" => params([("timezone", s("UTC"))]),
             _ => Params::new(),
         }
     };
@@ -615,8 +616,10 @@ fn answer_day_is_computed_from_answered_at_and_the_store_timezone() {
         0
     );
 
-    // The day Relate computes is the day jiff computes (time::local_day), across midnight, the
-    // new year and DST changes, in zones ahead of and behind UTC, with :45 offsets.
+    // The day Relate computes is the local day, across midnight, the new year and DST changes, in
+    // zones ahead of and behind UTC, with :45 offsets. Checked against jiff (time::local_day) at
+    // instants where the two tz databases agree; they do not agree everywhere (see
+    // docs/graph-model.md, Time), and the stored day is the source of truth.
     let cases = [
         ("Asia/Kolkata", "2026-12-01T18:29:59Z"),
         ("Asia/Kolkata", "2026-12-01T18:30:00Z"),
@@ -667,10 +670,24 @@ fn check_utc_accepts_only_the_stored_form() {
         "2026-12-01T09:00:00.250Z",
         "2026-12-01T09:00:00.123456789Z",
         "2024-02-29T23:59:59Z",
-        "0001-01-01T00:00:00Z",
+        "1900-01-01T00:00:00Z",
+        "9998-12-31T23:59:59Z",
     ] {
         assert!(ok(good), "{good}");
     }
+    // Review round 1, item 8: years outside 1900..=9998 give local days that are not
+    // `YYYY-MM-DD` in some zones, and Relate and jiff format them differently.
+    for bad in [
+        "0000-12-01T09:00:00Z",
+        "0001-01-01T00:00:00Z",
+        "1899-12-31T23:59:59Z",
+        "9999-12-31T23:00:00Z",
+    ] {
+        assert!(!ok(bad), "{bad}");
+    }
+    let day = |v: &str| time::check_day("d", Some(&s(v))).is_ok();
+    assert!(day("1899-12-31") && day("2026-12-01") && day("9999-12-31"));
+    assert!(!day("0001-01-01") && !day("1898-12-31"));
     for bad in [
         "2026-12-01T09:00Z",
         "2026-12-01T09Z",
@@ -1276,88 +1293,286 @@ fn guarded_writes_never_refuse_silently() {
     assert!(!q("CREATE VECTOR INDEX v IF NOT EXISTS FOR (n:N) ON n.e").is_write());
 }
 
-/// Finding 2: Rust checked time parameters only by name (`now`, `at`, `answered_at`,
-/// `cooldown_until`, `day`), so a query that passed `datetime($when)` went unchecked. Every
-/// parameter passed to `datetime(...)` or `date(...)` must be on a checked list, and
-/// `check_time_params` now checks such a parameter whatever its name.
+/// Review round 1, item 3: the classifier was fooled by `//` inside a string, escaped quotes,
+/// block comments, map keys and aliases.
+#[test]
+fn write_classifier_handles_literals_comments_keys_and_aliases() {
+    let q = |text: &'static str| Query { name: "t", text };
+    for (text, write) in [
+        // `//` inside a string is not a comment: the SET after it still counts.
+        (
+            "MATCH (n) WITH n, 'http://x' AS u SET n.u = u RETURN n",
+            true,
+        ),
+        ("MATCH (n) WITH n, \"a//b\" AS u SET n.u = u RETURN n", true),
+        // An escaped quote does not end the string early.
+        ("MATCH (n) WHERE n.s = 'it\\'s SET x' RETURN n", false),
+        ("MATCH (n) WHERE n.s = 'it\\'s' SET n.x = 1 RETURN n", true),
+        // Block comments are comments.
+        ("MATCH (n) /* CREATE (x) */ RETURN n", false),
+        ("MATCH (n) /* a\nmulti-line SET */ RETURN n", false),
+        ("MATCH (n) /* c */ SET n.x = 1 RETURN n", true),
+        // Map keys and aliases are names, not clauses.
+        ("RETURN {set: 1, create: 2} AS m", false),
+        ("MATCH (n) WITH n AS set RETURN set", false),
+        ("MATCH (n) WITH n AS merge RETURN merge.x AS delete", false),
+        ("MATCH (`SET`) RETURN `CREATE`", false),
+        ("MATCH (n) WITH n AS m SET m.x = 1 RETURN m", true),
+    ] {
+        assert_eq!(q(text).is_write(), write, "{text}");
+    }
+    // A `//` inside a string survives in code().
+    assert!(
+        q("RETURN 'http://x' AS u // note")
+            .code()
+            .contains("http://x")
+    );
+    assert!(!q("RETURN 'http://x' AS u // note").code().contains("note"));
+
+    // Every registered write ends in a RETURN, so an applied write returns a row and only a
+    // refusal returns none.
+    for w in queries::ALL.iter().filter(|w| w.is_write()) {
+        assert!(w.has_return(), "{} writes without RETURN", w.name);
+    }
+    assert!(!q("MATCH (n) SET n.x = 1").has_return());
+    assert!(!q("MATCH (n) SET n.x = 1 // RETURN n").has_return());
+}
+
+/// Finding 2 (and review round 1, item 2): Rust checked time parameters only by name, and then
+/// only `datetime($x)` / `date($x)` written directly, so `datetime({datetime: $when})` or
+/// `localdatetime($l)` let an unchecked value reach Relate. Every parameter inside any temporal
+/// call is found now, and one that is not the whole argument of `datetime` or `date` is refused.
 #[test]
 fn every_temporal_parameter_is_checked() {
-    // An independent scan of the query text (not Query::temporal_params).
-    let scan = |code: &str| -> Vec<String> {
-        let mut found = Vec::new();
-        for func in ["datetime", "date"] {
-            let mut from = 0;
-            while let Some(i) = code[from..].find(func).map(|i| i + from) {
-                from = i + func.len();
-                let prev_ok = !code[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
-                let arg = code[from..].trim_start();
-                if let (true, Some(arg)) = (prev_ok, arg.strip_prefix('('))
-                    && let Some(p) = arg.trim_start().strip_prefix('$')
-                {
-                    found.push(
-                        p.chars()
-                            .take_while(|c| c.is_alphanumeric() || *c == '_')
-                            .collect(),
-                    );
-                }
-            }
-        }
-        found
-    };
     let checked: Vec<&str> = queries::REQUIRED_TIME_PARAMS
         .iter()
         .chain(queries::OPTIONAL_TIME_PARAMS)
         .chain(queries::DAY_PARAMS)
+        .chain(queries::TIMEZONE_PARAMS)
         .copied()
         .collect();
-    let mut seen = 0;
+    // Independent rule: every parameter that looks like a time (by name) and every parameter
+    // inside a temporal call is on a checked list.
     for q in queries::ALL {
-        let mut names = scan(&q.code());
-        for name in &names {
+        let code = q.code();
+        let names: Vec<String> = code
+            .split('$')
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect();
+        for n in &names {
+            let timeish = n.ends_with("_at")
+                || n.ends_with("_until")
+                || ["at", "now", "day", "timezone"].contains(&n.as_str());
             assert!(
-                checked.contains(&name.as_str()),
-                "{}: `${name}` is passed to a temporal function but is not on a checked list",
+                !timeish || checked.contains(&n.as_str()),
+                "{}: `${n}` looks like a time but is not on a checked list",
                 q.name
             );
         }
-        let mut found: Vec<_> = q.temporal_params().into_iter().map(|(_, n)| n).collect();
-        found.sort();
-        found.dedup();
-        names.sort();
-        names.dedup();
-        assert_eq!(found, names, "{}", q.name);
-        seen += names.len();
+        for p in q.temporal_params() {
+            assert!(
+                checked.contains(&p.name.as_str()),
+                "{}: `${}` is used in {}(...) but is not on a checked list",
+                q.name,
+                p.name,
+                p.func
+            );
+        }
     }
-    assert!(seen >= 12, "{seen}");
 
-    // A query with an unlisted name is still checked before it reaches Relate.
-    let mut st = store();
-    let q = Query {
-        name: "t",
-        text: "RETURN datetime( $when ) AS t, date($on) AS d",
+    // Each form is detected; (function, name, direct).
+    let tp = |text: &'static str| -> Vec<(&'static str, String, bool)> {
+        Query { name: "t", text }
+            .temporal_params()
+            .into_iter()
+            .map(|p| (p.func, p.name, p.direct))
+            .collect()
     };
+    let one = |f: &'static str, n: &str, d: bool| vec![(f, n.to_string(), d)];
+    assert_eq!(tp("RETURN datetime($when)"), one("datetime", "when", true));
+    assert_eq!(tp("RETURN date( $on )"), one("date", "on", true));
+    assert_eq!(tp("RETURN DateTime($w)"), one("datetime", "w", true));
     assert_eq!(
-        q.temporal_params(),
-        vec![("datetime", "when".to_string()), ("date", "on".to_string())]
+        tp("RETURN datetime({datetime: $when})"),
+        one("datetime", "when", false)
     );
-    for (when, on, param) in [
-        ("2026-12-01T09:00Z", "2026-12-01", "when"),
-        ("2026-12-01T09:00:00Z", "2026-12-1", "on"),
+    assert_eq!(
+        tp("RETURN datetime({epochSeconds: $x})"),
+        one("datetime", "x", false)
+    );
+    assert_eq!(
+        tp("RETURN datetime(coalesce($x, '2026-01-01T00:00:00Z'))"),
+        one("datetime", "x", false)
+    );
+    assert_eq!(
+        tp("RETURN localdatetime($l)"),
+        one("localdatetime", "l", true)
+    );
+    assert_eq!(tp("RETURN time($t)"), one("time", "t", true));
+    assert_eq!(tp("RETURN localtime($t)"), one("localtime", "t", true));
+    assert_eq!(tp("RETURN duration($d)"), one("duration", "d", true));
+    assert_eq!(
+        tp("RETURN datetime.fromepoch($s, 0)"),
+        one("datetime", "s", false)
+    );
+    assert_eq!(
+        tp("RETURN date(datetime({datetime: datetime($a), timezone: $timezone}))"),
+        vec![
+            ("datetime", "a".to_string(), true),
+            ("datetime", "timezone".to_string(), false)
+        ]
+    );
+    // Not temporal, or in a comment or string: not found.
+    assert!(tp("RETURN toUpper($x), 'datetime($y)' // datetime($z)").is_empty());
+    assert!(tp("RETURN mydatetime($x), n.date($y)").is_empty());
+
+    // At run time: the direct forms are checked whatever the name; any other form is refused
+    // before it reaches Relate.
+    let mut st = store();
+    let run = |st: &mut Store, text: &'static str, p: Params| {
+        Query { name: "t", text }.run(&mut st.conn, p)
+    };
+    let bad = s("2026-12-01T09:00Z");
+    for text in [
+        "RETURN datetime( $when ) AS t",
+        "RETURN datetime({datetime: $when}) AS t",
+        "RETURN localdatetime($when) AS t",
+        "RETURN time($when) AS t",
+        "RETURN datetime({epochSeconds: $when}) AS t",
+        "RETURN datetime(coalesce($when, '2026-01-01T00:00:00Z')) AS t",
     ] {
-        let err = q
-            .run(&mut st.conn, params([("when", s(when)), ("on", s(on))]))
-            .unwrap_err();
+        let err = run(&mut st, text, params([("when", bad.clone())])).unwrap_err();
         assert!(
-            matches!(&err, Error::BadTimestamp { param: p, .. } | Error::BadDay { param: p, .. } if p == param),
-            "{err}"
+            matches!(
+                &err,
+                Error::BadTimestamp { param, .. } | Error::UncheckedTimeParam { param, .. }
+                    if param == "when"
+            ),
+            "{text}: {err}"
         );
     }
-    q.run(
-        &mut st.conn,
+    assert!(matches!(
+        run(
+            &mut st,
+            "RETURN datetime({datetime: $when}) AS t",
+            params([("when", s("2026-12-01T09:00:00Z"))])
+        ),
+        Err(Error::UncheckedTimeParam { .. })
+    ));
+    assert!(matches!(
+        run(
+            &mut st,
+            "RETURN date($on) AS d",
+            params([("on", s("2026-12-1"))])
+        ),
+        Err(Error::BadDay { .. })
+    ));
+    run(
+        &mut st,
+        "RETURN datetime($when) AS t, date($on) AS d",
         params([("when", s("2026-12-01T09:00:00Z")), ("on", s("2026-12-01"))]),
     )
     .unwrap();
+}
+
+/// Review round 1, item 9: answer and question ids were not validated (`""`, spaces, a NUL were
+/// stored, and a null `$id` created an Answer with no id).
+#[test]
+fn answer_and_question_ids_are_validated() {
+    let mut st = store();
+    st.concept("k");
+    st.question("q", "k", "numeric");
+    for bad in ["", " ", "a b", "x\0y", "A1", "-a", &"a".repeat(65), "é"] {
+        assert!(
+            matches!(
+                grade::submit_answer(&mut st.conn, "q", bad, "17", NOW),
+                Err(Error::BadId { what: "answer", .. })
+            ),
+            "{bad:?}"
+        );
+        let q = NewQuestion {
+            id: bad.to_string(),
+            concept_id: "k".into(),
+            prompt: "p".into(),
+            choices: vec![],
+            key: Key::Numeric {
+                value: 1.0,
+                tolerance: 0.0,
+            },
+        };
+        assert!(
+            matches!(
+                grade::create_question(&mut st.conn, &q, NOW),
+                Err(Error::BadId {
+                    what: "question",
+                    ..
+                })
+            ),
+            "{bad:?}"
+        );
+    }
+    // The Cypher guards refuse a null or empty id on their own.
+    for id in [Value::Null, s("")] {
+        let mut p = Store::answer_params("x", "q", NOW);
+        p.insert("id".into(), id.clone());
+        assert!(matches!(
+            queries::SUBMIT_ANSWER.run(&mut st.conn, p),
+            Err(Error::NotApplied { .. })
+        ));
+        let p = params([
+            ("id", id.clone()),
+            ("concept_id", s("k")),
+            ("prompt", s("p")),
+            ("key_value", Value::Float(1.0)),
+            ("key_tolerance", Value::Float(0.0)),
+            ("now", s(NOW)),
+        ]);
+        assert!(matches!(
+            queries::QUESTIONS_CREATE_NUMERIC.run(&mut st.conn, p),
+            Err(Error::NotApplied { .. })
+        ));
+    }
+    assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 0);
+    assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 1);
+    st.answer("a-1_ok", "q", NOW);
+}
+
+/// Review round 1, item 7: `check_timezone` (jiff) accepts `Factory` and `posixrules`, which
+/// Relate rejects, so every answer in such a store would fail. The store refuses them on open.
+#[test]
+fn timezones_relate_rejects_are_refused_on_open() {
+    for tz in ["Factory", "posixrules"] {
+        assert!(time::check_timezone(tz).is_ok(), "jiff knows {tz}");
+        let dir = tempfile::tempdir().unwrap();
+        let r = schema::open(
+            dir.path().join("t.rl"),
+            &StoreConfig {
+                timezone: tz.into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(r, Err(Error::BadTimezone(ref z)) if z == tz),
+            "{tz}"
+        );
+    }
+    // A store whose stored timezone Relate rejects (written by an older build) is refused too.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.rl");
+    {
+        let (db, _) = schema::open(&path, &StoreConfig::default()).unwrap();
+        db.connect()
+            .unwrap()
+            .query("MATCH (m:Meta) SET m.timezone = 'Factory'")
+            .unwrap();
+    }
+    assert!(matches!(
+        schema::open(&path, &StoreConfig::default()),
+        Err(Error::BadTimezone(_))
+    ));
 }

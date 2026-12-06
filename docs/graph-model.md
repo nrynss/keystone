@@ -29,26 +29,48 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
   `time::now_utc()` gives the current time in that form.
 - `Query::run` checks the time parameters a query uses before running it: `$now`, `$at` and
   `$answered_at` must be present and UTC; `$cooldown_until` is the same when not null; `$day` must
-  be an ISO date. So must every parameter a query passes to `datetime(...)` or `date(...)`,
-  whatever its name (`Query::temporal_params` finds them), and a test fails if such a parameter
-  is not on one of the named lists in `queries.rs`. A null, offset (`+05:30`), naive or malformed
-  value is `Error::BadTimestamp` / `Error::BadDay`, and nothing is written.
+  be an ISO date. A null, offset (`+05:30`), naive or malformed value is `Error::BadTimestamp` /
+  `Error::BadDay`, and nothing is written.
+- **Every parameter inside a temporal call is checked, whatever its name.**
+  `Query::temporal_params` finds each `$param` anywhere inside a call to `datetime`,
+  `localdatetime`, `date`, `time`, `localtime` or `duration` (also `datetime.fromepoch(...)` and
+  the like), including map arguments and nested expressions, ignoring comments and string
+  literals. The whole argument of `datetime(...)` is checked as a UTC timestamp, the whole
+  argument of `date(...)` as a day, and `$timezone` (`queries::TIMEZONE_PARAMS`) as a zone. Any
+  other form (`datetime({datetime: $x})`, `datetime({epochSeconds: $x})`,
+  `datetime(coalesce($x, ...))`, `localdatetime($x)`, `time($x)`) cannot be checked, so `run`
+  refuses the query with `Error::UncheckedTimeParam` before it reaches Relate. A test also checks,
+  independently, that every parameter named like a time (`*_at`, `*_until`, `at`, `now`, `day`,
+  `timezone`) is on a checked list.
 - **The one accepted form** is `YYYY-MM-DDTHH:MM:SSZ`, optionally with 1 to 9 fractional digits
-  (`2026-12-01T09:00:00.25Z`), on a real date, seconds 00 to 59 (`time::check_utc`). Relate would
-  also take `T09:00Z` (no seconds), a leap second `T23:59:60Z` (stored as `:60`, while jiff reads
-  it as `:59`, so `local_day` and the store could disagree near midnight), the basic form
-  `20261201T090000Z`, more than 9 fractional digits (truncated) and signed or 5-digit years; all of
-  these are refused. A space or a lowercase `t`/`z`, which Relate rejects, is refused in Rust.
+  (`2026-12-01T09:00:00.25Z`), on a real date, seconds 00 to 59, year 1900 to 9998
+  (`time::check_utc`). Relate would also take `T09:00Z` (no seconds), a leap second `T23:59:60Z`
+  (stored as `:60`, while jiff reads it as `:59`), the basic form `20261201T090000Z`, more than 9
+  fractional digits (truncated), signed or 5-digit years, and years like 0000 whose local day in
+  some zones is not `YYYY-MM-DD` (Relate and jiff then format it differently); all of these are
+  refused. A space or a lowercase `t`/`z`, which Relate rejects, is refused in Rust. A `$day` must
+  be in 1899 to 9999.
 - The Cypher also refuses nulls (`WHERE $now IS NOT NULL` and so on, returning zero rows), so a
   caller that skips the Rust check still cannot store a null time.
-- `Meta.timezone` is the student's IANA zone. An answer's `day` is the student's local date,
-  computed **by the answer query itself** from `$answered_at` and `Meta.timezone`
+- `Meta.timezone` is the student's IANA zone. It must be a zone both jiff and Relate know:
+  `schema::apply` evaluates it in Relate (`meta_check_timezone`) before a new store records it,
+  and again for the zone an existing store holds, and refuses with `Error::BadTimezone`
+  otherwise (jiff accepts `Factory` and `posixrules`, which Relate rejects, so every answer in
+  such a store would fail).
+- An answer's `day` is the student's local date, computed **by the answer query itself** from
+  `$answered_at` and `Meta.timezone`
   (`toString(date(datetime({datetime: datetime($answered_at), timezone: meta.timezone})))`), so it
   is always tied to `answered_at`: no caller passes a day, and a `$day` passed anyway is ignored.
-  `time::local_day(answered_at, timezone)` (`jiff`, bundled tz database) is the same computation in
-  Rust, and a test checks the two agree across midnight, new year, DST changes and +05:30, +12:45,
-  +14:00 and -11:00 zones. Late-evening answers in Kolkata land on the next UTC day, so the stored
-  `day`, not the UTC date of `answered_at`, is what "distinct days" counts (T2.2 trusts it).
+  **The stored `Answer.day` (Relate's tz data) is the source of truth.**
+  `time::local_day(answered_at, timezone)` (jiff's bundled tz data) is *not* the same computation:
+  the two tz databases are different releases, and a sweep of all 599 jiff zones found 253
+  disagreeing instants in 24 zones (for example America/Vancouver, Edmonton, Winnipeg and
+  Canada/* at 2026-11-02T05:00-07:00Z, and Africa/Casablanca around 2026-09-20). Nothing in Rust
+  recomputes or compares `Answer.day` with jiff for anything load-bearing; `local_day` is for
+  display only. Late-evening answers in Kolkata land on the next UTC day, so the stored `day`,
+  not the UTC date of `answered_at`, is what "distinct days" counts. **For T2.2:** count distinct
+  days from the stored `Answer.day` values (`questions_evidence` returns them), never by
+  recomputing days in Rust.
 
 ## Ordering
 
@@ -140,28 +162,39 @@ key is fixed when it is created; no query changes a key.
 | Kind | Created by | Key (`AnswerKey`) | An answer is correct when |
 |---|---|---|---|
 | `mcq` | `questions_create_mcq` | `choice`: one option id | trimmed and lower-cased, it equals `choice` |
-| `numeric` | `questions_create_numeric` | `value`, `tolerance` (floats) | `abs(answer - value) <= tolerance + 1e-12 * max(abs(answer), abs(value))` |
+| `numeric` | `questions_create_numeric` | `value`, `tolerance` (floats) | tolerance 0: `answer = value`; otherwise `abs(answer - value) <= tolerance + eps * (abs(answer) + abs(value) + tolerance)`, `eps` = 2^-52 |
 | `short_exact` | `questions_create_short_exact` | `accepted` (as written), `normalized`, `case_sensitive` | normalised, it is in `normalized` |
 | `free_text` | `questions_create_free_text` | `rubric` | the model says so (`questions_grade_free_text`); never mastery evidence |
 
 - **Multiple choice.** Options are stored on the question as two lists in the same order,
   `choice_ids` (what the student answers with) and `choices` (the texts); `get_question` returns
   both. Ids are 1 to 32 characters of `a-z`, `0-9`, `-`, `_` and unique; there are at least two
-  options; the key is one of the ids (one correct option). An answer is trimmed and lower-cased;
-  anything that is not then an option id (including the option's text) is refused with
+  options; the key is one of the ids (one correct option). An answer is trimmed and lower-cased
+  with ASCII rules only; a non-ASCII answer is refused (Unicode lower-casing would turn the
+  Kelvin sign U+212A into `k`). Anything that is not then an option id (including the option's
+  text) is refused with
   `Error::BadAnswer` and nothing is recorded, so the chat can map "the second one" to `b` and try
   again.
 - **Numeric.** The key value and tolerance must be finite and the tolerance `>= 0` (Rust refuses
   NaN and infinities with `Error::BadQuestion`; the Cypher guard `abs(x) <= max float` is false
-  for both, so the query refuses them too). The tolerance is absolute and inclusive. Because a
-  decimal boundary is not exact in binary (`abs(2.6 - 2.5)` is `0.10000000000000009`), the
-  comparison adds an allowance of 1e-12 of the larger magnitude: 2.6 and 2.4 are right for
-  2.5 +/- 0.1, 2.6000001 is not, and with tolerance 0 the answer must agree to about 12
-  significant digits. An answer must be a plain number (`42`, `-0.5`, `.5`, `6.02e23`, surrounding
+  for both, so the query refuses them too). The tolerance is absolute and inclusive.
+  **Tolerance 0 means exact equality** of the two floats (the answer parsed from its decimal
+  text, the key as stored), at any magnitude: 123456789012345 does not accept 123456789012346.
+  With a tolerance, a decimal boundary is not exact in binary (`abs(2.6 - 2.5)` is
+  `0.10000000000000009`), so the comparison adds a rounding allowance of one machine epsilon
+  (2^-52) times `abs(answer) + abs(value) + tolerance`. That bounds the error the
+  decimal-to-binary conversion of the three numbers (half an ulp each) and the subtraction can
+  introduce, about one ulp of the operands and never more: 2.6 and 2.4 are right for
+  2.5 +/- 0.1 and 2.6000001 is not; 1e15 +/- 1 accepts 1e15 + 1 but not 1e15 + 2. An answer must
+  be a plain number (`42`, `-0.5`, `.5`, `6.02e23`, surrounding
   spaces allowed): units, thousands separators, fractions, `NaN`, `inf` and overflowing values
   (`1e999`) are refused with `Error::BadAnswer`, nothing recorded.
-- **Short exact.** `grade::normalize_short` trims, collapses every run of whitespace to one space
-  and, unless the question is `case_sensitive`, lower-cases (Unicode). Nothing else is folded:
+- **Short exact.** `grade::normalize_short` applies Unicode NFC (so a precomposed `café` and
+  `cafe` + combining acute match), trims, collapses every run of whitespace to one space and,
+  unless the question is `case_sensitive`, lower-cases with Rust's `to_lowercase` (then NFC
+  again). That is lower-casing, not full case folding: `ß` stays `ß`, so `STRASSE` does not match
+  `Straße` (but `STRAẞE` does, `ẞ` lower-casing to `ß`), and `İ` (dotted capital I) becomes `i` +
+  combining dot above, so `İstanbul` does not match `istanbul`. Nothing else is folded:
   punctuation, accents and missing spaces count (`photosynthesis.` and `lightreaction` are wrong).
   Case-insensitive is the default for words; `case_sensitive` is for answers where case carries
   meaning (`Co` cobalt, `CO` carbon monoxide). A question may accept several answers. The key
@@ -175,6 +208,19 @@ key is fixed when it is created; no query changes a key.
   verbatim, and a missing or invalid parsed answer, and it writes only when `correct` is not null,
   so **a Keystone-graded answer always carries a result**. `grader`, `question_kind` and `day`
   are computed by the statement; a caller cannot pass them.
+- **`grade::submit_answer` is the only supported entry point.** The statement cannot check that
+  the parsed answer it is given (`$choice`, `$number`, `$exact`, `$folded`) was parsed from
+  `$verbatim`; only `grade.rs` guarantees that. Running `submit_answer` by name
+  (`queries::run`) or through the constant with hand-made parameters can store a verbatim that
+  does not match its grade, so no tool or other module should do it.
+- **Key and transactions.** With no transaction open, the statement commits on its own before
+  `grade::submit_answer` returns the key. Inside a caller's transaction (`Connection::begin`), the
+  key is returned before the caller commits; if the caller then rolls back, the question still has
+  no answer but the caller has seen its key. This is accepted: a caller that joins a transaction
+  must not show the key until its commit succeeds.
+- **Ids.** Question and answer ids are 1 to 64 characters of `a-z`, `0-9`, `-`, `_`, starting
+  with a letter or digit (the student-id charset; `grade::check_id`, `Error::BadId`), and the
+  create and answer queries refuse a null or empty `$id` on their own.
 - **Key visibility.** "After an answer has been submitted" means: this question has at least one
   `Answer` in this store (one store is one student, so any answer is this student's), right or
   wrong. A refused answer (`BadAnswer`) is not an answer and reveals nothing. `submit_answer` and

@@ -135,7 +135,17 @@ fn multiple_choice_is_graded_by_option_id() {
     assert!(!st.correct("q", "a"));
     assert!(!st.correct("q", "c"));
     // Not an option (including the option's text): refused, nothing recorded.
-    for bad in ["d", "1/2", "b)", "a, b", "", "   "] {
+    // Review round 1, item 5: option ids are ASCII; a non-ASCII answer is refused, even one that
+    // Unicode lower-cases to an id (the Kelvin sign U+212A lower-cases to `k`).
+    st.create(question(
+        "kq",
+        vec![choice("k", "Kelvin"), choice("c", "Celsius")],
+        Key::Mcq { choice: "k".into() },
+    ));
+    assert!(st.correct("kq", "K"));
+    st.bad_answer("kq", "\u{212a}");
+    st.bad_answer("kq", "ｋ");
+    for bad in ["d", "1/2", "b)", "a, b", "", "   ", "\u{212a}"] {
         st.bad_answer("q", bad);
     }
     let a = st.submit("q", " B ").unwrap();
@@ -188,10 +198,43 @@ fn numeric_is_graded_with_an_absolute_inclusive_tolerance() {
     assert!(st.correct("big", "6.03e23"));
     assert!(!st.correct("big", "6.04e23"));
 
-    // The rounding allowance is 1e-12 of the magnitude, nothing more.
+    // Review round 1, item 1: tolerance 0 is exact equality, at any magnitude (a 1e-12 relative
+    // allowance made 1e15 accept 1000000000001000).
     st.create(question("tight", vec![], numeric(1.0, 0.0)));
-    assert!(st.correct("tight", "1.0000000000001"));
-    assert!(!st.correct("tight", "1.00000000001"));
+    assert!(st.correct("tight", "1"));
+    assert!(st.correct("tight", "1.000"));
+    assert!(!st.correct("tight", "1.0000000000001"));
+    assert!(!st.correct("tight", "0.9999999999999999"));
+    for (i, key) in [1e15, 2f64.powi(40), 123456789012345.0, 9007199254740992.0]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("int{i}");
+        st.create(question(&id, vec![], numeric(key, 0.0)));
+        assert!(st.correct(&id, &format!("{key}")), "{key}");
+        for near in [key - 1.0, key + 1.0, key + 2.0, key * (1.0 + 1e-13)] {
+            if near != key {
+                assert!(
+                    !st.correct(&id, &format!("{near}")),
+                    "{key} accepted {near}"
+                );
+            }
+        }
+    }
+    assert!(!st.correct("int0", "1000000000001000"));
+    assert!(!st.correct("int2", "123456789012346"));
+    assert!(!st.correct("int2", "123456789012344"));
+    // With a tolerance, the allowance stays within the rounding that conversion and subtraction
+    // can introduce (about an ulp of the operands): 1e15 +/- 1 takes +1 but not +2, and small
+    // keys gain nothing visible.
+    st.create(question("big1", vec![], numeric(1e15, 1.0)));
+    assert!(st.correct("big1", "1000000000000001"));
+    assert!(st.correct("big1", "999999999999999"));
+    assert!(!st.correct("big1", "1000000000000002"));
+    assert!(!st.correct("big1", "999999999999998"));
+    st.create(question("small", vec![], numeric(0.3, 1e-9)));
+    assert!(st.correct("small", "0.300000001"));
+    assert!(!st.correct("small", "0.3000000011"));
 
     assert_eq!(parse_numeric(" 42 "), Some(42.0));
     assert_eq!(parse_numeric(".5"), Some(0.5));
@@ -234,10 +277,28 @@ fn short_exact_normalises_whitespace_and_case() {
     assert!(!st.correct("cs", "CO"));
     assert!(!st.correct("cs", "co"));
 
-    // Unicode case folding, no accent folding.
+    // Unicode lower-casing, no accent folding.
     st.create(question("u", vec![], short(&["Ångström"], false)));
     assert!(st.correct("u", "ÅNGSTRÖM"));
     assert!(!st.correct("u", "angstrom"));
+
+    // Review round 1, item 4: NFC on both sides, so precomposed and decomposed forms match.
+    let precomposed = "caf\u{e9}";
+    let decomposed = "cafe\u{301}";
+    st.create(question("nfc1", vec![], short(&[precomposed], false)));
+    st.create(question("nfc2", vec![], short(&[decomposed], true)));
+    assert!(st.correct("nfc1", decomposed));
+    assert!(st.correct("nfc1", "CAFE\u{301}"));
+    assert!(st.correct("nfc2", precomposed));
+    assert_eq!(normalize_short(decomposed, true), precomposed);
+    // Lower-casing, not case folding (documented): ß stays ß, ẞ becomes ß, İ becomes i + dot.
+    st.create(question("sz", vec![], short(&["Straße"], false)));
+    assert!(st.correct("sz", "STRAẞE"));
+    assert!(!st.correct("sz", "STRASSE"));
+    st.create(question("idot", vec![], short(&["istanbul"], false)));
+    assert!(!st.correct("idot", "İstanbul"));
+    assert!(st.correct("idot", "Istanbul"));
+    assert_eq!(normalize_short("İ", false), "i\u{307}");
 
     assert_eq!(normalize_short("  A \t b\n\nC ", false), "a b c");
     assert_eq!(normalize_short("  A \t b\n\nC ", true), "A b C");
