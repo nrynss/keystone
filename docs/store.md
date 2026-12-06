@@ -47,3 +47,23 @@ Relate has no explicit close call: a `Database` closes when its last owner drops
 Release build, one machine: creating a new store (open plus schema) about 3 ms, opening an
 existing store about 2 ms, a cache hit about 190 ns, `Store::connect()` well under a microsecond
 (`open_and_access_cost` in `tests/store.rs`). A debug build is about 40 times slower on the open.
+
+## Details added after review
+
+- `Store::connect()` returns a `StoreConn` guard that derefs to `Connection` and holds the
+  `Arc<Store>` (the connection drops first). A live connection therefore pins its store: it can't
+  be evicted, so the file lock is never released under a running connection. The raw connect is
+  private.
+- Ids that are Windows device names (`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`) are
+  refused, since `con.rl` still names a device there.
+- Eviction only picks idle stores (it `try_lock`s each candidate), and an empty slot is removed
+  from the map only if it is still empty and unshared when checked under the global lock. A failed
+  open leaves no slot. A checkpoint error on eviction is logged with `tracing::warn!` (student id
+  and error) and eviction goes on; the WAL replays on the next open.
+
+## Known costs (for T5.1)
+
+- Eviction (checkpoint plus close) runs on the thread whose request caused it, so that request
+  pays the checkpoint latency.
+- Every cache miss that is over capacity sorts the slots by last use, O(n log n) in the number of
+  cached slots under the global lock. Fine for a few hundred; revisit for thousands.
