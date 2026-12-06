@@ -2,9 +2,10 @@
 
 use keystone::grade::{self, Choice, Key, NewQuestion};
 use keystone::mastery::{
-    self, COOLDOWN_HOURS, Decision, EvidenceAnswer, LadderReport, MASTERED_SCORE,
-    MIN_DISTINCT_DAYS, MIN_DISTINCT_QUESTIONS, PRACTISING_SCORE, SPREAD_CAP_DAYS, Status,
-    SubmittedWithMastery,
+    self, COOLDOWN_HOURS, Decision, DueConcept, EvidenceAnswer, INITIAL_REVIEW_INTERVAL_DAYS,
+    LadderReport, MASTERED_SCORE, MAX_REVIEW_INTERVAL_DAYS, MIN_DISTINCT_DAYS,
+    MIN_DISTINCT_QUESTIONS, PRACTISING_SCORE, SPREAD_CAP_DAYS, Status, SubmittedWithMastery,
+    Transition,
 };
 use keystone::queries::{self, params, s};
 use keystone::relate::{Connection, Database, QueryResult, Value};
@@ -173,6 +174,8 @@ fn status_round_trip_and_constants() {
     assert_eq!(MIN_DISTINCT_DAYS, 3);
     assert_eq!(SPREAD_CAP_DAYS, 14);
     assert_eq!(COOLDOWN_HOURS, 48);
+    assert_eq!(INITIAL_REVIEW_INTERVAL_DAYS, 3);
+    assert_eq!(MAX_REVIEW_INTERVAL_DAYS, 36_500);
 
     for (status, name) in [
         (Status::NotStarted, "not_started"),
@@ -681,6 +684,9 @@ fn table_driven_gates_score_bands_and_transitions() {
             subject_start,
             hist_cu,
             slipped_at,
+            INITIAL_REVIEW_INTERVAL_DAYS,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(d.next_status, want_next, "{name}: next_status");
@@ -709,6 +715,9 @@ fn spread_gate_exact_rational_boundaries_and_14_day_cap() {
         Some("2026-12-01T09:00:00Z"),
         None,
         None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(d0.report.concept_span_secs, 0);
@@ -732,6 +741,9 @@ fn spread_gate_exact_rational_boundaries_and_14_day_cap() {
         Some("2026-12-01T00:00:00Z"),
         None,
         None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(pass_exact.report.concept_span_secs, 3);
@@ -751,6 +763,9 @@ fn spread_gate_exact_rational_boundaries_and_14_day_cap() {
         ],
         0,
         Some("2026-12-01T00:00:00Z"),
+        None,
+        None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
         None,
         None,
     )
@@ -775,6 +790,9 @@ fn spread_gate_exact_rational_boundaries_and_14_day_cap() {
         Some("2026-08-01T00:00:00Z"),
         None,
         None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(cap_fail.report.concept_span_secs, 14 * 86_400 - 1);
@@ -792,6 +810,9 @@ fn spread_gate_exact_rational_boundaries_and_14_day_cap() {
         ],
         0,
         Some("2026-08-01T00:00:00Z"),
+        None,
+        None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
         None,
         None,
     )
@@ -827,6 +848,8 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
             gates_met: false,
             cooldown_until: None,
             in_cooldown: false,
+            review_interval_days: INITIAL_REVIEW_INTERVAL_DAYS,
+            due_at: None,
         }
     );
 
@@ -1802,14 +1825,57 @@ fn decide_rejects_invalid_inputs_and_malformed_timestamps() {
     let valid = vec![ev("a1", "q1", true, "2026-12-01T09:00:00Z", "2026-12-01")];
 
     assert!(matches!(
-        mastery::decide("k", Status::Seen, "a1", &valid, -1, None, None, None),
+        mastery::decide(
+            "k",
+            Status::Seen,
+            "a1",
+            &valid,
+            -1,
+            None,
+            None,
+            None,
+            3,
+            None,
+            None
+        ),
         Err(Error::BadValue {
             field: "prior_slips",
             ..
         })
     ));
     assert!(matches!(
-        mastery::decide("k", Status::Seen, "missing", &valid, 0, None, None, None),
+        mastery::decide(
+            "k",
+            Status::Seen,
+            "a1",
+            &valid,
+            0,
+            None,
+            None,
+            None,
+            0,
+            None,
+            None
+        ),
+        Err(Error::BadValue {
+            field: "review_interval_days",
+            ..
+        })
+    ));
+    assert!(matches!(
+        mastery::decide(
+            "k",
+            Status::Seen,
+            "missing",
+            &valid,
+            0,
+            None,
+            None,
+            None,
+            3,
+            None,
+            None
+        ),
         Err(Error::BadValue {
             field: "answer_id",
             ..
@@ -1827,31 +1893,117 @@ fn decide_rejects_invalid_inputs_and_malformed_timestamps() {
         let bad_ev = vec![ev("a1", "q1", true, bad_ts, "2026-12-01")];
         assert!(
             matches!(
-                mastery::decide("k", Status::Seen, "a1", &bad_ev, 0, None, None, None),
+                mastery::decide(
+                    "k",
+                    Status::Seen,
+                    "a1",
+                    &bad_ev,
+                    0,
+                    None,
+                    None,
+                    None,
+                    3,
+                    None,
+                    None
+                ),
                 Err(Error::BadTimestamp { .. })
             ),
             "answered_at {bad_ts}"
         );
         assert!(
             matches!(
-                mastery::decide("k", Status::Seen, "a1", &valid, 0, Some(bad_ts), None, None),
+                mastery::decide(
+                    "k",
+                    Status::Seen,
+                    "a1",
+                    &valid,
+                    0,
+                    Some(bad_ts),
+                    None,
+                    None,
+                    3,
+                    None,
+                    None
+                ),
                 Err(Error::BadTimestamp { ref param, .. }) if param == "subject_start"
             ),
             "subject_start {bad_ts}"
         );
         assert!(
             matches!(
-                mastery::decide("k", Status::Seen, "a1", &valid, 0, None, Some(bad_ts), None),
+                mastery::decide(
+                    "k",
+                    Status::Seen,
+                    "a1",
+                    &valid,
+                    0,
+                    None,
+                    Some(bad_ts),
+                    None,
+                    3,
+                    None,
+                    None
+                ),
                 Err(Error::BadTimestamp { ref param, .. }) if param == "cooldown_until"
             ),
             "cooldown_until {bad_ts}"
         );
         assert!(
             matches!(
-                mastery::decide("k", Status::Seen, "a1", &valid, 0, None, None, Some(bad_ts)),
+                mastery::decide(
+                    "k",
+                    Status::Seen,
+                    "a1",
+                    &valid,
+                    0,
+                    None,
+                    None,
+                    Some(bad_ts),
+                    3,
+                    None,
+                    None
+                ),
                 Err(Error::BadTimestamp { ref param, .. }) if param == "slipped_at"
             ),
             "slipped_at {bad_ts}"
+        );
+        assert!(
+            matches!(
+                mastery::decide(
+                    "k",
+                    Status::Seen,
+                    "a1",
+                    &valid,
+                    0,
+                    None,
+                    None,
+                    None,
+                    3,
+                    Some(bad_ts),
+                    None
+                ),
+                Err(Error::BadTimestamp { ref param, .. }) if param == "last_correct_at"
+            ),
+            "last_correct_at {bad_ts}"
+        );
+        assert!(
+            matches!(
+                mastery::decide(
+                    "k",
+                    Status::Seen,
+                    "a1",
+                    &valid,
+                    0,
+                    None,
+                    None,
+                    None,
+                    3,
+                    None,
+                    Some(bad_ts)
+                ),
+                Err(Error::BadTimestamp { ref param, .. }) if param == "mastered_at"
+            ),
+            "mastered_at {bad_ts}"
         );
     }
 }
@@ -1888,12 +2040,16 @@ fn out_of_order_answered_at_preserves_monotonicity_and_newest_wins() {
             Some(d1),
             None,
             None,
+            INITIAL_REVIEW_INTERVAL_DAYS,
+            Some(d3),
+            Some(d3),
         )
         .unwrap();
         assert_eq!(d.next_status, status);
         assert!(d.transition.is_none());
         assert_eq!(d.report.slips, 0);
         assert!(!d.set_slipped);
+        assert_eq!(d.next_review_interval_days, None);
     }
 
     // Equal-timestamp tie-breaking: order in `evidence` (seq) determines newest answer.
@@ -1912,6 +2068,9 @@ fn out_of_order_answered_at_preserves_monotonicity_and_newest_wins() {
         Some(d1),
         None,
         None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        Some(d3),
+        Some(d3),
     )
     .unwrap();
     assert_eq!(d_tie_no_slip.next_status, Status::Mastered);
@@ -1932,6 +2091,9 @@ fn out_of_order_answered_at_preserves_monotonicity_and_newest_wins() {
         Some(d1),
         None,
         None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        Some(d3),
+        Some(d3),
     )
     .unwrap();
     assert_eq!(d_tie_slip.next_status, Status::Slipped);
@@ -1953,6 +2115,9 @@ fn out_of_order_answered_at_preserves_monotonicity_and_newest_wins() {
         Some(d1),
         Some("2026-12-07T10:00:00Z"),
         Some(d5),
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        Some(d3),
+        Some(d3),
     )
     .unwrap();
     assert_eq!(d_no_shrink.next_status, Status::Slipped);
@@ -2055,5 +2220,972 @@ fn out_of_order_answered_at_preserves_monotonicity_and_newest_wins() {
     assert_eq!(
         concept_timestamps(&mut st2.conn, "k").0.as_deref(),
         Some("2026-12-12T09:00:00Z")
+    );
+}
+
+// 10. T2.3: Forgetting and review intervals ------------------------------------------------------
+
+#[test]
+fn pure_decide_review_interval_doubling_boundaries_and_reset() {
+    let d1 = "2026-12-01T09:00:00Z";
+    let d2 = "2026-12-02T09:00:00Z";
+    let d3 = "2026-12-03T09:00:00Z";
+
+    // Practising -> Mastered sets due_at = at + 3d, keeps interval 3.
+    let promote = mastery::decide(
+        "k",
+        Status::Practising,
+        "a3",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        INITIAL_REVIEW_INTERVAL_DAYS,
+        Some(d2),
+        None,
+    )
+    .unwrap();
+    assert_eq!(promote.next_status, Status::Mastered);
+    assert_eq!(promote.next_review_interval_days, None);
+    assert_eq!(promote.report.review_interval_days, 3);
+    assert_eq!(
+        promote.report.due_at.as_deref(),
+        Some("2026-12-06T09:00:00Z")
+    );
+
+    // Mastered on-time (anchor < at < due_ts): doubles 3 -> 6 and updates due_at.
+    let on_time_early = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, "2026-12-03T09:00:01Z", "2026-12-03"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        3,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(on_time_early.next_review_interval_days, Some(6));
+    assert_eq!(on_time_early.report.review_interval_days, 6);
+    assert_eq!(
+        on_time_early.report.due_at.as_deref(),
+        Some("2026-12-09T09:00:01Z")
+    );
+
+    // Mastered on-time 1 second before due_ts: doubles 6 -> 12.
+    let on_time_last_sec = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a5",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a5", "q1", true, "2026-12-09T08:59:59Z", "2026-12-09"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        6,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(on_time_last_sec.next_review_interval_days, Some(12));
+    assert_eq!(on_time_last_sec.report.review_interval_days, 12);
+    assert_eq!(
+        on_time_last_sec.report.due_at.as_deref(),
+        Some("2026-12-21T08:59:59Z")
+    );
+
+    // Same-timestamp correct answer: at == anchor -> does NOT double.
+    let same_ts = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, d3, "2026-12-03"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        3,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(same_ts.next_review_interval_days, None);
+    assert_eq!(same_ts.report.review_interval_days, 3);
+    assert_eq!(
+        same_ts.report.due_at.as_deref(),
+        Some("2026-12-06T09:00:00Z")
+    );
+
+    // Backdated correct answer: at < anchor -> does NOT double, keeps later anchor.
+    let backdated = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a_back",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a_back", "q1", true, "2026-12-02T12:00:00Z", "2026-12-02"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        6,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(backdated.next_review_interval_days, None);
+    assert_eq!(backdated.report.review_interval_days, 6);
+    assert_eq!(
+        backdated.report.due_at.as_deref(),
+        Some("2026-12-09T09:00:00Z")
+    );
+
+    // At exact due_ts and after due_ts while still Mastered: late -> does NOT double.
+    for at in ["2026-12-06T09:00:00Z", "2026-12-07T09:00:00Z"] {
+        let overdue = mastery::decide(
+            "k",
+            Status::Mastered,
+            "a4",
+            &[
+                ev("a1", "q1", true, d1, "2026-12-01"),
+                ev("a2", "q2", true, d2, "2026-12-02"),
+                ev("a3", "q3", true, d3, "2026-12-03"),
+                ev("a4", "q1", true, at, &at[..10]),
+            ],
+            0,
+            Some(d1),
+            None,
+            None,
+            3,
+            Some(d3),
+            Some(d3),
+        )
+        .unwrap();
+        assert_eq!(overdue.next_review_interval_days, None, "{at}");
+        assert_eq!(overdue.report.review_interval_days, 3, "{at}");
+    }
+
+    // Fallback to mastered_at when last_correct_at is None.
+    let fb = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, "2026-12-04T09:00:00Z", "2026-12-04"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        3,
+        None,
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(fb.next_review_interval_days, Some(6));
+    assert_eq!(fb.report.review_interval_days, 6);
+
+    // Cap at MAX_REVIEW_INTERVAL_DAYS.
+    let capped = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, "2026-12-04T09:00:00Z", "2026-12-04"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        20_000,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(
+        capped.next_review_interval_days,
+        Some(MAX_REVIEW_INTERVAL_DAYS)
+    );
+    assert_eq!(capped.report.review_interval_days, MAX_REVIEW_INTERVAL_DAYS);
+
+    // Due -> Mastered recovery does NOT double.
+    let due_rec = mastery::decide(
+        "k",
+        Status::Due,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, "2026-12-07T09:00:00Z", "2026-12-07"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        12,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(due_rec.next_status, Status::Mastered);
+    assert_eq!(due_rec.next_review_interval_days, None);
+    assert_eq!(due_rec.report.review_interval_days, 12);
+    assert_eq!(
+        due_rec.report.due_at.as_deref(),
+        Some("2026-12-19T09:00:00Z")
+    );
+
+    // Mastered -> Slipped and Due -> Slipped reset review_interval_days to 3 and clear due_at.
+    for st in [Status::Mastered, Status::Due] {
+        let slip = mastery::decide(
+            "k",
+            st,
+            "a4",
+            &[
+                ev("a1", "q1", true, d1, "2026-12-01"),
+                ev("a2", "q2", true, d2, "2026-12-02"),
+                ev("a3", "q3", true, d3, "2026-12-03"),
+                ev("a4", "q1", false, "2026-12-04T09:00:00Z", "2026-12-04"),
+            ],
+            0,
+            Some(d1),
+            None,
+            None,
+            24,
+            Some(d3),
+            Some(d3),
+        )
+        .unwrap();
+        assert_eq!(slip.next_status, Status::Slipped);
+        assert_eq!(
+            slip.next_review_interval_days,
+            Some(INITIAL_REVIEW_INTERVAL_DAYS)
+        );
+        assert_eq!(slip.report.review_interval_days, 3);
+        assert_eq!(slip.report.due_at, None);
+    }
+}
+
+#[test]
+fn exact_three_day_boundary_list_due_apply_due_and_idempotency() {
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+    add_questions(&mut st.conn, "other", &["qo1"]);
+
+    // `other` is Practising/Seen and must never show up in due_for_review.
+    submit_ok(&mut st.conn, "qo1", "ao1", "2026-12-01T00:00:00Z", "mo1");
+
+    // Promote `k` to Mastered with a sub-second timestamp.
+    submit_ok(&mut st.conn, "q1", "a1", "2026-12-01T09:00:00.500Z", "m1");
+    submit_ok(&mut st.conn, "q2", "a2", "2026-12-02T09:00:00.500Z", "m2");
+    let m3 = submit_ok(&mut st.conn, "q3", "a3", "2026-12-03T09:00:00.500Z", "m3");
+    let rep3 = m3.evaluation.unwrap().report;
+    assert_eq!(rep3.status, Status::Mastered);
+    assert_eq!(rep3.review_interval_days, 3);
+    assert_eq!(rep3.due_at.as_deref(), Some("2026-12-06T09:00:00.5Z"));
+
+    // 3d - 1ms and 3d - 1s: not due!
+    for before in [
+        "2026-12-06T09:00:00.499Z",
+        "2026-12-06T08:59:59.500Z",
+        "2026-12-06T09:00:00Z",
+    ] {
+        assert!(
+            mastery::list_due_for_review(&mut st.conn, before)
+                .unwrap()
+                .is_empty(),
+            "{before}"
+        );
+        assert!(
+            mastery::apply_due_reviews(&mut st.conn, before, |cid| format!("due-{cid}"))
+                .unwrap()
+                .is_empty(),
+            "{before}"
+        );
+    }
+
+    // Exact 3d boundary: due!
+    let at_due = "2026-12-06T09:00:00.500Z";
+    let due_list = mastery::list_due_for_review(&mut st.conn, at_due).unwrap();
+    assert_eq!(
+        due_list,
+        vec![DueConcept {
+            id: "k".into(),
+            name: "k".into(),
+            review_interval_days: 3,
+            last_correct_at: Some("2026-12-03T09:00:00.5Z".into()),
+            mastered_at: Some("2026-12-03T09:00:00.5Z".into()),
+            due_at: "2026-12-06T09:00:00.5Z".into(),
+            dependents: 0,
+        }]
+    );
+
+    let applied =
+        mastery::apply_due_reviews(&mut st.conn, at_due, |cid| format!("due-{cid}")).unwrap();
+    assert_eq!(applied.len(), 1);
+    let tr: &Transition = &applied[0];
+    assert_eq!(tr.id, "due-k");
+    assert_eq!(tr.from, Status::Mastered);
+    assert_eq!(tr.to, Status::Due);
+    assert_eq!(tr.at, at_due);
+    assert!(tr.reason.contains("3d"), "reason={}", tr.reason);
+    assert_eq!(tr.score, 9);
+    assert_eq!(tr.distinct_questions, 3);
+    assert_eq!(tr.distinct_days, 3);
+    assert!(tr.spread_met);
+    assert_eq!(tr.cooldown_until, None);
+    assert!(tr.evidence.is_empty());
+    assert_eq!(tr.linked, 0);
+
+    // evaluate_concept reflects Status::Due and keeps due_at.
+    let rep_due = mastery::evaluate_concept(&mut st.conn, "k", at_due).unwrap();
+    assert_eq!(rep_due.status, Status::Due);
+    assert_eq!(rep_due.review_interval_days, 3);
+    assert_eq!(rep_due.due_at.as_deref(), Some("2026-12-06T09:00:00.5Z"));
+
+    // Idempotent: re-running at the same or later timestamp returns empty Vec and writes nothing.
+    for later in [at_due, "2026-12-10T00:00:00Z"] {
+        assert!(
+            mastery::list_due_for_review(&mut st.conn, later)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mastery::apply_due_reviews(&mut st.conn, later, |cid| format!("dup-{cid}"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        count(
+            &mut st.conn,
+            "MATCH (m:MasteryChange)-[:OF]->(:Concept {id: 'k'}) RETURN count(m)"
+        ),
+        4
+    );
+}
+
+#[test]
+fn due_for_review_mastered_at_fallback_null_anchor_guard_and_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = schema::open(dir.path().join("due.rl"), &StoreConfig::default()).unwrap();
+    let mut conn = db.connect().unwrap();
+    let c = |id: &str, reqs: &[&str]| graph::NewConcept {
+        id: id.into(),
+        name: format!("Name {id}"),
+        description: "d".into(),
+        prerequisites: reqs.iter().map(|s| (*s).to_string()).collect(),
+        ..Default::default()
+    };
+    graph::add_concepts(
+        &mut conn,
+        &[],
+        &[
+            c("a_fb", &[]),
+            c("b_null", &[]),
+            c("c_6d", &[]),
+            c("d_tie", &[]),
+            c("e_dep", &["a_fb"]),
+            c("f_slipped", &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+
+    // Helper to mark concepts mastered via raw queries so we can test null last_correct_at
+    // fallback (mastered_at only) and both-null guard directly.
+    for (cid, status, m_id) in [
+        ("a_fb", "mastered", "m1"),
+        ("b_null", "mastered", "m2"),
+        ("c_6d", "mastered", "m3"),
+        ("d_tie", "mastered", "m4"),
+        ("f_slipped", "slipped", "m5"),
+    ] {
+        queries::RECORD_MASTERY_CHANGE
+            .run_applied(
+                &mut conn,
+                params([
+                    ("id", s(m_id)),
+                    ("concept_id", s(cid)),
+                    ("to", s(status)),
+                    ("at", s("2026-12-01T00:00:00Z")),
+                    ("reason", s("test")),
+                    ("evidence", queries::str_list([])),
+                    ("score", Value::Int(8)),
+                    ("distinct_questions", Value::Int(2)),
+                    ("distinct_days", Value::Int(3)),
+                    ("spread_met", Value::Bool(true)),
+                    ("cooldown_until", Value::Null),
+                ]),
+            )
+            .unwrap();
+    }
+
+    // a_fb: last_correct_at = null, mastered_at = Dec 1, interval = 3d (due Dec 4, 6d overdue at Dec 10).
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run_applied(
+            &mut conn,
+            params([
+                ("concept_id", s("a_fb")),
+                ("at", s("2026-12-01T00:00:00Z")),
+                ("set_last_correct", Value::Bool(false)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(false)),
+            ]),
+        )
+        .unwrap();
+
+    // c_6d: last_correct_at = Dec 1, interval = 6d (due Dec 7, 3d overdue at Dec 10).
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run_applied(
+            &mut conn,
+            params([
+                ("concept_id", s("c_6d")),
+                ("at", s("2026-12-01T00:00:00Z")),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(false)),
+            ]),
+        )
+        .unwrap();
+    queries::MASTERY_SET_REVIEW_INTERVAL
+        .run_applied(
+            &mut conn,
+            params([
+                ("concept_id", s("c_6d")),
+                ("review_interval_days", Value::Int(6)),
+            ]),
+        )
+        .unwrap();
+
+    // d_tie: last_correct_at = Dec 1, interval = 3d (due Dec 4, ties a_fb on overdue = 6d).
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run_applied(
+            &mut conn,
+            params([
+                ("concept_id", s("d_tie")),
+                ("at", s("2026-12-01T00:00:00Z")),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(false)),
+            ]),
+        )
+        .unwrap();
+
+    // f_slipped: slipped with timestamps set, must never be returned.
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run_applied(
+            &mut conn,
+            params([
+                ("concept_id", s("f_slipped")),
+                ("at", s("2026-12-01T00:00:00Z")),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(true)),
+            ]),
+        )
+        .unwrap();
+
+    // b_null has BOTH timestamps null, so it is safely excluded.
+    let due = mastery::list_due_for_review(&mut conn, "2026-12-10T00:00:00Z").unwrap();
+    let ids: Vec<_> = due.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, vec!["a_fb", "d_tie", "c_6d"]);
+    assert_eq!(due[0].last_correct_at, None);
+    assert_eq!(due[0].mastered_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+    assert_eq!(due[0].due_at, "2026-12-04T00:00:00Z");
+    assert_eq!(due[0].dependents, 1);
+    assert_eq!(due[2].due_at, "2026-12-07T00:00:00Z");
+}
+
+#[test]
+fn on_time_review_doubles_interval_and_shifts_due_date_through_cap() {
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+
+    submit_ok(&mut st.conn, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+    submit_ok(&mut st.conn, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+    let m3 = submit_ok(&mut st.conn, "q3", "a3", "2026-12-03T09:00:00Z", "m3");
+    assert_eq!(
+        m3.evaluation.as_ref().unwrap().report.review_interval_days,
+        3
+    );
+    assert_eq!(
+        m3.evaluation.as_ref().unwrap().report.due_at.as_deref(),
+        Some("2026-12-06T09:00:00Z")
+    );
+
+    // 1. On-time review at Dec 5 (< Dec 6): 3 -> 6, due_at = Dec 11.
+    let r1 = submit_ok(&mut st.conn, "q1", "a4", "2026-12-05T09:00:00Z", "m4");
+    let e1 = r1.evaluation.unwrap();
+    assert!(e1.transition.is_none());
+    assert_eq!(e1.report.review_interval_days, 6);
+    assert_eq!(e1.report.due_at.as_deref(), Some("2026-12-11T09:00:00Z"));
+    // Not due at 3d (Dec 8) or 6d - 1s (Dec 11 08:59:59Z); due at 6d (Dec 11 09:00:00Z).
+    assert!(
+        mastery::list_due_for_review(&mut st.conn, "2026-12-08T09:00:00Z")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        mastery::list_due_for_review(&mut st.conn, "2026-12-11T08:59:59Z")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        mastery::list_due_for_review(&mut st.conn, "2026-12-11T09:00:00Z")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. On-time review at Dec 10 (< Dec 11) via grade::submit_answer + evaluate_after_answer: 6 -> 12, due_at = Dec 22.
+    let sub2 =
+        grade::submit_answer(&mut st.conn, "q2", "a5", "17", "2026-12-10T09:00:00Z").unwrap();
+    let e2 = mastery::evaluate_after_answer(&mut st.conn, "k", &sub2.id, "m5").unwrap();
+    assert_eq!(e2.report.review_interval_days, 12);
+    assert_eq!(e2.report.due_at.as_deref(), Some("2026-12-22T09:00:00Z"));
+
+    // 3. On-time review at Dec 20 (< Dec 22): 12 -> 24, due_at = 2027-01-13.
+    let r3 = submit_ok(&mut st.conn, "q3", "a6", "2026-12-20T09:00:00Z", "m6");
+    let e3 = r3.evaluation.unwrap();
+    assert_eq!(e3.report.review_interval_days, 24);
+    assert_eq!(e3.report.due_at.as_deref(), Some("2027-01-13T09:00:00Z"));
+    assert!(
+        mastery::list_due_for_review(&mut st.conn, "2027-01-13T08:59:59Z")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        mastery::list_due_for_review(&mut st.conn, "2027-01-13T09:00:00Z")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Cap at MAX_REVIEW_INTERVAL_DAYS (36_500): set to 20_000, on-time review caps at 36_500.
+    queries::MASTERY_SET_REVIEW_INTERVAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("review_interval_days", Value::Int(20_000)),
+            ]),
+        )
+        .unwrap();
+    let r4 = submit_ok(&mut st.conn, "q1", "a7", "2026-12-25T09:00:00Z", "m7");
+    let e4 = r4.evaluation.unwrap();
+    assert_eq!(e4.report.review_interval_days, MAX_REVIEW_INTERVAL_DAYS);
+    let r5 = submit_ok(&mut st.conn, "q2", "a8", "2026-12-26T09:00:00Z", "m8");
+    assert_eq!(
+        r5.evaluation.unwrap().report.review_interval_days,
+        MAX_REVIEW_INTERVAL_DAYS
+    );
+}
+
+#[test]
+fn late_review_and_same_timestamp_or_backdated_correct_do_not_double() {
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+
+    submit_ok(&mut st.conn, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+    submit_ok(&mut st.conn, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+    submit_ok(&mut st.conn, "q3", "a3", "2026-12-03T09:00:00Z", "m3");
+
+    // Same-timestamp correct answer while Mastered: stays 3.
+    let same = submit_ok(&mut st.conn, "q1", "a4", "2026-12-03T09:00:00Z", "m4");
+    assert_eq!(same.evaluation.unwrap().report.review_interval_days, 3);
+
+    // Backdated correct answer while Mastered: stays 3, last_correct_at stays Dec 3.
+    let back = submit_ok(&mut st.conn, "q2", "a5", "2026-12-02T12:00:00Z", "m5");
+    assert_eq!(back.evaluation.unwrap().report.review_interval_days, 3);
+    assert_eq!(
+        concept_timestamps(&mut st.conn, "k").0.as_deref(),
+        Some("2026-12-03T09:00:00Z")
+    );
+
+    // Exact due timestamp (at == due_ts) while still Mastered: late -> stays 3, due_at -> Dec 9.
+    let at_due = submit_ok(&mut st.conn, "q1", "a6", "2026-12-06T09:00:00Z", "m6");
+    let e_due = at_due.evaluation.unwrap();
+    assert_eq!(e_due.report.review_interval_days, 3);
+    assert_eq!(e_due.report.due_at.as_deref(), Some("2026-12-09T09:00:00Z"));
+
+    // Overdue while still Mastered (at > due_ts, Dec 10 > Dec 9): late -> stays 3, due_at -> Dec 13.
+    let past_due = submit_ok(&mut st.conn, "q2", "a7", "2026-12-10T09:00:00Z", "m7");
+    let e_past = past_due.evaluation.unwrap();
+    assert_eq!(e_past.report.review_interval_days, 3);
+    assert_eq!(
+        e_past.report.due_at.as_deref(),
+        Some("2026-12-13T09:00:00Z")
+    );
+
+    // Transition to Due via apply_due_reviews at Dec 13, then recover at Dec 14: stays 3!
+    let due_tr =
+        mastery::apply_due_reviews(&mut st.conn, "2026-12-13T09:00:00Z", |_| "m-due".into())
+            .unwrap();
+    assert_eq!(due_tr.len(), 1);
+    let rec = submit_ok(&mut st.conn, "q3", "a8", "2026-12-14T09:00:00Z", "m8");
+    let e_rec = rec.evaluation.unwrap();
+    assert_eq!(e_rec.report.status, Status::Mastered);
+    assert_eq!(e_rec.report.review_interval_days, 3);
+    assert_eq!(e_rec.report.due_at.as_deref(), Some("2026-12-17T09:00:00Z"));
+    let tr_rec = e_rec.transition.unwrap();
+    assert_eq!(tr_rec.from, Status::Due);
+    assert_eq!(tr_rec.to, Status::Mastered);
+
+    // Next on-time review after recovery (Dec 16 < Dec 17) DOES double 3 -> 6!
+    let next_on_time = submit_ok(&mut st.conn, "q1", "a9", "2026-12-16T09:00:00Z", "m9");
+    let e_next = next_on_time.evaluation.unwrap();
+    assert_eq!(e_next.report.review_interval_days, 6);
+    assert_eq!(
+        e_next.report.due_at.as_deref(),
+        Some("2026-12-22T09:00:00Z")
+    );
+}
+
+#[test]
+fn slip_from_mastered_and_due_resets_interval_to_initial() {
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+
+    // Reach Mastered and build score buffer for 2 slips (need >= 8 after -6, so >= 14: 3 q*2 + 8+ days).
+    submit_ok(&mut st.conn, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+    submit_ok(&mut st.conn, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+    submit_ok(&mut st.conn, "q3", "a3", "2026-12-03T09:00:00Z", "m3"); // Mastered (3d)
+    submit_ok(&mut st.conn, "q1", "a4", "2026-12-04T09:00:00Z", "m4"); // 6d
+    submit_ok(&mut st.conn, "q2", "a5", "2026-12-06T09:00:00Z", "m5"); // 12d
+    submit_ok(&mut st.conn, "q3", "a6", "2026-12-08T09:00:00Z", "m6"); // 24d (score 12)
+
+    // Backdated wrong answer does NOT slip or reset interval.
+    let back_w = submit_wrong(&mut st.conn, "q1", "a_bw", "2026-12-05T09:00:00Z", "m_bw");
+    assert_eq!(back_w.evaluation.unwrap().report.review_interval_days, 24);
+
+    // Newest wrong answer slips Mastered -> Slipped and resets interval 24 -> 3.
+    let slip1 = submit_wrong(&mut st.conn, "q1", "a7", "2026-12-10T09:00:00Z", "m7");
+    let e_slip1 = slip1.evaluation.unwrap();
+    assert_eq!(e_slip1.report.status, Status::Slipped);
+    assert_eq!(e_slip1.report.review_interval_days, 3);
+    assert_eq!(e_slip1.report.due_at, None);
+
+    // Recover right after 48h cooldown expires (Dec 12 09:00Z): score is 7+6-3 = 10 >= 8 -> Mastered with 3d!
+    let rec1 = submit_ok(&mut st.conn, "q1", "a8", "2026-12-12T10:00:00Z", "m8");
+    let e_rec1 = rec1.evaluation.unwrap();
+    assert_eq!(e_rec1.report.status, Status::Mastered);
+    assert_eq!(e_rec1.report.review_interval_days, 3);
+    assert_eq!(
+        e_rec1.report.due_at.as_deref(),
+        Some("2026-12-15T10:00:00Z")
+    );
+
+    // Double once (3 -> 6), then let it go Due at Dec 19 -> slip from Due resets 6 -> 3!
+    let dbl = submit_ok(&mut st.conn, "q2", "a9", "2026-12-13T10:00:00Z", "m9");
+    assert_eq!(dbl.evaluation.unwrap().report.review_interval_days, 6);
+    mastery::apply_due_reviews(&mut st.conn, "2026-12-19T10:00:00Z", |_| "m-due".into()).unwrap();
+    let slip2 = submit_wrong(&mut st.conn, "q1", "a10", "2026-12-19T11:00:00Z", "m10");
+    let e_slip2 = slip2.evaluation.unwrap();
+    assert_eq!(e_slip2.report.status, Status::Slipped);
+    assert_eq!(e_slip2.report.review_interval_days, 3);
+    assert_eq!(e_slip2.report.due_at, None);
+    let r = queries::READ_CONCEPT
+        .run(&mut st.conn, params([("id", s("k"))]))
+        .unwrap();
+    assert_eq!(col(&r, 0, "review_interval_days"), &Value::Int(3));
+}
+
+#[test]
+fn review_intervals_and_due_state_persist_across_reopen_and_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reviews.rl");
+    let config = StoreConfig::default();
+
+    {
+        let (db, _) = schema::open(&path, &config).unwrap();
+        let mut conn = db.connect().unwrap();
+        graph::add_concepts(
+            &mut conn,
+            &[],
+            &[graph::NewConcept {
+                id: "k".into(),
+                name: "Kinetics".into(),
+                description: "d".into(),
+                ..Default::default()
+            }],
+            NOW,
+        )
+        .unwrap();
+        add_questions(&mut conn, "k", &["q1", "q2", "q3"]);
+        submit_ok(&mut conn, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+        submit_ok(&mut conn, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+        submit_ok(&mut conn, "q3", "a3", "2026-12-03T09:00:00Z", "m3");
+        let dbl = submit_ok(&mut conn, "q1", "a4", "2026-12-05T09:00:00Z", "m4");
+        assert_eq!(dbl.evaluation.unwrap().report.review_interval_days, 6);
+    }
+
+    // Read-only reopen sees doubled interval and computes due list accurately.
+    {
+        let (db, _) = schema::open_read_only(&path).unwrap();
+        let mut conn = db.connect().unwrap();
+        let rep = mastery::evaluate_concept(&mut conn, "k", "2026-12-08T09:00:00Z").unwrap();
+        assert_eq!(rep.status, Status::Mastered);
+        assert_eq!(rep.review_interval_days, 6);
+        assert_eq!(rep.due_at.as_deref(), Some("2026-12-11T09:00:00Z"));
+        assert!(
+            mastery::list_due_for_review(&mut conn, "2026-12-11T08:59:59Z")
+                .unwrap()
+                .is_empty()
+        );
+        let due = mastery::list_due_for_review(&mut conn, "2026-12-11T09:00:00Z").unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].review_interval_days, 6);
+        assert_eq!(due[0].due_at, "2026-12-11T09:00:00Z");
+    }
+
+    // Reopen read-write: apply due transition, close, verify read-only sees Due.
+    {
+        let (db, _) = schema::open(&path, &config).unwrap();
+        let mut conn = db.connect().unwrap();
+        let trs = mastery::apply_due_reviews(&mut conn, "2026-12-11T09:00:00Z", |_| "m-due".into())
+            .unwrap();
+        assert_eq!(trs.len(), 1);
+    }
+    {
+        let (db, _) = schema::open_read_only(&path).unwrap();
+        let mut conn = db.connect().unwrap();
+        let rep = mastery::evaluate_concept(&mut conn, "k", "2026-12-11T09:00:00Z").unwrap();
+        assert_eq!(rep.status, Status::Due);
+        assert_eq!(rep.review_interval_days, 6);
+        assert_eq!(rep.due_at.as_deref(), Some("2026-12-11T09:00:00Z"));
+        assert!(
+            mastery::list_due_for_review(&mut conn, "2026-12-12T00:00:00Z")
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn apply_due_reviews_transaction_rollback_and_bad_timestamp_safety() {
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+    add_questions(&mut st.conn, "other", &["qo1", "qo2", "qo3"]);
+
+    for (_cid, qs, pfx) in [
+        ("k", ["q1", "q2", "q3"], "k"),
+        ("other", ["qo1", "qo2", "qo3"], "o"),
+    ] {
+        submit_ok(
+            &mut st.conn,
+            qs[0],
+            &format!("{pfx}a1"),
+            "2026-12-01T09:00:00Z",
+            &format!("{pfx}m1"),
+        );
+        submit_ok(
+            &mut st.conn,
+            qs[1],
+            &format!("{pfx}a2"),
+            "2026-12-02T09:00:00Z",
+            &format!("{pfx}m2"),
+        );
+        submit_ok(
+            &mut st.conn,
+            qs[2],
+            &format!("{pfx}a3"),
+            "2026-12-03T09:00:00Z",
+            &format!("{pfx}m3"),
+        );
+    }
+
+    let due_at = "2026-12-06T09:00:00Z";
+    let seq_before = count(&mut st.conn, "MATCH (m:Meta) RETURN m.seq");
+
+    // 1. Invalid `now` rejected on both list_due_for_review and apply_due_reviews.
+    for bad in ["2026-12-06T09:00Z", "2026-12-06T09:00:00+05:30", "garbage"] {
+        assert!(matches!(
+            mastery::list_due_for_review(&mut st.conn, bad),
+            Err(Error::BadTimestamp { param, .. }) if param == "now"
+        ));
+        assert!(matches!(
+            mastery::apply_due_reviews(&mut st.conn, bad, |_| "x".into()),
+            Err(Error::BadTimestamp { param, .. }) if param == "now"
+        ));
+    }
+
+    // 2. Invalid change_id on the 2nd concept in the batch rolls back the 1st transition.
+    let err = mastery::apply_due_reviews(&mut st.conn, due_at, |cid| {
+        if cid == "k" {
+            "due-1".into()
+        } else {
+            "BAD_ID".into()
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::BadId {
+            what: "mastery_change",
+            ..
+        }
+    ));
+    assert!(!st.conn.in_transaction());
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:Meta) RETURN m.seq"),
+        seq_before
+    );
+    assert_eq!(
+        mastery::list_due_for_review(&mut st.conn, due_at)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Duplicate change_id across the batch rolls back the 1st transition.
+    let err =
+        mastery::apply_due_reviews(&mut st.conn, due_at, |_| "same-due-id".into()).unwrap_err();
+    assert!(matches!(err, Error::Relate(_)), "{err:?}");
+    assert!(!st.conn.in_transaction());
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:Meta) RETURN m.seq"),
+        seq_before
+    );
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", due_at)
+            .unwrap()
+            .status,
+        Status::Mastered
+    );
+
+    // 4. Joined transaction error rolls back the caller's entire transaction with Error::RolledBack.
+    st.conn.begin().unwrap();
+    queries::CREATE_MATERIAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("id", s("joined-mat")),
+                ("title", s("Joined")),
+                ("source", s("s")),
+                ("now", s(NOW)),
+            ]),
+        )
+        .unwrap();
+    let err = mastery::apply_due_reviews(&mut st.conn, due_at, |_| "km1".into()).unwrap_err();
+    match &err {
+        Error::RolledBack { cause } => assert!(matches!(&**cause, Error::Relate(_)), "{cause:?}"),
+        other => panic!("expected RolledBack, got {other:?}"),
+    }
+    assert!(!st.conn.in_transaction());
+    assert_eq!(
+        count(
+            &mut st.conn,
+            "MATCH (m:Material {id: 'joined-mat'}) RETURN count(m)"
+        ),
+        0
+    );
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:Meta) RETURN m.seq"),
+        seq_before
+    );
+    assert_eq!(
+        mastery::list_due_for_review(&mut st.conn, due_at)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 5. Also verify slip interval reset rolls back on duplicate change_id.
+    submit_ok(&mut st.conn, "q1", "a-dbl", "2026-12-05T09:00:00Z", "m-dbl");
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", "2026-12-05T09:00:00Z")
+            .unwrap()
+            .review_interval_days,
+        6
+    );
+    let err = mastery::submit_and_evaluate(
+        &mut st.conn,
+        "q1",
+        "a-slip-fail",
+        "99",
+        "2026-12-05T10:00:00Z",
+        "km1", // duplicate change_id!
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Relate(_)));
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", "2026-12-05T10:00:00Z")
+            .unwrap()
+            .review_interval_days,
+        6
+    );
+
+    // 6. Joined transaction commit persists both caller writes and apply_due_reviews.
+    st.conn.begin().unwrap();
+    queries::CREATE_MATERIAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("id", s("joined-ok")),
+                ("title", s("Ok")),
+                ("source", s("s")),
+                ("now", s(NOW)),
+            ]),
+        )
+        .unwrap();
+    let trs = mastery::apply_due_reviews(&mut st.conn, "2026-12-12T09:00:00Z", |cid| {
+        format!("due-{cid}")
+    })
+    .unwrap();
+    assert_eq!(trs.len(), 2);
+    assert!(st.conn.in_transaction());
+    st.conn.commit().unwrap();
+    assert_eq!(
+        count(
+            &mut st.conn,
+            "MATCH (m:Material {id: 'joined-ok'}) RETURN count(m)"
+        ),
+        1
+    );
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", "2026-12-12T09:00:00Z")
+            .unwrap()
+            .status,
+        Status::Due
+    );
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "other", "2026-12-12T09:00:00Z")
+            .unwrap()
+            .status,
+        Status::Due
     );
 }

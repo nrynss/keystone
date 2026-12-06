@@ -781,6 +781,59 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
             ]),
         );
         assert_eq!(col(&res, 0, "id"), &s("fractions"));
+        let res = r.run(
+            queries::MASTERY_SET_REVIEW_INTERVAL,
+            params([
+                ("concept_id", s("rates")),
+                ("review_interval_days", Value::Int(6)),
+            ]),
+        );
+        assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(6));
+        let res = r.run(
+            queries::MASTERY_SET_REVIEW_INTERVAL,
+            params([
+                ("concept_id", s("rates")),
+                ("review_interval_days", Value::Int(3)),
+            ]),
+        );
+        assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));
+        let res = r.run(queries::DUE_FOR_REVIEW, params([("now", s(NOW))]));
+        assert!(res.rows.is_empty());
+        r.conn.begin().unwrap();
+        r.run(
+            queries::RECORD_MASTERY_CHANGE,
+            params([
+                ("id", s("m-tmp-due")),
+                ("concept_id", s("rates")),
+                ("to", s("mastered")),
+                ("at", s(NOW)),
+                ("reason", s("fixture check")),
+                ("evidence", keystone::queries::str_list([])),
+                ("score", Value::Int(8)),
+                ("distinct_questions", Value::Int(2)),
+                ("distinct_days", Value::Int(3)),
+                ("spread_met", Value::Bool(true)),
+                ("cooldown_until", Value::Null),
+            ]),
+        );
+        r.run(
+            queries::MASTERY_TOUCH_TIMESTAMPS,
+            params([
+                ("concept_id", s("rates")),
+                ("at", s(NOW)),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(false)),
+            ]),
+        );
+        let res = r.run(
+            queries::DUE_FOR_REVIEW,
+            params([("now", s("2026-12-04T09:00:00Z"))]),
+        );
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(col(&res, 0, "id"), &s("rates"));
+        assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));
+        r.conn.rollback().unwrap();
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
         }

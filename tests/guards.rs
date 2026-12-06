@@ -332,6 +332,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
                 p
             }
             "mastery_answer_timestamp" => params([("id", s("a1"))]),
+            "due_for_review" => params([("now", s(NOW))]),
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "questions_evidence" => params([("concept_id", s("k"))]),
             "meta_check_timezone" => params([("timezone", s("UTC"))]),
@@ -568,6 +569,24 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
     assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 2);
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 1);
     assert_eq!(st.count("MATCH (m:MasteryChange) RETURN count(m)"), 0);
+    // Read query due_for_review rejects null and non-UTC $now in Rust and returns no row on null in Cypher.
+    for bad in [
+        Value::Null,
+        s("2026-12-01T09:00Z"),
+        s("2026-12-01T09:00:00+05:30"),
+    ] {
+        let err = queries::DUE_FOR_REVIEW
+            .run(&mut st.conn, params([("now", bad)]))
+            .unwrap_err();
+        assert!(matches!(&err, Error::BadTimestamp { param, .. } if param == "now"));
+    }
+    assert!(
+        st.conn
+            .query_with_params(queries::DUE_FOR_REVIEW.text, params([("now", Value::Null)]))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     // meta_init guards its $now too (checked directly: the Meta node exists, so a null now
     // returns no row instead of the existing node).
     let r = st
@@ -1281,6 +1300,38 @@ fn guarded_writes_never_refuse_silently() {
         ),
         Err(Error::NotApplied { .. })
     ));
+    for (cid, days) in [
+        ("nope", Value::Int(6)),
+        ("k", Value::Null),
+        ("k", Value::Int(0)),
+        ("k", Value::Int(-3)),
+        ("k", s("6")),
+    ] {
+        let p = params([("concept_id", s(cid)), ("review_interval_days", days)]);
+        assert!(matches!(
+            queries::MASTERY_SET_REVIEW_INTERVAL.run(&mut st.conn, p.clone()),
+            Err(Error::NotApplied {
+                query: "mastery_set_review_interval"
+            })
+        ));
+        assert!(
+            st.conn
+                .query_with_params(queries::MASTERY_SET_REVIEW_INTERVAL.text, p)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        col(
+            &queries::READ_CONCEPT
+                .run(&mut st.conn, params([("id", s("k"))]))
+                .unwrap(),
+            0,
+            "review_interval_days"
+        ),
+        &Value::Int(3)
+    );
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 0);
 
     // Reads still return their empty results.
@@ -1318,6 +1369,7 @@ fn guarded_writes_never_refuse_silently() {
             "questions_grade_free_text",
             "record_mastery_change",
             "mastery_touch_timestamps",
+            "mastery_set_review_interval",
             "vector_set_embeddings",
         ]
     );
@@ -1648,6 +1700,10 @@ fn allowed_temporal_arg(arg: &str, code: &str) -> bool {
         parts.push(cur);
         parts
     };
+    let parts = split_top(arg);
+    if parts.len() > 1 {
+        return parts.iter().all(|a| allowed_temporal_arg(a, code));
+    }
     if arg == "''" || arg == "\"\"" {
         return true;
     }
@@ -1715,6 +1771,8 @@ fn every_temporal_call_argument_in_a_registered_query_is_checkable() {
         "UNWIND $rows AS r RETURN datetime(r.at)",
         "RETURN datetime(coalesce($x, '2026-01-01T00:00:00Z'))",
         "RETURN datetime({datetime: toString($x)})",
+        "WITH $w AS w RETURN duration.inSeconds(w, datetime($now))",
+        "MATCH (c:Concept) RETURN duration.inSeconds(coalesce(c.last_correct_at, c.mastered_at), datetime($now))",
     ] {
         let code = Query { name: "t", text }.code();
         let calls = calls_of(text);
@@ -1729,6 +1787,7 @@ fn every_temporal_call_argument_in_a_registered_query_is_checkable() {
         "RETURN datetime($now)",
         "MATCH (meta:Meta) RETURN date(datetime({datetime: datetime($a), timezone: meta.timezone}))",
         "RETURN datetime({datetime: datetime('2000-01-01T00:00:00Z'), timezone: $timezone})",
+        "MATCH (c:Concept) RETURN duration.inSeconds(c.last_correct_at, datetime($now))",
     ] {
         let code = Query { name: "t", text }.code();
         for (f, a) in calls_of(text) {

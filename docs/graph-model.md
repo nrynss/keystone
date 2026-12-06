@@ -48,9 +48,9 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
   `UNWIND $rows AS r ... datetime(r.at)`), so `run` does not refuse such text on its own. For the
   registered queries a test closes that gap: every temporal call's argument
   (`Query::temporal_calls`) must be a literal, a `$param`, a property of a node the query MATCHes
-  (a stored value such as `meta.timezone`), or a map or temporal call made only of those. A new
-  query in `queries/` that passes anything else (a variable, an UNWIND row, `toString($x)`) fails
-  that test. A `Query` built at run time from other text gets only the scan.
+  (a stored value such as `meta.timezone`), or a map, argument list or temporal call made only of
+  those. A new query in `queries/` that passes anything else (a variable, an UNWIND row,
+  `toString($x)`) fails that test. A `Query` built at run time from other text gets only the scan.
 - **The one accepted form** is `YYYY-MM-DDTHH:MM:SSZ`, optionally with 1 to 9 fractional digits
   (`2026-12-01T09:00:00.25Z`), on a real date, seconds 00 to 59, year 1900 to 9998
   (`time::check_utc`). Relate would also take `T09:00Z` (no seconds), a leap second `T23:59:60Z`
@@ -155,7 +155,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
   grading); `record_mastery_change` refuses an unknown concept, a `$to` that is not one of
   the six statuses, and null time or ladder fields, and it returns `linked`, the number of
   evidence answers linked (only Keystone-graded answers to a question testing that concept); `mastery_touch_timestamps`
-  refuses an unknown concept, null parameters and non-boolean flags, and updates each timestamp monotonically (never backward); `update_concept`
+  refuses an unknown concept, null parameters and non-boolean flags, and updates each timestamp monotonically (never backward); `mastery_set_review_interval` refuses an unknown concept, a null interval, or an interval `< 1`; `update_concept`
   refuses an unknown id and null fields; `create_requires` refuses missing concepts, self-loops and
   cycles; `delete_requires` returns no row when the edge is not there; `set_dependents` returns
   how many concepts it updated and `graph` refuses (and rolls back) unless that is all of them;
@@ -288,8 +288,22 @@ key is fixed when it is created; no query changes a key.
 |---|---|
 | `decide(...)` | Pure state-machine and gate decision for one newly graded Keystone answer |
 | `evaluate_concept(conn, concept_id, at)` | Read-only gate and score `LadderReport` at UTC timestamp `at` |
-| `evaluate_after_answer(conn, concept_id, answer_id, change_id)` | Transactionally evaluates a recorded answer, updating timestamps and writing `MasteryChange` on transition |
+| `evaluate_after_answer(conn, concept_id, answer_id, change_id)` | Transactionally evaluates a recorded answer, updating timestamps, review intervals, and writing `MasteryChange` on transition |
 | `submit_and_evaluate(conn, question_id, answer_id, verbatim, answered_at, change_id)` | Atomically grades/records an answer and evaluates the ladder in one transaction (skips mastery for `Grader::Model`) |
+| `list_due_for_review(conn, now)` | Read-only list of `mastered` concepts whose review interval has elapsed as of `now`, ordered by overdue time descending then id |
+| `apply_due_reviews(conn, now, change_id_for)` | Transactionally transitions due `mastered` concepts to `due` with `evidence: []`, idempotently |
+
+### Forgetting and review intervals
+
+Review scheduling tracks when a `mastered` concept needs a refresher without running a background timer:
+
+- **Interval and anchor.** Every `Concept` starts with `review_interval_days = 3` (`INITIAL_REVIEW_INTERVAL_DAYS`) and is capped at `36_500` days (`MAX_REVIEW_INTERVAL_DAYS`, so `interval * 86_400` never overflows). The review anchor is `last_correct_at`, falling back to `mastered_at` when `last_correct_at` is null. For concepts in `mastered` or `due` with an anchor, `due_at = anchor + review_interval_days * 86_400s` (`None` for all other statuses).
+- **Detecting due concepts (`due_for_review`, `list_due_for_review`).** Read-only (works on `schema::open_read_only`). Queries `mastered` concepts with a non-null anchor whose elapsed time `duration.inSeconds(anchor, datetime($now)).seconds >= review_interval_days * 86_400`, ordered by overdue elapsed time `(elapsed_secs - review_interval_days * 86_400)` descending and `c.id` ascending on ties. (To keep `tests/guards.rs::every_temporal_call_argument_in_a_registered_query_is_checkable` happy, the query branches on `c.last_correct_at IS NOT NULL` rather than passing `coalesce(...)` inside `duration.inSeconds`.)
+- **Applying `mastered` -> `due` (`apply_due_reviews`).** Runs inside one transaction (`in_tx`, retrying write conflicts up to `graph::MAX_ATTEMPTS` and rolling back joined transactions with `Error::RolledBack` on error). For each due concept returned by `list_due_for_review(conn, now)`, evaluates current ladder metrics at `now` (`evaluate_concept`) and writes a `MasteryChange` (`mastered` -> `due`, `evidence: []`, `cooldown_until: null`, reason naming the elapsed interval). Re-running at the same or a later timestamp is a no-op (`vec![]`) because `status` is now `due`.
+- **Doubling on-time reviews, keeping late reviews, and resetting on slip.**
+  - Answering **correctly** while `mastered` on the newest Keystone answer strictly after the prior anchor and strictly before `due_at` (`anchor < answered_at < anchor + review_interval_days * 86_400s`) doubles `review_interval_days` (capped at `MAX_REVIEW_INTERVAL_DAYS`) via `mastery_set_review_interval` inside the evaluation transaction. Same-timestamp (`answered_at == anchor`) and backdated (`answered_at < anchor`) answers never inflate the interval.
+  - Answering **correctly** at or after `due_at` while still `mastered`, or recovering `due` -> `mastered`, counts as a late review: `review_interval_days` is kept unchanged (not doubled); the next on-time review while `mastered` doubles from there.
+  - Slipping (`mastered` -> `slipped` or `due` -> `slipped`) resets `review_interval_days` back to `3` (`INITIAL_REVIEW_INTERVAL_DAYS`) inside the transaction.
 
 ## Concept-graph writes
 
