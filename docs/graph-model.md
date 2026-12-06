@@ -15,9 +15,9 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
 | `Meta` | `key` (`'keystone'`), `schema_version`, `embedding_model`, `embedding_dim`, `embedding_metric`, `embedding_normalized`, `timezone`, `seq`, `created_at` | One per store. The embedding contract (model, dimension, metric `'cosine'`, normalised `true`) and the student's IANA `timezone` (default `'UTC'`) are written when the store is created and never changed; `Meta::check_embedding` refuses a different contract. `seq` is the counter behind `Answer.seq` and `MasteryChange.seq` |
 | `GraphClock` | `key` (`'keystone'`), `version` | One per store, created by `schema::apply`. Every concept-graph change increments `version` first, in its own transaction, so two overlapping changes always write the same node and Relate makes the second one conflict (see Concept-graph writes). Separate from Meta because every answer bumps `Meta.seq`, and answers must not conflict with graph changes |
 | `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3) |
-| `Question` | `id`, `kind`, `prompt`, `choices`, `created_at` | `kind` is `mcq`, `numeric`, `short_exact` (graded by Keystone) or `free_text` (model-graded). It holds no key |
-| `AnswerKey` | `key`, `created_at` | The answer key (or free-text rubric) of one question, fixed at creation. Reached only through `HAS_KEY`, and only `read_question_key` follows it |
-| `Answer` | `id`, `verbatim`, `correct`, `grader`, `question_kind`, `answered_at`, `day`, `seq` | `verbatim` is the student's answer as given. `grader` is `keystone` or `model`, and `keystone` is refused on a `free_text` question; `correct` may be null for ungraded free text. `question_kind` is copied from the question when the answer is recorded. `answered_at` is event time (UTC); `day` is the student's local date (see Time) |
+| `Question` | `id`, `kind`, `prompt`, `choice_ids`, `choices`, `created_at` | `kind` is `mcq`, `numeric`, `short_exact` (graded by Keystone) or `free_text` (model-graded). `choice_ids` and `choices` are an mcq's option ids and texts, in order (absent for other kinds). It holds no key |
+| `AnswerKey` | `kind`, then per kind `choice` (mcq), `value`, `tolerance` (numeric), `accepted`, `normalized`, `case_sensitive` (short_exact) or `rubric` (free_text); `created_at` | The answer key of one question, fixed at creation and never changed. Reached only through `HAS_KEY` (see Questions and grading) |
+| `Answer` | `id`, `verbatim`, `correct`, `grader`, `question_kind`, `answered_at`, `day`, `seq`, `graded_at` | `verbatim` is the student's answer as given. `grader` is set by the query from the question's kind, never passed in: `keystone` (mcq, numeric, short_exact; `correct` is always a boolean) or `model` (free_text; `correct` null until the model grades it, then a boolean, with `graded_at`). `question_kind` is copied from the question. `answered_at` is event time (UTC); `day` is the student's local date, computed by the query (see Time) |
 | `MasteryChange` | `id`, `from`, `to`, `at`, `reason`, `score`, `distinct_questions`, `distinct_days`, `spread_met`, `cooldown_until`, `seq` | One per status change; `from` is read from the concept as the change is written. `score` to `spread_met` record the ladder's inputs at the time of the change; `cooldown_until` is a datetime or null (the end of the post-slip cooldown) |
 | `Material` | `id`, `title`, `source`, `added_at` | A syllabus, chapter or notes the concepts came from |
 
@@ -28,16 +28,58 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
   other function) without an argument, and a test enforces it. `meta_init` takes `$now` too.
   `time::now_utc()` gives the current time in that form.
 - `Query::run` checks the time parameters a query uses before running it: `$now`, `$at` and
-  `$answered_at` must be present, a string, UTC and end in `Z`; `$cooldown_until` is the same when
-  not null; `$day` must be an ISO date. A null, offset (`+05:30`), naive or malformed value is
-  `Error::BadTimestamp` / `Error::BadDay`, and nothing is written.
+  `$answered_at` must be present and UTC; `$cooldown_until` is the same when not null; `$day` must
+  be an ISO date. A null, offset (`+05:30`), naive or malformed value is `Error::BadTimestamp` /
+  `Error::BadDay`, and nothing is written.
+- **Every parameter inside a temporal call is checked, whatever its name.**
+  `Query::temporal_params` finds each `$param` anywhere inside a call to `datetime`,
+  `localdatetime`, `date`, `time`, `localtime` or `duration` (also `datetime.fromepoch(...)` and
+  the like), including map arguments and nested expressions, ignoring comments and string
+  literals. The whole argument of `datetime(...)` is checked as a UTC timestamp, the whole
+  argument of `date(...)` as a day, and `$timezone` (`queries::TIMEZONE_PARAMS`) as a zone. Any
+  other form (`datetime({datetime: $x})`, `datetime({epochSeconds: $x})`,
+  `datetime(coalesce($x, ...))`, `localdatetime($x)`, `time($x)`) cannot be checked, so `run`
+  refuses the query with `Error::UncheckedTimeParam` before it reaches Relate. A backtick-quoted
+  function name (`` `datetime`($x) ``) is a call like any other. A test also checks,
+  independently, that every parameter named like a time (`*_at`, `*_until`, `at`, `now`, `day`,
+  `timezone`) is on a checked list.
+- **What is and is not guaranteed.** The scan sees parameters written inside a temporal call. It
+  cannot see one that reaches the call through a variable (`WITH $w AS w RETURN datetime(w)`,
+  `UNWIND $rows AS r ... datetime(r.at)`), so `run` does not refuse such text on its own. For the
+  registered queries a test closes that gap: every temporal call's argument
+  (`Query::temporal_calls`) must be a literal, a `$param`, a property of a node the query MATCHes
+  (a stored value such as `meta.timezone`), or a map or temporal call made only of those. A new
+  query in `queries/` that passes anything else (a variable, an UNWIND row, `toString($x)`) fails
+  that test. A `Query` built at run time from other text gets only the scan.
+- **The one accepted form** is `YYYY-MM-DDTHH:MM:SSZ`, optionally with 1 to 9 fractional digits
+  (`2026-12-01T09:00:00.25Z`), on a real date, seconds 00 to 59, year 1900 to 9998
+  (`time::check_utc`). Relate would also take `T09:00Z` (no seconds), a leap second `T23:59:60Z`
+  (stored as `:60`, while jiff reads it as `:59`), the basic form `20261201T090000Z`, more than 9
+  fractional digits (truncated), signed or 5-digit years, and years like 0000 whose local day in
+  some zones is not `YYYY-MM-DD` (Relate and jiff then format it differently); all of these are
+  refused. A space or a lowercase `t`/`z`, which Relate rejects, is refused in Rust. A `$day` must
+  be in 1899 to 9999.
 - The Cypher also refuses nulls (`WHERE $now IS NOT NULL` and so on, returning zero rows), so a
   caller that skips the Rust check still cannot store a null time.
-- `Meta.timezone` is the student's IANA zone. An answer's `day` is the student's local date,
-  computed in Rust by `time::local_day(answered_at, timezone)` (`jiff`, with a bundled tz
-  database) and passed to `record_answer` as `$day`. Late-evening answers in Kolkata land on the
-  next UTC day, so the stored `day`, not the UTC date of `answered_at`, is what "distinct days"
-  counts.
+- `Meta.timezone` is the student's IANA zone. It must be a zone both jiff and Relate know:
+  `schema::apply` evaluates it in Relate (`meta_check_timezone`) before a new store records it,
+  and again for the zone an existing store holds, and refuses with `Error::BadTimezone`
+  otherwise (jiff accepts `Factory` and `posixrules`, which Relate rejects, so every answer in
+  such a store would fail).
+- An answer's `day` is the student's local date, computed **by the answer query itself** from
+  `$answered_at` and `Meta.timezone`
+  (`toString(date(datetime({datetime: datetime($answered_at), timezone: meta.timezone})))`), so it
+  is always tied to `answered_at`: no caller passes a day, and a `$day` passed anyway is ignored.
+  **The stored `Answer.day` (Relate's tz data) is the source of truth.**
+  `time::local_day(answered_at, timezone)` (jiff's bundled tz data) is *not* the same computation:
+  the two tz databases are different releases, and a sweep of all 599 jiff zones found 253
+  disagreeing instants in 24 zones (for example America/Vancouver, Edmonton, Winnipeg and
+  Canada/* at 2026-11-02T05:00-07:00Z, and Africa/Casablanca around 2026-09-20). Nothing in Rust
+  recomputes or compares `Answer.day` with jiff for anything load-bearing; `local_day` is for
+  display only. Late-evening answers in Kolkata land on the next UTC day, so the stored `day`,
+  not the UTC date of `answered_at`, is what "distinct days" counts. **For T2.2:** count distinct
+  days from the stored `Answer.day` values (`questions_evidence` returns them), never by
+  recomputing days in Rust.
 
 ## Ordering
 
@@ -51,7 +93,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 |---|---|
 | `(:Concept)-[:REQUIRES]->(:Concept)` | The target is a prerequisite of the source. `create_requires` refuses self-loops and cycles of any length; `delete_requires` removes one. Written through `graph` (see Concept-graph writes) so `dependents` stays current |
 | `(:Question)-[:TESTS]->(:Concept)` | The question is evidence for that concept |
-| `(:Question)-[:HAS_KEY]->(:AnswerKey)` | The question's key. No query other than `create_question` and `read_question_key` mentions it, and a test runs every read and checks no returned value holds a key |
+| `(:Question)-[:HAS_KEY]->(:AnswerKey)` | The question's key. Only the four `questions_create_*` queries, `submit_answer`, `record_answer` and `read_question_key` mention it, only the last three return key fields (`key_*` columns), and only after an answer exists; a test runs every read and checks no returned value holds a key |
 | `(:Answer)-[:ANSWERS]->(:Question)` | An answer to that question |
 | `(:MasteryChange)-[:OF]->(:Concept)` | The concept whose status changed |
 | `(:MasteryChange)-[:EVIDENCE]->(:Answer)` | The answers that caused the change (zero or more); only answers to questions that test the same concept are linked |
@@ -100,21 +142,122 @@ from the Meta node's `embedding_dim`.
   answer (see Dependents).
 - Writes that create nodes by id use `MERGE … ON CREATE SET` where a retry from the chat should be
   harmless (`create_concept`, `create_material`, `create_requires`, `link_concept_material`), and
-  `CREATE` where a repeat is a bug (`create_question`, `record_answer`, `record_mastery_change`),
+  `CREATE` where a repeat is a bug (`questions_create_*`, `submit_answer`, `record_answer`,
+  `record_mastery_change`),
   so the uniqueness constraint reports it. `create_concept` keeps the existing fields on a repeat;
   `update_concept` is how a name or description is corrected (it never touches status or the
   ladder fields, and returns no row for an unknown id).
-- **Guarded writes return zero rows when refused**, and write nothing. `Query::run_applied` turns
-  that into `Error::NotApplied { query }`. The guards: `record_answer` refuses an unknown
-  question, a grader other than `keystone` or `model`, `keystone` on a `free_text` question, and a
-  null time or day; `record_mastery_change` refuses an unknown concept, a `$to` that is not one of
+- **Guarded writes return zero rows when refused**, and write nothing, and **`Query::run` turns
+  zero rows from any write into `Error::NotApplied { query }`**, so a refusal is never a silent
+  `Ok`. A write is any query whose code uses `CREATE`, `MERGE`, `SET`, `DELETE` or `REMOVE` as a
+  clause, other than schema DDL (`Query::is_write`; a test pins the list), so a new write gets this
+  without being registered anywhere. `run_applied` does the same for reads that must find a row.
+  Callers that need the reason (`graph.rs` for refused edges, `grade::create_question`) match on
+  `NotApplied` and then look. The guards: `submit_answer` and `record_answer` (see Questions and
+  grading); `record_mastery_change` refuses an unknown concept, a `$to` that is not one of
   the six statuses, and null time or ladder fields, and it returns `linked`, the number of
-  evidence answers linked (only those that answer a question testing that concept); `update_concept`
+  evidence answers linked (only Keystone-graded answers to a question testing that concept); `update_concept`
   refuses an unknown id and null fields; `create_requires` refuses missing concepts, self-loops and
   cycles; `delete_requires` returns no row when the edge is not there; `set_dependents` returns
   how many concepts it updated and `graph` refuses (and rolls back) unless that is all of them;
   all writes that take a time refuse null.
 - Answer keys never leave through a read: see `AnswerKey` above.
+
+## Questions and grading
+
+`src/grade.rs` is the write path for questions and answers. A question tests one concept and its
+key is fixed when it is created; no query changes a key.
+
+| Kind | Created by | Key (`AnswerKey`) | An answer is correct when |
+|---|---|---|---|
+| `mcq` | `questions_create_mcq` | `choice`: one option id | trimmed and lower-cased, it equals `choice` |
+| `numeric` | `questions_create_numeric` | `value`, `tolerance` (floats) | tolerance 0: `answer = value`; otherwise `abs(answer - value) <= tolerance + eps * (abs(answer) + abs(value) + tolerance)`, `eps` = 2^-52 |
+| `short_exact` | `questions_create_short_exact` | `accepted` (as written), `normalized`, `case_sensitive` | normalised, it is in `normalized` |
+| `free_text` | `questions_create_free_text` | `rubric` | the model says so (`questions_grade_free_text`); never mastery evidence |
+
+- **Multiple choice.** Options are stored on the question as two lists in the same order,
+  `choice_ids` (what the student answers with) and `choices` (the texts); `get_question` returns
+  both. Ids are 1 to 32 characters of `a-z`, `0-9`, `-`, `_` and unique; there are at least two
+  options; the key is one of the ids (one correct option). An answer is trimmed and lower-cased
+  with ASCII rules only; a non-ASCII answer is refused (Unicode lower-casing would turn the
+  Kelvin sign U+212A into `k`). Anything that is not then an option id (including the option's
+  text) is refused with
+  `Error::BadAnswer` and nothing is recorded, so the chat can map "the second one" to `b` and try
+  again.
+- **Numeric.** The key value and tolerance must be finite and the tolerance `>= 0` (Rust refuses
+  NaN and infinities with `Error::BadQuestion`; the Cypher guard `abs(x) <= max float` is false
+  for both, so the query refuses them too). The tolerance is absolute and inclusive.
+  **Tolerance 0 means exact equality** of the two floats (the answer parsed from its decimal
+  text, the key as stored), at any magnitude: 123456789012345 does not accept 123456789012346.
+  With a tolerance, a decimal boundary is not exact in binary (`abs(2.6 - 2.5)` is
+  `0.10000000000000009`), so the comparison adds a rounding allowance of one machine epsilon
+  (2^-52) times `abs(answer) + abs(value) + tolerance`. That bounds the error the
+  decimal-to-binary conversion of the three numbers (half an ulp each) and the subtraction can
+  introduce. Precisely, when the answer and key are close, the allowance is about
+  `2 * 2^-52 * m` for the magnitude `m`, which is **2 to 4 ulps of `m`** (an ulp of `m` is
+  between `2^-53 * m` and `2^-52 * m`): an answer that far beyond the tolerance is accepted even
+  when no rounding happened. So 2.6 and 2.4 are right for 2.5 +/- 0.1 and 2.6000001 is not;
+  1e15 +/- 1 accepts 1e15 + 1 but not 1e15 + 2; 1e15 +/- 0.001 accepts 1000000000000000.25 (2 ulps
+  of 0.125) but not .5; 1e6 +/- 1e-300 accepts 1000000.0000000001. The allowance is summed term by
+  term (each term finite) and used only when the widened bound is finite, and an infinite
+  difference is wrong, so at the edge of the float range nothing overflows into a match (key
+  f64::MAX +/- 1 rejects -f64::MAX). An answer must be a plain number (`42`, `-0.5`, `.5`, `6.02e23`, surrounding
+  spaces allowed): units, thousands separators, fractions, `NaN`, `inf` and overflowing values
+  (`1e999`) are refused with `Error::BadAnswer`, nothing recorded.
+- **Short exact.** `grade::normalize_short` applies Unicode NFC (so a precomposed `café` and
+  `cafe` + combining acute match), trims, collapses every run of whitespace to one space and,
+  unless the question is `case_sensitive`, lower-cases with Rust's `to_lowercase` (then NFC
+  again). That is lower-casing, not full case folding: `ß` stays `ß`, so `STRASSE` does not match
+  `Straße` (but `STRAẞE` does, `ẞ` lower-casing to `ß`), and `İ` (dotted capital I) becomes `i` +
+  combining dot above, so `İstanbul` does not match `istanbul`. Nothing else is folded:
+  punctuation, accents and missing spaces count (`photosynthesis.` and `lightreaction` are wrong).
+  Case-insensitive is the default for words; `case_sensitive` is for answers where case carries
+  meaning (`Co` cobalt, `CO` carbon monoxide). A question may accept several answers. The key
+  keeps the accepted answers as written (shown on reveal) and their normalised forms (matched).
+  `submit_answer` receives both normalisations of the answer (`$exact`, `$folded`) and the key's
+  flag picks one, so Rust never reads the key. An empty answer is refused.
+- **Grading happens in the store.** `submit_answer` reads the key, computes `correct` and creates
+  the `Answer` in one statement, and returns the key (`key_*` columns) in the same row, after the
+  write. Rust parses the answer for its kind first (option id, number, normalised text). The
+  statement refuses (no row, `NotApplied`) an unknown or free-text question, a null time or
+  verbatim, and a missing or invalid parsed answer, and it writes only when `correct` is not null,
+  so **a Keystone-graded answer always carries a result**. `grader`, `question_kind` and `day`
+  are computed by the statement; a caller cannot pass them.
+- **`grade::submit_answer` is the only supported entry point.** The statement cannot check that
+  the parsed answer it is given (`$choice`, `$number`, `$exact`, `$folded`) was parsed from
+  `$verbatim`; only `grade.rs` guarantees that. Running `submit_answer` by name
+  (`queries::run`) or through the constant with hand-made parameters can store a verbatim that
+  does not match its grade, so no tool or other module should do it.
+- **Key and transactions.** With no transaction open, the statement commits on its own before
+  `grade::submit_answer` returns the key. Inside a caller's transaction (`Connection::begin`), the
+  key is returned before the caller commits; if the caller then rolls back, the question still has
+  no answer but the caller has seen its key. This is accepted: a caller that joins a transaction
+  must not show the key until its commit succeeds.
+- **Ids.** Question and answer ids are 1 to 64 characters of `a-z`, `0-9`, `-`, `_`, starting
+  with a letter or digit (the student-id charset; `grade::check_id`, `Error::BadId`), and the
+  create and answer queries refuse a null or empty `$id` on their own.
+- **Key visibility.** "After an answer has been submitted" means: this question has at least one
+  `Answer` in this store (one store is one student, so any answer is this student's), right or
+  wrong. A refused answer (`BadAnswer`) is not an answer and reveals nothing. `submit_answer` and
+  `record_answer` return the key with the result; `read_question_key` (and `grade::reveal_key`)
+  returns no row (`Error::KeyHidden`) while the question has no answer. `get_question` never
+  returns a key column.
+- **Free text is weaker evidence.** `record_answer` is the only query that writes grader `model`,
+  and it accepts only `free_text` questions. It stores the answer with `correct` null and returns
+  the rubric (the rubric is the question's key, so it too is hidden until an answer exists). The
+  model then grades it once with `questions_grade_free_text` (sets `correct` and `graded_at`; a
+  second grade, or a grade on a Keystone-graded answer, is refused). Its `correct` is kept in the
+  answer log (`list_answers`) but is **never mastery evidence**: `record_mastery_change` links only
+  answers with grader `keystone`, and `questions_evidence` (the ladder's input, T2.2) lists only
+  those, so a free-text answer cannot promote a concept, on its own or alongside others.
+
+| Call | Does |
+|---|---|
+| `create_question(conn, &NewQuestion, now)` | Checks and creates a question with its key (`Error::BadQuestion`, `Error::UnknownConcept`) |
+| `get_question(conn, id)` | The question without its key (`Error::UnknownQuestion`) |
+| `submit_answer(conn, question_id, answer_id, verbatim, answered_at)` | Grades (or, for free text, records ungraded) and returns `Submitted` with the key; `Error::BadAnswer` records nothing |
+| `grade_free_text(conn, answer_id, correct, now)` | The model's grade for a free-text answer, once |
+| `reveal_key(conn, question_id)` | The key of an answered question (`Error::KeyHidden` before) |
 
 ## Concept-graph writes
 
@@ -227,9 +370,11 @@ s), the worst case, which only a bulk load reaches.
 
 ## Who can read the answer keys
 
-Keystone never returns a key: no MCP tool or dashboard panel runs `read_question_key`, which only
-the grader uses after an answer is submitted. But the keys are stored in the `.rl` file, so anyone
-who opens the raw file (for example in the `relate` CLI) can read them:
+Keystone never returns a key before the question has been answered: grading happens inside
+`submit_answer`, so Rust never reads a key to grade, and the only queries that return one
+(`submit_answer`, `record_answer`, `read_question_key`) do so only once an answer is stored. But
+the keys are stored in the `.rl` file, so anyone who opens the raw file (for example in the
+`relate` CLI) can read them:
 
 | Where the file is | Who can read the keys |
 |---|---|
@@ -243,8 +388,9 @@ file itself.
 
 ## Schema versions
 
-`SCHEMA_VERSION` is 3 (version 2 had no `GraphClock`; version 1 kept the key on `Question` and had
-no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,
+`SCHEMA_VERSION` is 4 (version 3 kept every key as one `AnswerKey.key` string, had no
+`Question.choice_ids` and took `Answer.day` from the caller; version 2 had no `GraphClock`;
+version 1 kept the key on `Question` and had no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,
 before changing anything, if the store's version is not exactly this build's: a newer store may
 mean things this build does not know, and there is no migration for an older one. `schema::open_read_only(path)`
 opens a store without applying anything (for the dashboard) and returns its Meta, with the same

@@ -12,7 +12,7 @@ use crate::time;
 use crate::{Error, Result};
 
 /// Version of the graph model in `docs/graph-model.md`, stored on the Meta node.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The embedding model, dimension and vector convention a store's vectors are made with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +43,8 @@ impl Default for EmbeddingContract {
 pub struct StoreConfig {
     pub embedding: EmbeddingContract,
     /// The student's IANA timezone, e.g. `"Asia/Kolkata"`; decides which local day an answer
-    /// falls on ([`crate::time::local_day`]).
+    /// falls on (computed by the answer queries in Relate). Must be a zone both jiff and Relate
+    /// know; checked when the store is opened.
     pub timezone: String,
 }
 
@@ -119,6 +120,7 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
     {
         check_version(row)?;
     }
+    check_store_timezone(conn, &config.timezone)?;
     for q in queries::SCHEMA {
         conn.query(q.text)?;
     }
@@ -136,8 +138,19 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
         ]),
     )?;
     let meta = meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)?;
+    // An existing store keeps its own timezone, which an older build may have accepted.
+    check_store_timezone(conn, &meta.timezone)?;
     queries::GRAPH_CLOCK_INIT.run_applied(conn, Default::default())?;
     Ok(meta)
+}
+
+/// Fails with [`Error::BadTimezone`] unless both jiff and Relate know the zone `tz`.
+fn check_store_timezone(conn: &mut Connection, tz: &str) -> Result<()> {
+    match queries::META_CHECK_TIMEZONE.run(conn, params([("timezone", s(tz))])) {
+        Ok(_) => Ok(()),
+        Err(Error::Relate(_)) => Err(Error::BadTimezone(tz.to_string())),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads the store's Meta node, refusing a store of another schema version.

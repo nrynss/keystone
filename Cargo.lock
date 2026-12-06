@@ -659,6 +659,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

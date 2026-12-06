@@ -8,6 +8,7 @@ jiff = { version = "1.1.0", features = ["tzdb-bundle-always"] }
 relate = "1.5.0"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 tempfile = "3.27.0"
