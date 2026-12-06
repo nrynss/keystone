@@ -4,10 +4,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
+use keystone::grade::{self, Choice, Key, NewQuestion};
 use keystone::queries::{self, Params, Query, params, s};
 use keystone::relate::{Connection, QueryResult, Value};
 use keystone::schema::{self, EmbeddingContract, StoreConfig};
-use keystone::{embed, graph, graph_walk, time};
+use keystone::{Error, embed, graph, graph_walk, time};
 
 fn names(conn: &mut Connection, show: &str) -> BTreeSet<String> {
     conn.query(&format!("{show} YIELD name RETURN name"))
@@ -347,8 +348,21 @@ fn seed(r: &mut Runner) {
         ("ratios", "ratios"),
         ("ratios", "nope"),
     ] {
-        let res = r.run(CREATE_REQUIRES, params([("from", s(from)), ("to", s(to))]));
-        assert!(res.rows.is_empty(), "{from}->{to} should be refused");
+        r.ran.insert(CREATE_REQUIRES.name);
+        let res = queries::run(
+            &mut r.conn,
+            CREATE_REQUIRES.name,
+            params([("from", s(from)), ("to", s(to))]),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(Error::NotApplied {
+                    query: "create_requires"
+                })
+            ),
+            "{from}->{to} should be refused"
+        );
     }
 
     r.run(
@@ -368,101 +382,89 @@ fn seed(r: &mut Runner) {
         assert_eq!(res.rows.len(), 1);
     }
 
-    for (qid, cid, kind, key, choices) in [
+    // Questions and answers go through src/grade.rs, which runs the question and answer queries.
+    for q in [
+        QUESTIONS_CREATE_MCQ,
+        QUESTIONS_CREATE_NUMERIC,
+        QUESTIONS_CREATE_SHORT_EXACT,
+        QUESTIONS_CREATE_FREE_TEXT,
+        SUBMIT_ANSWER,
+        RECORD_ANSWER,
+        QUESTIONS_GRADE_FREE_TEXT,
+    ] {
+        r.ran.insert(q.name);
+    }
+    let choice = |id: &str, text: &str| Choice {
+        id: id.into(),
+        text: text.into(),
+    };
+    for (qid, cid, choices, key) in [
         (
             "q-frac-1",
             "fractions",
-            "numeric",
-            "key-frac-1",
-            Value::Null,
+            vec![],
+            Key::Numeric {
+                value: 0.5,
+                tolerance: 0.01,
+            },
         ),
         (
             "q-frac-2",
             "fractions",
-            "mcq",
-            "key-frac-2",
-            str_list(["a: 1/3", "b: 1/2", "c: 2/3"]),
+            vec![choice("a", "1/3"), choice("b", "1/2"), choice("c", "2/3")],
+            Key::Mcq { choice: "b".into() },
         ),
         (
             "q-ratio-1",
             "ratios",
-            "short_exact",
-            "key-ratio-1",
-            Value::Null,
+            vec![],
+            Key::ShortExact {
+                accepted: vec!["3:4".into()],
+                case_sensitive: false,
+            },
         ),
         (
             "q-rate-1",
             "rates",
-            "free_text",
-            "rubric-rate-1",
-            Value::Null,
+            vec![],
+            Key::FreeText {
+                rubric: "rubric-rate-1".into(),
+            },
         ),
     ] {
-        let res = r.run(
-            CREATE_QUESTION,
-            params([
-                ("id", s(qid)),
-                ("concept_id", s(cid)),
-                ("kind", s(kind)),
-                ("prompt", s(&format!("Prompt for {qid}"))),
-                ("key", s(key)),
-                ("choices", choices),
-                ("now", s(NOW)),
-            ]),
+        let q = NewQuestion {
+            id: qid.into(),
+            concept_id: cid.into(),
+            prompt: format!("Prompt for {qid}"),
+            choices,
+            key,
+        };
+        grade::create_question(&mut r.conn, &q, NOW).unwrap();
+        assert_eq!(
+            grade::get_question(&mut r.conn, qid).unwrap().kind.as_str(),
+            kind_of(qid)
         );
-        assert_eq!(res.rows.len(), 1);
     }
 
-    for (aid, qid, verbatim, correct, grader, at) in [
-        (
-            "a1",
-            "q-frac-1",
-            "0.5",
-            Value::Bool(true),
-            "keystone",
-            "2026-12-01T10:00:00Z",
-        ),
-        (
-            "a2",
-            "q-frac-2",
-            "b",
-            Value::Bool(true),
-            "keystone",
-            "2026-12-02T10:00:00Z",
-        ),
-        (
-            "a3",
-            "q-frac-1",
-            "0.4",
-            Value::Bool(false),
-            "keystone",
-            "2026-12-03T10:00:00Z",
-        ),
+    for (aid, qid, verbatim, correct, at) in [
+        ("a1", "q-frac-1", "0.5", Some(true), "2026-12-01T10:00:00Z"),
+        ("a2", "q-frac-2", "b", Some(true), "2026-12-02T10:00:00Z"),
+        ("a3", "q-frac-1", "0.4", Some(false), "2026-12-03T10:00:00Z"),
         (
             "a4",
             "q-rate-1",
             "speed per hour",
-            Value::Null,
-            "model",
+            None,
             "2026-12-03T11:00:00Z",
         ),
     ] {
-        let res = r.run(
-            RECORD_ANSWER,
-            params([
-                ("id", s(aid)),
-                ("question_id", s(qid)),
-                ("verbatim", s(verbatim)),
-                ("correct", correct.clone()),
-                ("grader", s(grader)),
-                ("answered_at", s(at)),
-                ("day", s(&time::local_day(at, FIXTURE_TZ).unwrap())),
-            ]),
-        );
-        assert_eq!(col(&res, 0, "correct"), &correct);
-        assert_eq!(col(&res, 0, "question_kind"), &s(kind_of(qid)));
-        assert_eq!(col(&res, 0, "seq"), &Value::Int(aid[1..].parse().unwrap()));
+        let a = grade::submit_answer(&mut r.conn, qid, aid, verbatim, at).unwrap();
+        assert_eq!(a.correct, correct, "{aid}");
+        assert_eq!(a.kind.as_str(), kind_of(qid));
+        assert_eq!(a.seq, aid[1..].parse::<i64>().unwrap());
+        assert_eq!(a.day, time::local_day(at, FIXTURE_TZ).unwrap());
     }
+    grade::grade_free_text(&mut r.conn, "a4", true, NOW).unwrap();
 
     for (mid, to, at, evidence, reason) in [
         (
@@ -580,8 +582,19 @@ fn check_reads(r: &mut Runner) {
         !res.header.columns.iter().any(|c| c == "key"),
         "get_question must not return the key"
     );
+    assert_eq!(strs(col(&res, 0, "choice_ids")), ["a", "b", "c"]);
     let res = r.run(READ_QUESTION_KEY, params([("id", s("q-frac-2"))]));
-    assert_eq!(col(&res, 0, "key"), &s("key-frac-2"));
+    assert_eq!(col(&res, 0, "key_choice"), &s("b"));
+    // Not answered yet: no key.
+    let res = r.run(READ_QUESTION_KEY, params([("id", s("q-ratio-1"))]));
+    assert!(res.rows.is_empty());
+    let res = r.run(QUESTIONS_EVIDENCE, params([("concept_id", s("fractions"))]));
+    let ids: Vec<_> = (0..res.rows.len())
+        .map(|i| col(&res, i, "id").clone())
+        .collect();
+    assert_eq!(ids, ["a1", "a2", "a3"].map(s));
+    let res = r.run(QUESTIONS_EVIDENCE, params([("concept_id", s("rates"))]));
+    assert!(res.rows.is_empty(), "a free-text answer is not evidence");
 
     let res = r.run(LIST_ANSWERS, Params::new());
     let ids: Vec<_> = (0..res.rows.len())
@@ -589,7 +602,7 @@ fn check_reads(r: &mut Runner) {
         .collect();
     assert_eq!(ids, ["a4", "a3", "a2", "a1"].map(s));
     assert_eq!(col(&res, 0, "grader"), &s("model"));
-    assert_eq!(col(&res, 0, "correct"), &Value::Null);
+    assert_eq!(col(&res, 0, "correct"), &Value::Bool(true));
     assert_eq!(col(&res, 0, "question_kind"), &s("free_text"));
     assert_eq!(col(&res, 0, "seq"), &Value::Int(4));
     assert_eq!(col(&res, 0, "day"), &s("2026-12-03"));
@@ -622,6 +635,8 @@ fn check_reads(r: &mut Runner) {
         ]
     );
 
+    let res = r.run(META_CHECK_TIMEZONE, params([("timezone", s(FIXTURE_TZ))]));
+    assert_eq!(res.rows.len(), 1);
     let res = r.run(META_READ, Params::new());
     assert_eq!(col(&res, 0, "embedding_dim"), &Value::Int(384));
     assert_eq!(col(&res, 0, "embedding_metric"), &s("cosine"));

@@ -4,6 +4,7 @@
 //! ([`schema`]) and the named Cypher queries in `queries/*.cypher` ([`queries`]).
 
 pub mod embed;
+pub mod grade;
 pub mod graph;
 pub mod graph_walk;
 pub mod queries;
@@ -43,6 +44,25 @@ pub enum Error {
     UnknownConcept(String),
     #[error("no material `{0}`")]
     UnknownMaterial(String),
+    #[error("no question `{0}`")]
+    UnknownQuestion(String),
+    #[error("invalid question `{id}`: {why}")]
+    BadQuestion { id: String, why: String },
+    #[error("cannot grade this answer to `{question}`: {why}; nothing was recorded")]
+    BadAnswer { question: String, why: String },
+    #[error("the key of question `{0}` is hidden until the question has been answered")]
+    KeyHidden(String),
+    #[error("invalid {what} id `{id}`: {why}")]
+    BadId {
+        what: &'static str,
+        id: String,
+        why: &'static str,
+    },
+    #[error(
+        "`{query}` uses `${param}` inside a temporal function in a form Keystone cannot check; \
+         pass it as the whole argument of datetime(...) or date(...)"
+    )]
+    UncheckedTimeParam { query: &'static str, param: String },
     #[error(
         "{cause}; the concept-graph change ran inside the caller's transaction, \
          so that whole transaction was rolled back"

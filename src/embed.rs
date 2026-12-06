@@ -18,7 +18,7 @@
 //!
 //! [`sync_embeddings`] embeds every concept whose stored vector is missing or was made from
 //! other text (`Concept.embedding_text`, compared with [`concept_text`]): concepts just added,
-//! concepts added by an older build or by `graph::add_concepts` without an embedder, and concepts
+//! concepts added by `graph::add_concepts` (or any other writer) without an embedder, and concepts
 //! renamed by `update_concept`. So a crash between the graph commit and the vector write leaves
 //! concepts that the next sync picks up, never a wrong vector.
 //!
@@ -381,14 +381,7 @@ pub fn sync_embeddings<E: Embedder + ?Sized>(
             ("metric", s(&contract.metric)),
             ("normalized", Value::Bool(contract.normalized)),
         ]);
-        let written: BTreeSet<String> = write_with_retry(conn, p)?
-            .rows
-            .iter()
-            .filter_map(|r| match &r[0] {
-                Value::String(id) => Some(id.to_string()),
-                _ => None,
-            })
-            .collect();
+        let written = write_with_retry(conn, p)?;
         for (id, ..) in batch {
             if written.contains(id) {
                 synced.embedded.push(id.clone());
@@ -400,18 +393,27 @@ pub fn sync_embeddings<E: Embedder + ?Sized>(
     Ok(synced)
 }
 
-fn write_with_retry(conn: &mut Connection, p: queries::Params) -> Result<relate::QueryResult> {
-    if conn.in_transaction() {
-        return queries::VECTOR_SET_EMBEDDINGS.run(conn, p);
-    }
+/// Runs `vector_set_embeddings` and returns the ids it wrote. Zero rows ([`Error::NotApplied`])
+/// means every row was refused by its guard: the contract was checked in Rust just before, so
+/// those concepts were renamed or deleted since the read, and are reported as skipped.
+fn write_with_retry(conn: &mut Connection, p: queries::Params) -> Result<BTreeSet<String>> {
     let mut attempts = 0;
-    loop {
+    let r = loop {
         attempts += 1;
         match queries::VECTOR_SET_EMBEDDINGS.run(conn, p.clone()) {
-            Err(Error::Relate(relate::Error::Conflict)) if attempts < graph::MAX_ATTEMPTS => {}
-            other => return other,
+            Err(Error::Relate(relate::Error::Conflict))
+                if !conn.in_transaction() && attempts < graph::MAX_ATTEMPTS => {}
+            Err(Error::NotApplied { .. }) => return Ok(BTreeSet::new()),
+            other => break other?,
         }
-    }
+    };
+    Ok(r.rows
+        .iter()
+        .filter_map(|r| match &r[0] {
+            Value::String(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect())
 }
 
 /// The stored vector of a concept, or `None` if it has none (or no such concept).

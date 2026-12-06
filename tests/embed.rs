@@ -236,7 +236,12 @@ fn model_mismatch_is_refused_with_a_clear_error() {
             ]),
         )
     };
-    assert!(write(&mut c, "other/model", &v).unwrap().rows.is_empty());
+    assert!(matches!(
+        write(&mut c, "other/model", &v),
+        Err(Error::NotApplied {
+            query: "vector_set_embeddings"
+        })
+    ));
     assert!(
         write(&mut c, &bge.model, &v[..383]).is_err(),
         "wrong length"
@@ -260,7 +265,7 @@ fn missing_and_stale_vectors_are_backfilled() {
     let fake = HashEmbedder::new(64);
     let (db, _) = schema::open(dir.path().join("g.rl"), &config(&fake)).unwrap();
     let mut c = db.connect().unwrap();
-    // Added without an embedder (as by an older build): no vectors, but keyword search finds them.
+    // Added without an embedder (graph::add_concepts alone): no vectors, but keyword search finds them.
     graph::add_concepts(&mut c, &material(), &maths(), NOW).unwrap();
     assert!(
         embed::similar_concepts(&mut c, &fake, "fractions", 5)
@@ -456,8 +461,19 @@ fn real_model() -> FastEmbedder {
 #[test]
 #[ignore = "downloads BAAI/bge-small-en-v1.5 (about 130 MB) on first run"]
 fn real_model_embeds_on_add_persists_and_refuses_other_stores() {
+    let t = std::time::Instant::now();
     let model = real_model();
+    println!("model load: {:?}", t.elapsed());
     assert_eq!(model.contract(), &EmbeddingContract::default());
+    let texts: Vec<String> = (0..32)
+        .map(|i| format!("Concept {i}: a short description of a study topic"))
+        .collect();
+    let t = std::time::Instant::now();
+    embed::embed(&model, &texts[..1]).unwrap();
+    println!("embed 1 text: {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    embed::embed(&model, &texts).unwrap();
+    println!("embed 32 texts: {:?}", t.elapsed());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guide.rl");
     {
@@ -480,7 +496,6 @@ fn real_model_embeds_on_add_persists_and_refuses_other_stores() {
         assert_eq!(hits[0].id, "ratios", "{hits:?}");
         let hits = embed::search_concepts(&mut c, &model, "per cent", 3).unwrap();
         assert_eq!(hits[0].id, "percent", "{hits:?}");
-        println!("{hits:#?}");
     }
     // A store embedded with another model refuses the real one.
     let (db, _) = schema::open(
