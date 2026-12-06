@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use keystone::dashboard::{self, ChangeFeed, ChangeKind};
-use keystone::grade::{self, Key, NewQuestion};
+use keystone::dashboard::{self, ChangeFeed, ChangeKind, Shutdown};
+use keystone::grade::{self, Choice, Key, NewQuestion};
 use keystone::graph::{self, NewConcept};
-use keystone::schema::StoreConfig;
+use keystone::schema::{self, StoreConfig};
 use keystone::store::StoreManager;
 use serde_json::Value as Json;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 const NOW: &str = "2026-12-01T09:00:00Z";
@@ -216,16 +218,119 @@ async fn json_endpoints_read_the_named_queries() {
 #[tokio::test]
 async fn answer_keys_are_never_in_any_response() {
     let f = fixture();
-    record_answer(&f, "a1", "0.5", "2026-12-01T10:00:00Z");
+    const NUMERIC_VAL: f64 = 9876.5432;
+    const NUMERIC_TOL: f64 = 0.0019;
+    const MCQ_SECRET: &str = "opt-secret-mcq";
+    const FT_SECRET: &str = "SECRET-RUBRIC-PHRASE-99";
+
+    f.manager
+        .with_connection("ann", |conn| {
+            grade::create_question(
+                conn,
+                &NewQuestion {
+                    id: "q-mcq".into(),
+                    concept_id: "fractions".into(),
+                    prompt: "Pick the hidden option.".into(),
+                    choices: vec![
+                        Choice {
+                            id: "opt-wrong".into(),
+                            text: "Wrong".into(),
+                        },
+                        Choice {
+                            id: MCQ_SECRET.into(),
+                            text: "Secret option".into(),
+                        },
+                    ],
+                    key: Key::Mcq {
+                        choice: MCQ_SECRET.into(),
+                    },
+                },
+                NOW,
+            )?;
+            grade::create_question(
+                conn,
+                &NewQuestion {
+                    id: "q-num".into(),
+                    concept_id: "fractions".into(),
+                    prompt: "Hidden number?".into(),
+                    choices: vec![],
+                    key: Key::Numeric {
+                        value: NUMERIC_VAL,
+                        tolerance: NUMERIC_TOL,
+                    },
+                },
+                NOW,
+            )?;
+            grade::create_question(
+                conn,
+                &NewQuestion {
+                    id: "q-ft".into(),
+                    concept_id: "fractions".into(),
+                    prompt: "Explain.".into(),
+                    choices: vec![],
+                    key: Key::FreeText {
+                        rubric: FT_SECRET.into(),
+                    },
+                },
+                NOW,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut sse = open_events(&f.app, "ann").await;
+
+    // Submit non-secret answers to all four kinds (wrong/distinct verbatim values so the keys
+    // themselves never appear as student-typed text).
+    f.manager
+        .with_connection("ann", |conn| {
+            grade::submit_answer(conn, "q1", "a-short", "0.5", "2026-12-01T10:00:00Z")?;
+            grade::submit_answer(conn, "q-mcq", "a-mcq", "opt-wrong", "2026-12-01T10:01:00Z")?;
+            grade::submit_answer(conn, "q-num", "a-num", "1.0", "2026-12-01T10:02:00Z")?;
+            grade::submit_answer(
+                conn,
+                "q-ft",
+                "a-ft",
+                "my explanation",
+                "2026-12-01T10:03:00Z",
+            )?;
+            grade::grade_free_text(conn, "a-ft", true, "2026-12-01T10:04:00Z")?;
+            Ok(())
+        })
+        .unwrap();
+
+    f.feed.publish("ann", ChangeKind::Answer);
+    f.feed.publish("ann", ChangeKind::Mastery);
+    f.feed.publish("ann", ChangeKind::Graph);
+    let mut sse_frames = String::new();
+    for _ in 0..3 {
+        sse_frames.push_str(&sse.next_frame().await);
+    }
+
+    let markers = [
+        SECRET,
+        MCQ_SECRET,
+        "9876.5432",
+        "0.0019",
+        FT_SECRET,
+        "AnswerKey",
+    ];
     for uri in [
         "/api/students",
         "/api/students/ann/concepts",
         "/api/students/ann/concepts/fractions",
+        "/api/students/ann/concepts/ratios",
         "/api/students/ann/answers",
+        "/",
+        "/students/ann",
     ] {
         let (_, _, body) = get(&f.app, uri).await;
-        assert!(!body.contains(SECRET), "{uri} leaked the key");
-        assert!(!body.contains("AnswerKey"), "{uri}");
+        for m in markers {
+            assert!(!body.contains(m), "{uri} leaked {m}");
+        }
+    }
+    for m in markers {
+        assert!(!sse_frames.contains(m), "SSE stream leaked {m}");
     }
 }
 
@@ -300,23 +405,90 @@ async fn a_slow_sse_client_is_told_to_resync() {
 #[tokio::test]
 async fn foreign_hosts_are_refused_and_responses_are_hardened() {
     let f = fixture();
+
+    let check_security_headers = |headers: &axum::http::HeaderMap, is_api: bool, label: &str| {
+        assert_eq!(
+            headers[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff",
+            "{label}"
+        );
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{label}");
+        assert_eq!(headers["x-frame-options"], "DENY", "{label}");
+        assert!(
+            headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'"),
+            "{label}"
+        );
+        assert!(
+            headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "{label}"
+        );
+        if is_api {
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{label}");
+        }
+    };
+
+    for bad_host in [
+        "evil.example:7878",
+        "localhost:evil",
+        "localhost:",
+        "localhost:99999",
+        "localhost:0",
+        "[::1]:evil",
+        "[::1]:",
+        "[localhost]",
+        "",
+    ] {
+        let req = Request::get("/api/students")
+            .header(header::HOST, bad_host)
+            .body(Body::empty())
+            .unwrap();
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "host={bad_host:?}");
+        check_security_headers(res.headers(), true, bad_host);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Json = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "forbidden_host", "host={bad_host:?}");
+    }
+
+    // Missing Host on both API and page routes.
+    for uri in ["/api/students", "/"] {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "missing host {uri}");
+        check_security_headers(res.headers(), uri.starts_with("/api/"), uri);
+    }
+
+    // Duplicate Host headers.
     let req = Request::get("/api/students")
-        .header(header::HOST, "evil.example:7878")
+        .header(header::HOST, "localhost")
+        .header(header::HOST, "localhost")
         .body(Body::empty())
         .unwrap();
     let res = f.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "duplicate host");
+
+    // Accepted loopback hosts.
+    for good_host in [
+        "localhost",
+        "LOCALHOST:7878",
+        "127.0.0.1",
+        "127.0.0.1:7878",
+        "[::1]",
+        "[::1]:7878",
+    ] {
+        let req = Request::get("/api/students")
+            .header(header::HOST, good_host)
+            .body(Body::empty())
+            .unwrap();
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "host={good_host:?}");
+    }
 
     let (_, headers, _) = get(&f.app, "/api/students").await;
-    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    assert!(
-        headers[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap()
-            .contains("frame-ancestors 'none'")
-    );
-    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    check_security_headers(&headers, true, "/api/students");
 }
 
 #[tokio::test]
@@ -337,4 +509,204 @@ async fn the_page_is_served_with_a_spa_fallback() {
     assert_eq!(again, body);
     let (status, _, _) = get(&f.app, "/_app/missing.js").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn non_get_methods_are_rejected_with_json_on_api_and_page() {
+    let f = fixture();
+    for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+        for uri in [
+            "/api/students",
+            "/api/students/ann/concepts",
+            "/api/nothing-here",
+            "/",
+            "/students/ann",
+            "/_app/missing.js",
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:7878")
+                .body(Body::empty())
+                .unwrap();
+            let res = f.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}"
+            );
+            assert!(
+                res.headers().contains_key(header::ALLOW),
+                "missing Allow on {method} {uri}"
+            );
+            assert!(
+                res.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("application/json"),
+                "{method} {uri}"
+            );
+            assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let body: Json = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "method_not_allowed", "{method} {uri}");
+        }
+    }
+
+    for uri in ["/", "/api/students"] {
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7878")
+            .body(Body::empty())
+            .unwrap();
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "HEAD {uri}");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty(), "HEAD {uri} returned body");
+    }
+}
+
+#[tokio::test]
+async fn students_list_and_routes_ignore_directories_and_symlinks() {
+    let f = fixture();
+    std::fs::create_dir(f.dir.path().join("folder.rl")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.dir.path().join("ann.rl"), f.dir.path().join("link.rl"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            f.dir.path().join("nowhere.rl"),
+            f.dir.path().join("dangling.rl"),
+        )
+        .unwrap();
+    }
+
+    let (status, body) = get_json(&f.app, "/api/students").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["students"], serde_json::json!(["ann"]));
+
+    let (status, body) = get_json(&f.app, "/api/students/folder/concepts").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "not_found");
+
+    #[cfg(unix)]
+    {
+        for id in ["link", "dangling"] {
+            let (status, body) = get_json(&f.app, &format!("/api/students/{id}/concepts")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+            assert_eq!(body["code"], "not_found", "{id}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_ends_open_sse_streams_and_refuses_new_ones() {
+    let f = fixture();
+    let stop = Shutdown::new();
+    let app = dashboard::router_with_shutdown(f.manager.clone(), f.feed.clone(), stop.clone());
+    let mut sse = open_events(&app, "ann").await;
+
+    stop.trigger();
+
+    let end = tokio::time::timeout(Duration::from_secs(1), sse.0.frame())
+        .await
+        .expect("stream did not end within 1 s");
+    assert!(end.is_none(), "expected stream EOF, got {end:?}");
+
+    let (status, body) = get_json(&app, "/api/students/ann/events").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "shutting_down");
+}
+
+async fn write_all_tcp(tcp: &TcpStream, mut data: &[u8]) {
+    while !data.is_empty() {
+        tcp.writable().await.unwrap();
+        match tcp.try_write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("write failed: {e}"),
+        }
+    }
+}
+
+async fn read_tcp(tcp: &TcpStream, buf: &mut [u8]) -> usize {
+    loop {
+        tcp.readable().await.unwrap();
+        match tcp.try_read(buf) {
+            Ok(n) => return n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn serve_stops_promptly_on_shutdown_with_open_sse_stream_and_closes_stores() {
+    let f = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+
+    let server = tokio::spawn(dashboard::serve(
+        listener,
+        f.manager.clone(),
+        f.feed.clone(),
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/students/ann/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    write_all_tcp(&tcp, req.as_bytes()).await;
+
+    // Read headers + initial `: ready\n\n` comment frame.
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = read_tcp(&tcp, &mut tmp).await;
+            assert!(n > 0, "unexpected EOF before ready frame");
+            buf.extend_from_slice(&tmp[..n]);
+            if String::from_utf8_lossy(&buf).contains(": ready\n\n") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("did not receive ready frame");
+
+    assert!(f.manager.cached() >= 1);
+
+    // Trigger shutdown while the SSE stream is still open.
+    tx.send(()).unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("dashboard::serve hung with open SSE stream")
+        .expect("serve task panicked");
+    res.unwrap();
+
+    // Client stream reaches EOF promptly.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = read_tcp(&tcp, &mut tmp).await;
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client SSE TCP stream did not close");
+
+    f.manager.shutdown().unwrap();
+    assert_eq!(f.manager.cached(), 0);
+    // Reopening directly proves checkpoint & clean lock release ran.
+    let (db, _) = schema::open(f.dir.path().join("ann.rl"), &StoreConfig::default()).unwrap();
+    let mut conn = db.connect().unwrap();
+    let r = conn.query("MATCH (c:Concept) RETURN count(c)").unwrap();
+    assert_eq!(r.rows[0][0], keystone::relate::Value::Int(2));
 }

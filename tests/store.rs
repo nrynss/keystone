@@ -372,3 +372,56 @@ fn a_failed_open_leaves_no_slot() {
     assert!(m.store("broken").is_err());
     assert_eq!(m.cached(), 0);
 }
+
+#[test]
+fn students_lists_only_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 4);
+    m.store("ann").unwrap();
+    std::fs::create_dir(dir.path().join("dir.rl")).unwrap();
+    std::fs::write(dir.path().join("Bad.rl"), b"").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("ann.rl"), dir.path().join("sym.rl")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing.rl"),
+            dir.path().join("dangling.rl"),
+        )
+        .unwrap();
+    }
+    assert_eq!(m.students().unwrap(), vec!["ann"]);
+}
+
+#[test]
+fn existing_store_never_creates_or_evicts_on_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 1);
+    let ann = m.store("ann").unwrap();
+
+    assert!(m.existing_store("missing").unwrap().is_none());
+    assert!(!dir.path().join("missing.rl").exists());
+    // Must not evict ann or leave an empty slot behind.
+    assert_eq!(m.cached(), 1);
+    assert!(std::sync::Arc::ptr_eq(&ann, &m.store("ann").unwrap()));
+
+    std::fs::create_dir(dir.path().join("dir.rl")).unwrap();
+    assert!(m.existing_store("dir").unwrap().is_none());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("ann.rl"), dir.path().join("sym.rl")).unwrap();
+        assert!(m.existing_store("sym").unwrap().is_none());
+    }
+
+    // Works both when cached and when cold on disk.
+    assert!(std::sync::Arc::ptr_eq(
+        &ann,
+        &m.existing_store("ann").unwrap().unwrap()
+    ));
+    drop(ann);
+    m.shutdown().unwrap();
+
+    let m2 = manager(dir.path(), 1);
+    assert!(m2.existing_store("ann").unwrap().is_some());
+    assert!(m2.existing_store("missing").unwrap().is_none());
+}

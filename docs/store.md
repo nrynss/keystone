@@ -24,6 +24,12 @@ A missing student is created with `schema::open` and the manager's `StoreConfig`
 file is opened and the schema re-applied and version-checked (`Error::SchemaVersion` on a
 mismatch). An existing store keeps its own timezone and embedding contract.
 
+Read-only callers (such as the dashboard) use `StoreManager::existing_store` instead of `store`:
+it returns `Ok(None)` without creating a file or evicting cached stores when no regular `.rl`
+file exists (directories and symlinks are ignored, matching `StoreManager::students()`). Relate's
+`Database::open` has no open-without-create flag, so a file deleted in the microsecond between the
+lock-held `symlink_metadata` check and `Database::open` would still create a fresh empty store.
+
 ## Concurrency
 
 - A `Store` is shared by `Arc` and holds the `Database` (`Send + Sync`). Each thread calls
