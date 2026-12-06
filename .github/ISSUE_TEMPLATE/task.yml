@@ -1,0 +1,22 @@
+name: Task
+description: One task in a phase (T<phase>.<n>)
+title: "T?.? "
+body:
+  - type: textarea
+    id: build
+    attributes:
+      label: What to build
+    validations:
+      required: true
+  - type: textarea
+    id: owns
+    attributes:
+      label: Owns
+      description: Files or directories this task owns.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Checkable evidence that closes the task.
+    validations:
+      required: true
