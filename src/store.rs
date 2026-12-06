@@ -174,6 +174,26 @@ impl StoreManager {
         Ok(self.dir.join(format!("{student}.rl")))
     }
 
+    /// The ids of the students that have a `.rl` file in the data directory, sorted. Reads the
+    /// directory only: opens and creates nothing. Files whose names are not valid ids are skipped.
+    pub fn students(&self) -> Result<Vec<String>> {
+        let io = |source| Error::Io {
+            path: self.dir.display().to_string(),
+            source,
+        };
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            let name = entry.map_err(io)?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".rl"))
+                && validate_student_id(id).is_ok()
+            {
+                ids.push(id.to_string());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
     /// in-use stores cannot be evicted).
     pub fn cached(&self) -> usize {
