@@ -331,6 +331,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
                 p.insert("frontier".into(), str_list(["k"]));
                 p
             }
+            "mastery_answer_timestamp" => params([("id", s("a1"))]),
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "questions_evidence" => params([("concept_id", s("k"))]),
             "meta_check_timezone" => params([("timezone", s("UTC"))]),

@@ -19,10 +19,12 @@
 //! - `score >= MASTERED_SCORE` (8)
 //! - `distinct_questions >= MIN_DISTINCT_QUESTIONS` (2)
 //! - `distinct_days >= MIN_DISTINCT_DAYS` (3)
-//! - `spread_met`: correct answers for this concept span `> 0` seconds and either at least
-//!   `SPREAD_CAP_DAYS` (14 days = 1,209,600 s) or at least 30% of the student's elapsed time on
-//!   the subject (`at - min(Answer.answered_at)`), checked with exact `i128` rational math
-//! - `!in_cooldown`: `at >= cooldown_until` (exact 48 hours from the latest slip)
+//! - `spread_met`: correct answers for this concept (at or before the evaluation timestamp) span
+//!   `> 0` seconds and either at least `SPREAD_CAP_DAYS` (14 days = 1,209,600 s) or at least 30%
+//!   of the student's elapsed time on the subject (`eval_ts - min(Answer.answered_at)`), checked
+//!   with exact `i128` rational math
+//! - `!in_cooldown`: `eval_ts >= cooldown_until` (where effective `cooldown_until` is the max over
+//!   stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`)
 
 use std::collections::BTreeSet;
 
@@ -194,15 +196,25 @@ pub fn decide(
         });
     }
     let parsed = parse_evidence_answers(evidence)?;
-    let trigger = parsed
+    let (trigger_idx, trigger) = parsed
         .iter()
-        .find(|e| e.id == answer_id)
+        .enumerate()
+        .find(|(_, e)| e.id == answer_id)
         .ok_or_else(|| Error::BadValue {
             field: "answer_id",
             value: answer_id.to_string(),
         })?;
     let at_ts = trigger.answered_at;
     let at_str = at_ts.to_string();
+    // Evaluate all stored evidence over a consistent window up to the newest answer timestamp so
+    // an out-of-order backdated answer never yields concept_span_secs > subject_span_secs.
+    let eval_ts = parsed.iter().map(|e| e.answered_at).max().unwrap_or(at_ts);
+    // Newest-answer-wins: a backdated wrong answer never demotes Mastered/Due when a newer
+    // Keystone answer exists (breaking timestamp ties by order in `evidence`, i.e., `seq`).
+    let is_newest = !parsed.iter().enumerate().any(|(idx, e)| {
+        idx != trigger_idx
+            && (e.answered_at > at_ts || (e.answered_at == at_ts && idx > trigger_idx))
+    });
     let subject_start_ts = subject_start
         .map(|s| parse_utc_str("subject_start", s))
         .transpose()?;
@@ -216,7 +228,7 @@ pub fn decide(
     let base = compute_report(
         concept_id,
         current_status,
-        at_ts,
+        eval_ts,
         &parsed,
         prior_slips,
         subject_start_ts,
@@ -232,10 +244,12 @@ pub fn decide(
         (Status::Practising, true) if mastered_eligible => Status::Mastered,
         (Status::Practising, _) => Status::Practising,
         (Status::Mastered, true) => Status::Mastered,
-        (Status::Mastered, false) => Status::Slipped,
+        (Status::Mastered, false) if is_newest => Status::Slipped,
+        (Status::Mastered, false) => Status::Mastered,
         (Status::Due, true) if mastered_eligible => Status::Mastered,
         (Status::Due, true) => Status::Due,
-        (Status::Due, false) => Status::Slipped,
+        (Status::Due, false) if is_newest => Status::Slipped,
+        (Status::Due, false) => Status::Due,
         (Status::Slipped, true) if mastered_eligible => Status::Mastered,
         (Status::Slipped, _) => Status::Slipped,
     };
@@ -248,15 +262,16 @@ pub fn decide(
 
     if slipped_now {
         let slips = prior_slips + 1;
+        let effective_slipped_ts = max_opt(slipped_ts, Some(at_ts));
         let report = compute_report(
             concept_id,
             Status::Slipped,
-            at_ts,
+            eval_ts,
             &parsed,
             slips,
             subject_start_ts,
             history_cooldown_ts,
-            Some(at_ts),
+            effective_slipped_ts,
         )?;
         let cooldown = add_cooldown(at_ts)?.to_string();
         let reason = format!(
@@ -281,17 +296,18 @@ pub fn decide(
     }
 
     if current_status == Status::Slipped && !trigger.correct {
-        // Repeated wrong answers while slipped extend the effective 48h cooldown without writing a
-        // duplicate MasteryChange.
+        // Repeated wrong answers while slipped extend the effective 48h cooldown monotonically
+        // without writing a duplicate MasteryChange or shrinking an existing later cooldown.
+        let effective_slipped_ts = max_opt(slipped_ts, Some(at_ts));
         let report = compute_report(
             concept_id,
             Status::Slipped,
-            at_ts,
+            eval_ts,
             &parsed,
             prior_slips,
             subject_start_ts,
             history_cooldown_ts,
-            Some(at_ts),
+            effective_slipped_ts,
         )?;
         return Ok(Decision {
             report,
@@ -355,14 +371,10 @@ pub fn decide(
 
 /// Read-only gate and score report for `concept_id` evaluated at UTC timestamp `at`.
 ///
-/// Validates `at` with [`time::check_utc`] and fails with [`Error::UnknownConcept`] if the
-/// concept does not exist.
+/// Only Keystone-graded evidence with `answered_at <= at` is included. Validates `at` with
+/// [`time::check_utc`] and fails with [`Error::UnknownConcept`] if the concept does not exist.
 pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Result<LadderReport> {
-    time::check_utc("at", Some(&s(at)))?;
-    let at_ts: Timestamp = at.parse().map_err(|_| Error::BadTimestamp {
-        param: "at".into(),
-        value: at.to_string(),
-    })?;
+    let at_ts = parse_utc_str("at", at)?;
     let concept = read_concept(conn, concept_id)?;
     let evidence = read_evidence(conn, concept_id)?;
     let history = read_history(conn, concept_id)?;
@@ -380,12 +392,17 @@ pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Re
 }
 
 /// Evaluates the mastery ladder for `concept_id` after `answer_id` was recorded, updating
-/// concept timestamps and writing a `MasteryChange` (with `change_id`) if the status changed.
+/// concept timestamps monotonically and writing a `MasteryChange` (with `change_id`) if the
+/// status changed.
 ///
-/// Runs inside a single transaction (joining if `conn` already has one open, otherwise starting and
-/// committing one with rollback on error). Validates `change_id` with [`grade::check_id`]. If
-/// `answer_id` is not in Keystone-graded evidence (for instance, a model-graded free-text answer),
-/// verifies the concept exists and returns a no-op with `transition: None`.
+/// Runs inside one transaction: when `conn` has no open transaction, retries on
+/// `relate::Error::Conflict` up to [`crate::graph::MAX_ATTEMPTS`] times and rolls back on error;
+/// when `conn` already has a caller transaction open, joins it and on error rolls back the
+/// caller's whole transaction, returning [`Error::RolledBack`]. Validates `change_id` with
+/// [`grade::check_id`]. If `answer_id` is not in Keystone-graded evidence (for instance, a
+/// model-graded free-text answer or an answer to another concept), verifies the concept and answer
+/// exist and returns a no-op with `transition: None` (or [`Error::BadValue`] if the answer id does
+/// not exist).
 pub fn evaluate_after_answer(
     conn: &mut Connection,
     concept_id: &str,
@@ -394,136 +411,153 @@ pub fn evaluate_after_answer(
 ) -> Result<Evaluation> {
     grade::check_id("mastery_change", change_id)?;
     in_tx(conn, |conn| {
-        let concept = read_concept(conn, concept_id)?;
-        let evidence = read_evidence(conn, concept_id)?;
-        let Some(trigger) = evidence.iter().find(|e| e.id == answer_id) else {
-            let history = read_history(conn, concept_id)?;
-            let subject_start = read_subject_start(conn)?;
-            let at_ts = find_answer_timestamp(conn, answer_id)?
-                .or_else(|| evidence.iter().map(|e| e.answered_at).max())
-                .or(subject_start)
-                .unwrap_or_else(Timestamp::now);
-            let report = compute_report(
-                concept_id,
-                concept.status,
-                at_ts,
-                &evidence,
-                history.slips,
-                subject_start,
-                history.cooldown_until,
-                concept.slipped_at,
-            )?;
-            return Ok(Evaluation {
-                report,
-                transition: None,
-            });
-        };
+        evaluate_after_answer_in_tx(conn, concept_id, answer_id, change_id)
+    })
+}
 
-        let at_str = trigger.answered_at.to_string();
+fn evaluate_after_answer_in_tx(
+    conn: &mut Connection,
+    concept_id: &str,
+    answer_id: &str,
+    change_id: &str,
+) -> Result<Evaluation> {
+    let concept = read_concept(conn, concept_id)?;
+    let evidence = read_evidence(conn, concept_id)?;
+    let Some(trigger) = evidence.iter().find(|e| e.id == answer_id) else {
         let history = read_history(conn, concept_id)?;
         let subject_start = read_subject_start(conn)?;
-        let evidence_inputs: Vec<EvidenceAnswer> = evidence
+        let answer_ts = find_answer_timestamp(conn, answer_id)?.ok_or_else(|| Error::BadValue {
+            field: "answer_id",
+            value: format!("unknown answer `{answer_id}`"),
+        })?;
+        let eval_ts = evidence
             .iter()
-            .map(|e| EvidenceAnswer {
-                id: e.id.clone(),
-                question_id: e.question_id.clone(),
-                correct: e.correct,
-                answered_at: e.answered_at.to_string(),
-                day: e.day.clone(),
-            })
-            .collect();
-        let subject_start_str = subject_start.map(|ts| ts.to_string());
-        let history_cooldown_str = history.cooldown_until.map(|ts| ts.to_string());
-        let slipped_at_str = concept.slipped_at.map(|ts| ts.to_string());
-
-        let decision = decide(
+            .map(|e| e.answered_at)
+            .max()
+            .map_or(answer_ts, |m| m.max(answer_ts));
+        let report = compute_report(
             concept_id,
             concept.status,
-            answer_id,
-            &evidence_inputs,
+            eval_ts,
+            &evidence,
             history.slips,
-            subject_start_str.as_deref(),
-            history_cooldown_str.as_deref(),
-            slipped_at_str.as_deref(),
+            subject_start,
+            history.cooldown_until,
+            concept.slipped_at,
         )?;
+        return Ok(Evaluation {
+            report,
+            transition: None,
+        });
+    };
 
-        if decision.set_last_correct || decision.set_mastered || decision.set_slipped {
-            queries::MASTERY_TOUCH_TIMESTAMPS.run(
-                conn,
-                params([
-                    ("concept_id", s(concept_id)),
-                    ("at", s(&at_str)),
-                    ("set_last_correct", Value::Bool(decision.set_last_correct)),
-                    ("set_mastered", Value::Bool(decision.set_mastered)),
-                    ("set_slipped", Value::Bool(decision.set_slipped)),
-                ]),
-            )?;
-        }
-
-        let transition = if let Some(plan) = decision.transition {
-            let cooldown_param = match &plan.cooldown_until {
-                Some(cu) => s(cu),
-                None => Value::Null,
-            };
-            let ev_refs: Vec<&str> = plan.evidence.iter().map(String::as_str).collect();
-            let r = queries::RECORD_MASTERY_CHANGE.run(
-                conn,
-                params([
-                    ("id", s(change_id)),
-                    ("concept_id", s(concept_id)),
-                    ("to", s(plan.to.as_str())),
-                    ("at", s(&plan.at)),
-                    ("reason", s(&plan.reason)),
-                    ("evidence", str_list(ev_refs)),
-                    ("score", Value::Int(decision.report.score)),
-                    (
-                        "distinct_questions",
-                        Value::Int(decision.report.distinct_questions),
-                    ),
-                    ("distinct_days", Value::Int(decision.report.distinct_days)),
-                    ("spread_met", Value::Bool(decision.report.spread_met)),
-                    ("cooldown_until", cooldown_param),
-                ]),
-            )?;
-            let linked = int_at(&r, 0, "linked")?;
-            let expected = i64::try_from(plan.evidence.len()).unwrap_or(i64::MAX);
-            if linked != expected {
-                return Err(Error::BadValue {
-                    field: "linked",
-                    value: format!("{linked} != {expected}"),
-                });
-            }
-            Some(Transition {
-                id: change_id.to_string(),
-                from: plan.from,
-                to: plan.to,
-                at: plan.at,
-                reason: plan.reason,
-                score: decision.report.score,
-                distinct_questions: decision.report.distinct_questions,
-                distinct_days: decision.report.distinct_days,
-                spread_met: decision.report.spread_met,
-                cooldown_until: plan.cooldown_until,
-                evidence: plan.evidence,
-                linked,
-            })
-        } else {
-            None
-        };
-
-        Ok(Evaluation {
-            report: decision.report,
-            transition,
+    let at_str = trigger.answered_at.to_string();
+    let history = read_history(conn, concept_id)?;
+    let subject_start = read_subject_start(conn)?;
+    let evidence_inputs: Vec<EvidenceAnswer> = evidence
+        .iter()
+        .map(|e| EvidenceAnswer {
+            id: e.id.clone(),
+            question_id: e.question_id.clone(),
+            correct: e.correct,
+            answered_at: e.answered_at.to_string(),
+            day: e.day.clone(),
         })
+        .collect();
+    let subject_start_str = subject_start.map(|ts| ts.to_string());
+    let history_cooldown_str = history.cooldown_until.map(|ts| ts.to_string());
+    let slipped_at_str = concept.slipped_at.map(|ts| ts.to_string());
+
+    let decision = decide(
+        concept_id,
+        concept.status,
+        answer_id,
+        &evidence_inputs,
+        history.slips,
+        subject_start_str.as_deref(),
+        history_cooldown_str.as_deref(),
+        slipped_at_str.as_deref(),
+    )?;
+
+    if decision.set_last_correct || decision.set_mastered || decision.set_slipped {
+        queries::MASTERY_TOUCH_TIMESTAMPS.run(
+            conn,
+            params([
+                ("concept_id", s(concept_id)),
+                ("at", s(&at_str)),
+                ("set_last_correct", Value::Bool(decision.set_last_correct)),
+                ("set_mastered", Value::Bool(decision.set_mastered)),
+                ("set_slipped", Value::Bool(decision.set_slipped)),
+            ]),
+        )?;
+    }
+
+    let transition = if let Some(plan) = decision.transition {
+        let cooldown_param = match &plan.cooldown_until {
+            Some(cu) => s(cu),
+            None => Value::Null,
+        };
+        let ev_refs: Vec<&str> = plan.evidence.iter().map(String::as_str).collect();
+        let r = queries::RECORD_MASTERY_CHANGE.run(
+            conn,
+            params([
+                ("id", s(change_id)),
+                ("concept_id", s(concept_id)),
+                ("to", s(plan.to.as_str())),
+                ("at", s(&plan.at)),
+                ("reason", s(&plan.reason)),
+                ("evidence", str_list(ev_refs)),
+                ("score", Value::Int(decision.report.score)),
+                (
+                    "distinct_questions",
+                    Value::Int(decision.report.distinct_questions),
+                ),
+                ("distinct_days", Value::Int(decision.report.distinct_days)),
+                ("spread_met", Value::Bool(decision.report.spread_met)),
+                ("cooldown_until", cooldown_param),
+            ]),
+        )?;
+        let linked = int_at(&r, 0, "linked")?;
+        let expected = i64::try_from(plan.evidence.len()).unwrap_or(i64::MAX);
+        if linked != expected {
+            return Err(Error::BadValue {
+                field: "linked",
+                value: format!("{linked} != {expected}"),
+            });
+        }
+        Some(Transition {
+            id: change_id.to_string(),
+            from: plan.from,
+            to: plan.to,
+            at: plan.at,
+            reason: plan.reason,
+            score: decision.report.score,
+            distinct_questions: decision.report.distinct_questions,
+            distinct_days: decision.report.distinct_days,
+            spread_met: decision.report.spread_met,
+            cooldown_until: plan.cooldown_until,
+            evidence: plan.evidence,
+            linked,
+        })
+    } else {
+        None
+    };
+
+    Ok(Evaluation {
+        report: decision.report,
+        transition,
     })
 }
 
 /// Atomically submits an answer ([`grade::submit_answer`]) and evaluates the mastery ladder
 /// ([`evaluate_after_answer`]) in a single transaction.
 ///
-/// Joins an already open transaction on `conn`, or begins one and commits (rolling back on any
-/// error). Validates `change_id` before writing anything. Free-text (`Grader::Model`) answers are
-/// recorded with `evaluation: None`.
+/// With no transaction open on `conn`, begins one, retries on `relate::Error::Conflict` up to
+/// [`crate::graph::MAX_ATTEMPTS`] times, and rolls back on any error (never returning a key on
+/// rollback). Inside a caller's transaction, joins it (`Ok` returns the key before the caller
+/// commits, so the caller must not show it until commit succeeds) and on error rolls back the
+/// caller's whole transaction, returning [`Error::RolledBack`]. Validates `change_id` before
+/// writing anything. Free-text (`Grader::Model`) answers are recorded with `evaluation: None`.
 pub fn submit_and_evaluate(
     conn: &mut Connection,
     question_id: &str,
@@ -539,7 +573,7 @@ pub fn submit_and_evaluate(
             Grader::Model => None,
             Grader::Keystone => {
                 let q = grade::get_question(conn, question_id)?;
-                Some(evaluate_after_answer(
+                Some(evaluate_after_answer_in_tx(
                     conn,
                     &q.concept_id,
                     &submitted.id,
@@ -574,29 +608,42 @@ struct HistorySummary {
     cooldown_until: Option<Timestamp>,
 }
 
-fn in_tx<T>(conn: &mut Connection, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+fn in_tx<T>(conn: &mut Connection, mut f: impl FnMut(&mut Connection) -> Result<T>) -> Result<T> {
     if conn.in_transaction() {
-        return f(conn);
-    }
-    conn.begin()?;
-    match f(conn).and_then(|v| Ok(conn.commit().map(|_| v)?)) {
-        Ok(v) => Ok(v),
-        Err(e) => {
+        return f(conn).map_err(|cause| {
+            // The caller's transaction holds any partial writes: roll all of it back.
             if conn.in_transaction() {
                 let _ = conn.rollback();
             }
-            Err(e)
+            Error::RolledBack {
+                cause: Box::new(cause),
+            }
+        });
+    }
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        conn.begin()?;
+        let result = f(conn).and_then(|v| Ok(conn.commit().map(|_| v)?));
+        match result {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if conn.in_transaction() {
+                    let _ = conn.rollback();
+                }
+                if matches!(e, Error::Relate(relate::Error::Conflict))
+                    && attempts < crate::graph::MAX_ATTEMPTS
+                {
+                    continue;
+                }
+                return Err(e);
+            }
         }
     }
 }
 
 fn parse_utc_str(field: &'static str, value: &str) -> Result<Timestamp> {
-    if !value.ends_with('Z') {
-        return Err(Error::BadTimestamp {
-            param: field.into(),
-            value: format!("`{value}`"),
-        });
-    }
+    time::check_utc(field, Some(&s(value)))?;
     value.parse::<Timestamp>().map_err(|_| Error::BadTimestamp {
         param: field.into(),
         value: format!("`{value}`"),
@@ -651,7 +698,7 @@ fn compute_report(
     let mut max_correct_ts: Option<Timestamp> = None;
 
     for e in evidence {
-        if !e.correct {
+        if !e.correct || e.answered_at > at_ts {
             continue;
         }
         distinct_questions.insert(e.question_id.as_str());
@@ -754,13 +801,11 @@ fn read_subject_start(conn: &mut Connection) -> Result<Option<Timestamp>> {
 }
 
 fn find_answer_timestamp(conn: &mut Connection, answer_id: &str) -> Result<Option<Timestamp>> {
-    let r = queries::LIST_ANSWERS.run(conn, Default::default())?;
-    for row in 0..r.rows.len() {
-        if string_at(&r, row, "id")? == answer_id {
-            return ts_at(&r, row, "answered_at").map(Some);
-        }
+    let r = queries::MASTERY_ANSWER_TIMESTAMP.run(conn, params([("id", s(answer_id))]))?;
+    if r.rows.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    ts_at(&r, 0, "answered_at").map(Some)
 }
 
 fn col<'a>(r: &'a QueryResult, row: usize, name: &'static str) -> Result<&'a Value> {

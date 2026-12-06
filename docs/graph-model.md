@@ -155,7 +155,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
   grading); `record_mastery_change` refuses an unknown concept, a `$to` that is not one of
   the six statuses, and null time or ladder fields, and it returns `linked`, the number of
   evidence answers linked (only Keystone-graded answers to a question testing that concept); `mastery_touch_timestamps`
-  refuses an unknown concept and null parameters; `update_concept`
+  refuses an unknown concept, null parameters and non-boolean flags, and updates each timestamp monotonically (never backward); `update_concept`
   refuses an unknown id and null fields; `create_requires` refuses missing concepts, self-loops and
   cycles; `delete_requires` returns no row when the edge is not there; `set_dependents` returns
   how many concepts it updated and `graph` refuses (and rolls back) unless that is all of them;
@@ -272,16 +272,17 @@ key is fixed when it is created; no query changes a key.
   - `score >= 8` (`MASTERED_SCORE`).
   - `distinct_questions >= 2` (`MIN_DISTINCT_QUESTIONS`).
   - `distinct_days >= 3` (`MIN_DISTINCT_DAYS`).
-  - `spread_met`: correct Keystone-graded answers span `concept_span_secs > 0` seconds and either `concept_span_secs >= 14 * 86_400` (`SPREAD_CAP_DAYS`) or `concept_span_secs * 10 >= subject_span_secs * 3` in exact `i128` rational arithmetic, where `subject_span_secs` is measured from `mastery_subject_start` (`min(Answer.answered_at)` across the store) to the evaluation timestamp `at`.
-  - `!in_cooldown`: `at >= cooldown_until`, where effective `cooldown_until` is `max(latest non-null MasteryChange.cooldown_until, Concept.slipped_at + 48 hours)`.
+  - `spread_met`: correct Keystone-graded answers (with `answered_at <= eval_ts`) span `concept_span_secs > 0` seconds and either `concept_span_secs >= 14 * 86_400` (`SPREAD_CAP_DAYS`) or `concept_span_secs * 10 >= subject_span_secs * 3` in exact `i128` rational arithmetic, where `subject_span_secs` is measured from `mastery_subject_start` (`min(Answer.answered_at)` across the store) to `eval_ts` (`at` for `evaluate_concept`, or `max(trigger.answered_at, max(evidence.answered_at))` when evaluating after an answer so backdated answers evaluate consistently against all stored evidence).
+  - `!in_cooldown`: `eval_ts >= cooldown_until`, where effective `cooldown_until` is `max(max(non-null MasteryChange.cooldown_until), Concept.slipped_at + 48 hours)` (the exact max over all stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`).
 - **Transitions and timestamps.**
   - `not_started`: correct -> `seen`; wrong -> stays `not_started`.
   - `seen`: correct with `score >= 3` (`PRACTISING_SCORE`) -> `practising`; otherwise stays `seen`.
   - `practising`: correct with `score >= 8`, `gates_met`, and `!in_cooldown` -> `mastered`; otherwise stays `practising`.
-  - `mastered`: correct -> stays `mastered` (updates `last_correct_at`, no `MasteryChange`); wrong -> `slipped` (`cooldown_until = answered_at + 48h`, sets `slipped_at`, links `[trigger_answer_id]`).
-  - `due`: correct with `score >= 8`, `gates_met`, and `!in_cooldown` -> `mastered` (sets `last_correct_at` and `mastered_at`); wrong -> `slipped` (same as `mastered` -> `slipped`).
-  - `slipped`: correct -> updates `last_correct_at`, and if `score >= 8`, `gates_met`, and `!in_cooldown` moves to `mastered` (`cooldown_until: null`, sets `mastered_at`); wrong -> stays `slipped` (no `MasteryChange`), updates `slipped_at = answered_at` to extend the effective 48h cooldown.
-  - Promotions (`-> seen`, `-> practising`, `-> mastered`) link all correct Keystone-graded answer ids for the concept as `:EVIDENCE`; slips (`-> slipped`) link `[trigger_answer_id]`. `mastery_touch_timestamps` updates `Concept.last_correct_at`, `mastered_at`, and `slipped_at` inside the same transaction as `record_mastery_change`.
+  - `mastered`: correct -> stays `mastered` (updates `last_correct_at`, no `MasteryChange`); wrong -> `slipped` **only when it is the newest Keystone answer on the concept** (by `(answered_at, seq)`) (`cooldown_until = answered_at + 48h`, sets `slipped_at`, links `[trigger_answer_id]`); an older backdated wrong answer leaves `mastered` intact.
+  - `due`: correct with `score >= 8`, `gates_met`, and `!in_cooldown` -> `mastered` (sets `last_correct_at` and `mastered_at`); wrong -> `slipped` under the same newest-answer-wins rule as `mastered` -> `slipped`.
+  - `slipped`: correct -> updates `last_correct_at`, and if `score >= 8`, `gates_met`, and `!in_cooldown` moves to `mastered` (`cooldown_until: null`, sets `mastered_at`); wrong -> stays `slipped` (no `MasteryChange`), updates `slipped_at` monotonically (never shrinking `slipped_at` or `cooldown_until` on an older wrong answer).
+  - Promotions (`-> seen`, `-> practising`, `-> mastered`) link all correct Keystone-graded answer ids for the concept as `:EVIDENCE`; slips (`-> slipped`) link `[trigger_answer_id]`. `mastery_touch_timestamps` updates `Concept.last_correct_at`, `mastered_at`, and `slipped_at` monotonically (never moving a stored timestamp backward) inside the same transaction as `record_mastery_change`. Non-evidence answers look up `Answer.answered_at` via `mastery_answer_timestamp` (`Error::BadValue` if unknown) and return `transition: None`.
+- **Transactions and key visibility.** With no transaction open (`!conn.in_transaction()`), `evaluate_after_answer` and `submit_and_evaluate` run in their own transaction, retry up to `graph::MAX_ATTEMPTS` (5) times on `relate::Error::Conflict`, and roll back on error (`submit_and_evaluate` never returns a key if rolled back). Inside a caller's transaction (`conn.in_transaction()`), they join that transaction (`submit_and_evaluate` returns `SubmittedWithMastery` with the key before the caller commits, matching `grade::submit_answer`, so the caller must not show the key until its commit succeeds) and any failure rolls back the caller's entire transaction, returning `Error::RolledBack`.
 
 | Call | Does |
 |---|---|

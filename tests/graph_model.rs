@@ -647,6 +647,8 @@ fn check_reads(r: &mut Runner) {
 
     let res = r.run(MASTERY_SUBJECT_START, Params::new());
     assert!(format!("{:?}", col(&res, 0, "first_answered_at")).contains("2026-12-01T10:00:00"));
+    let res = r.run(MASTERY_ANSWER_TIMESTAMP, params([("id", s("a1"))]));
+    assert!(format!("{:?}", col(&res, 0, "answered_at")).contains("2026-12-01T10:00:00"));
 
     let res = r.run(READ_CONCEPT, params([("id", s("division"))]));
     assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));

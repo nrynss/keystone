@@ -15,7 +15,7 @@ const NOW: &str = "2026-12-01T00:00:00Z";
 
 struct Store {
     _dir: tempfile::TempDir,
-    _db: Database,
+    db: Database,
     conn: Connection,
 }
 
@@ -36,7 +36,7 @@ fn store_with_tz(timezone: &str) -> Store {
     graph::add_concepts(&mut conn, &[], &[concept("k"), concept("other")], NOW).unwrap();
     Store {
         _dir: dir,
-        _db: db,
+        db,
         conn,
     }
 }
@@ -281,7 +281,7 @@ fn table_driven_gates_score_bands_and_transitions() {
             false,
         ),
         (
-            "seen correct score 3 promotes to practising (capped at +1 even if gates met)",
+            "seen correct score 8 with gates met caps at practising (+1 rung)",
             Status::Seen,
             "a5",
             vec![
@@ -298,6 +298,82 @@ fn table_driven_gates_score_bands_and_transitions() {
             true,
             8,
             true,
+            true,
+            false,
+        ),
+        (
+            "seen blocked from practising at score 1 (2 days, 1 question, 1 prior slip)",
+            Status::Seen,
+            "a2",
+            vec![
+                ev("a1", "q1", true, day1, "2026-12-01"),
+                ev("a2", "q1", true, day2, "2026-12-02"),
+            ],
+            1,
+            Some(day1),
+            None,
+            None,
+            Status::Seen,
+            false,
+            1, // 2*1 + 1*2 - 1*3 = 1
+            false,
+            true,
+            false,
+        ),
+        (
+            "seen blocked from practising at score 2 (1 day, 2 questions, 1 prior slip)",
+            Status::Seen,
+            "a2",
+            vec![
+                ev("a1", "q1", true, day1, "2026-12-01"),
+                ev("a2", "q2", true, "2026-12-01T10:00:00Z", "2026-12-01"),
+            ],
+            1,
+            Some(day1),
+            None,
+            None,
+            Status::Seen,
+            false,
+            2, // 1*1 + 2*2 - 1*3 = 2
+            false,
+            true,
+            false,
+        ),
+        (
+            "seen correct score 3 (1 day, 1 question, 0 slips) promotes to practising",
+            Status::Seen,
+            "a2",
+            vec![
+                ev("a1", "q1", true, day1, "2026-12-01"),
+                ev("a2", "q1", true, "2026-12-01T10:00:00Z", "2026-12-01"),
+            ],
+            0,
+            Some(day1),
+            None,
+            None,
+            Status::Practising,
+            true,
+            3, // 1*1 + 1*2 = 3
+            false,
+            true,
+            false,
+        ),
+        (
+            "seen correct score 3 (2 days, 2 questions, 1 prior slip) promotes to practising",
+            Status::Seen,
+            "a2",
+            vec![
+                ev("a1", "q1", true, day1, "2026-12-01"),
+                ev("a2", "q2", true, day2, "2026-12-02"),
+            ],
+            1,
+            Some(day1),
+            None,
+            None,
+            Status::Practising,
+            true,
+            3, // 2*1 + 2*2 - 1*3 = 3
+            false,
             true,
             false,
         ),
@@ -381,7 +457,7 @@ fn table_driven_gates_score_bands_and_transitions() {
             false,
         ),
         (
-            "practising score 8 (3 days, 2 questions? wait 3 days+3q=9) blocked by spread_met when subject started much earlier",
+            "practising score 9 (3 days, 3 questions) blocked by spread_met when subject started much earlier",
             Status::Practising,
             "a3",
             vec![
@@ -523,6 +599,53 @@ fn table_driven_gates_score_bands_and_transitions() {
             Some(day1),
             Some("2026-12-06T09:00:00Z"),
             Some("2026-12-04T09:00:00Z"),
+            Status::Mastered,
+            true,
+            8,
+            true,
+            true,
+            false,
+        ),
+        (
+            "slipped after cooldown with gates met and score 7 stays slipped",
+            Status::Slipped,
+            "a6",
+            vec![
+                ev("a1", "q1", true, "2026-12-01T09:00:00Z", "2026-12-01"),
+                ev("a2", "q2", true, "2026-12-02T09:00:00Z", "2026-12-02"),
+                ev("a3", "q1", true, "2026-12-03T09:00:00Z", "2026-12-03"),
+                ev("a4", "q2", true, "2026-12-04T09:00:00Z", "2026-12-04"),
+                ev("a5", "q1", true, "2026-12-05T09:00:00Z", "2026-12-05"),
+                ev("a6", "q2", true, "2026-12-06T09:00:00Z", "2026-12-06"),
+            ],
+            1, // 6 days + 2 questions*2 - 1*3 = 7
+            Some(day1),
+            Some("2026-12-05T09:00:00Z"),
+            Some("2026-12-03T09:00:00Z"),
+            Status::Slipped,
+            false,
+            7,
+            true,
+            true,
+            false,
+        ),
+        (
+            "slipped after cooldown with gates met and score 8 promotes to mastered",
+            Status::Slipped,
+            "a7",
+            vec![
+                ev("a1", "q1", true, "2026-12-01T09:00:00Z", "2026-12-01"),
+                ev("a2", "q2", true, "2026-12-02T09:00:00Z", "2026-12-02"),
+                ev("a3", "q1", true, "2026-12-03T09:00:00Z", "2026-12-03"),
+                ev("a4", "q2", true, "2026-12-04T09:00:00Z", "2026-12-04"),
+                ev("a5", "q1", true, "2026-12-05T09:00:00Z", "2026-12-05"),
+                ev("a6", "q2", true, "2026-12-06T09:00:00Z", "2026-12-06"),
+                ev("a7", "q1", true, "2026-12-07T09:00:00Z", "2026-12-07"),
+            ],
+            1, // 7 days + 2 questions*2 - 1*3 = 8
+            Some(day1),
+            Some("2026-12-05T09:00:00Z"),
+            Some("2026-12-03T09:00:00Z"),
             Status::Mastered,
             true,
             8,
@@ -712,6 +835,9 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     assert_eq!(w1.submitted.correct, Some(false));
     let ev0 = w1.evaluation.unwrap();
     assert_eq!(ev0.report.status, Status::NotStarted);
+    assert_eq!(ev0.report.distinct_questions, 0);
+    assert_eq!(ev0.report.distinct_days, 0);
+    assert_eq!(ev0.report.concept_span_secs, 0);
     assert!(ev0.transition.is_none());
     assert_eq!(concept_timestamps(&mut st.conn, "k"), (None, None, None));
 
@@ -720,6 +846,9 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     let e1 = s1.evaluation.unwrap();
     assert_eq!(e1.report.status, Status::Seen);
     assert_eq!(e1.report.score, 3);
+    assert_eq!(e1.report.distinct_questions, 1);
+    assert_eq!(e1.report.distinct_days, 1);
+    assert_eq!(e1.report.concept_span_secs, 0);
     let t1 = e1.transition.unwrap();
     assert_eq!(t1.from, Status::NotStarted);
     assert_eq!(t1.to, Status::Seen);
@@ -731,9 +860,13 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
         (Some("2026-12-01T09:00:00Z".into()), None, None)
     );
 
-    // Wrong answer on Seen: stays Seen, last_correct_at preserved.
+    // Wrong answer on Seen: stays Seen, last_correct_at preserved, metrics unchanged.
     let w2 = submit_wrong(&mut st.conn, "q1", "a1w", "2026-12-01T10:00:00Z", "m1w");
-    assert!(w2.evaluation.unwrap().transition.is_none());
+    let ev_w2 = w2.evaluation.unwrap();
+    assert!(ev_w2.transition.is_none());
+    assert_eq!(ev_w2.report.distinct_questions, 1);
+    assert_eq!(ev_w2.report.distinct_days, 1);
+    assert_eq!(ev_w2.report.concept_span_secs, 0);
     assert_eq!(
         concept_timestamps(&mut st.conn, "k"),
         (Some("2026-12-01T09:00:00Z".into()), None, None)
@@ -744,6 +877,9 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     let e2 = s2.evaluation.unwrap();
     assert_eq!(e2.report.status, Status::Practising);
     assert_eq!(e2.report.score, 4); // 2 days + 1 q*2 = 4
+    assert_eq!(e2.report.distinct_questions, 1);
+    assert_eq!(e2.report.distinct_days, 2);
+    assert_eq!(e2.report.concept_span_secs, 86_400);
     let t2 = e2.transition.unwrap();
     assert_eq!(t2.from, Status::Seen);
     assert_eq!(t2.to, Status::Practising);
@@ -754,9 +890,23 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
         (Some("2026-12-02T09:00:00Z".into()), None, None)
     );
 
-    // Wrong answer on Practising: stays Practising, no slip, timestamps untouched.
+    // Wrong answers on Practising (including on a NEW question q3 and LATER day Dec 3):
+    // must NOT increase distinct_questions, distinct_days, or concept_span_secs!
     let w3 = submit_wrong(&mut st.conn, "q2", "a2w", "2026-12-02T11:00:00Z", "m2w");
-    assert_eq!(w3.evaluation.unwrap().report.status, Status::Practising);
+    let ev_w3 = w3.evaluation.unwrap();
+    assert_eq!(ev_w3.report.status, Status::Practising);
+    assert_eq!(ev_w3.report.distinct_questions, 1);
+    assert_eq!(ev_w3.report.distinct_days, 2);
+    assert_eq!(ev_w3.report.concept_span_secs, 86_400);
+    assert_eq!(ev_w3.report.score, 4);
+    let w3_new_day = submit_wrong(&mut st.conn, "q3", "a3w", "2026-12-03T08:00:00Z", "m3w");
+    let ev_w3_new = w3_new_day.evaluation.unwrap();
+    assert_eq!(ev_w3_new.report.status, Status::Practising);
+    assert!(ev_w3_new.transition.is_none());
+    assert_eq!(ev_w3_new.report.distinct_questions, 1);
+    assert_eq!(ev_w3_new.report.distinct_days, 2);
+    assert_eq!(ev_w3_new.report.concept_span_secs, 86_400);
+    assert_eq!(ev_w3_new.report.score, 4);
     assert_eq!(
         concept_timestamps(&mut st.conn, "k"),
         (Some("2026-12-02T09:00:00Z".into()), None, None)
@@ -1156,7 +1306,7 @@ fn ladder_state_persists_across_reopen_and_works_read_only() {
         assert_eq!(rep, expected_report);
     }
 
-    // Reopen read-write: history, timestamps, and subsequent slip work.
+    // Reopen read-write: history, timestamps, subsequent slip, and extended cooldown work.
     {
         let (db, _) = schema::open(&path, &config).unwrap();
         let mut conn = db.connect().unwrap();
@@ -1168,10 +1318,80 @@ fn ladder_state_persists_across_reopen_and_works_read_only() {
                 None
             )
         );
-        let slip = submit_wrong(&mut conn, "q1", "a4", "2026-12-04T09:00:00Z", "m4");
+        let slip = submit_wrong(&mut conn, "q1", "a4", "2026-12-04T10:00:00Z", "m4");
         let ev = slip.evaluation.unwrap();
         assert_eq!(ev.report.status, Status::Slipped);
         assert_eq!(ev.report.slips, 1);
+        assert_eq!(
+            ev.report.cooldown_until.as_deref(),
+            Some("2026-12-06T10:00:00Z")
+        );
+
+        // Extend cooldown while Slipped via another wrong answer (updates slipped_at without
+        // writing a second MasteryChange).
+        let ext = submit_wrong(&mut conn, "q2", "a5", "2026-12-05T12:00:00Z", "m5");
+        let ev_ext = ext.evaluation.unwrap();
+        assert_eq!(ev_ext.report.status, Status::Slipped);
+        assert_eq!(ev_ext.report.slips, 1);
+        assert!(ev_ext.transition.is_none());
+        assert_eq!(
+            ev_ext.report.cooldown_until.as_deref(),
+            Some("2026-12-07T12:00:00Z")
+        );
+    }
+
+    // Reopen read-only again: extended slipped_at cooldown persists across close/reopen.
+    {
+        let (db, _) = schema::open_read_only(&path).unwrap();
+        let mut conn = db.connect().unwrap();
+        let rep_blocked =
+            mastery::evaluate_concept(&mut conn, "k", "2026-12-07T11:59:59Z").unwrap();
+        assert_eq!(rep_blocked.status, Status::Slipped);
+        assert_eq!(rep_blocked.slips, 1);
+        assert_eq!(
+            rep_blocked.cooldown_until.as_deref(),
+            Some("2026-12-07T12:00:00Z")
+        );
+        assert!(rep_blocked.in_cooldown);
+
+        let rep_ready = mastery::evaluate_concept(&mut conn, "k", "2026-12-07T12:00:00Z").unwrap();
+        assert!(!rep_ready.in_cooldown);
+    }
+
+    // Reopen read-write after extended slip: cooldown blocks before 48h and recovers at exact 48h.
+    {
+        let (db, _) = schema::open(&path, &config).unwrap();
+        let mut conn = db.connect().unwrap();
+        assert_eq!(
+            concept_timestamps(&mut conn, "k"),
+            (
+                Some("2026-12-03T09:00:00Z".into()),
+                Some("2026-12-03T09:00:00Z".into()),
+                Some("2026-12-05T12:00:00Z".into()),
+            )
+        );
+        // After initial slip's 48h (Dec 6 10:00Z), before extended slipped_at + 48h (Dec 7 12:00Z).
+        let c1 = submit_ok(&mut conn, "q1", "a6", "2026-12-06T12:00:00Z", "m6");
+        let e1 = c1.evaluation.unwrap();
+        assert_eq!(e1.report.status, Status::Slipped);
+        assert!(e1.report.in_cooldown);
+        assert_eq!(e1.report.score, 7);
+
+        // At 47h59m59s after extended slip, score is already 8 and gates met, but cooldown blocks!
+        let c2 = submit_ok(&mut conn, "q2", "a7", "2026-12-07T11:59:59Z", "m7");
+        let e2 = c2.evaluation.unwrap();
+        assert_eq!(e2.report.status, Status::Slipped);
+        assert_eq!(e2.report.score, 8);
+        assert!(e2.report.gates_met);
+        assert!(e2.report.in_cooldown);
+        assert!(e2.transition.is_none());
+
+        // At exact 48h00m00s post-reopen, recovers to Mastered!
+        let c3 = submit_ok(&mut conn, "q3", "a8", "2026-12-07T12:00:00Z", "m8");
+        let e3 = c3.evaluation.unwrap();
+        assert_eq!(e3.report.status, Status::Mastered);
+        assert!(!e3.report.in_cooldown);
+        assert!(e3.transition.is_some());
     }
 }
 
@@ -1251,7 +1471,127 @@ fn transactions_roll_back_on_error_and_join_caller_transactions() {
         (Some("2026-12-02T09:00:00Z".into()), None, None)
     );
 
-    // 4. Validation errors write nothing.
+    // Also verify submit_and_evaluate inside a caller's transaction returns the key pre-commit,
+    // stays in the caller's transaction, and rolls back if the caller rolls back.
+    add_questions(&mut st.conn, "other", &["qo1"]);
+    st.conn.begin().unwrap();
+    let pre_commit = mastery::submit_and_evaluate(
+        &mut st.conn,
+        "qo1",
+        "ao-pre",
+        "17",
+        "2026-12-03T09:00:00Z",
+        "mo-pre",
+    )
+    .unwrap();
+    assert_eq!(
+        pre_commit.submitted.key,
+        Key::Numeric {
+            value: 17.0,
+            tolerance: 0.0
+        }
+    );
+    assert!(st.conn.in_transaction());
+    st.conn.rollback().unwrap();
+    assert_eq!(count(&mut st.conn, "MATCH (a:Answer) RETURN count(a)"), 2);
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:MasteryChange) RETURN count(m)"),
+        2
+    );
+
+    // 4. Joined transaction failure: a failure inside the caller's transaction rolls back the
+    //    caller's ENTIRE transaction (prior writes, Answer, Meta.seq, Concept timestamps) and
+    //    returns Error::RolledBack with conn.in_transaction() == false.
+    let seq_before_joined_fail = count(&mut st.conn, "MATCH (m:Meta) RETURN m.seq");
+    st.conn.begin().unwrap();
+    queries::CREATE_MATERIAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("id", s("prior-mat")),
+                ("title", s("Prior")),
+                ("source", s("s")),
+                ("now", s(NOW)),
+            ]),
+        )
+        .unwrap();
+    let err = mastery::submit_and_evaluate(
+        &mut st.conn,
+        "qo1",
+        "ao-fail",
+        "17",
+        "2026-12-03T09:00:00Z",
+        "m1", // duplicate MasteryChange id triggers failure after Answer + timestamp writes
+    )
+    .unwrap_err();
+    match &err {
+        Error::RolledBack { cause } => {
+            assert!(matches!(&**cause, Error::Relate(_)), "{cause:?}");
+        }
+        other => panic!("expected Error::RolledBack, got {other:?}"),
+    }
+    assert!(err.to_string().contains("rolled back"), "{err}");
+    assert!(!st.conn.in_transaction());
+    assert_eq!(
+        count(
+            &mut st.conn,
+            "MATCH (m:Material {id: 'prior-mat'}) RETURN count(m)"
+        ),
+        0
+    );
+    assert_eq!(count(&mut st.conn, "MATCH (a:Answer) RETURN count(a)"), 2);
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:MasteryChange) RETURN count(m)"),
+        2
+    );
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:Meta) RETURN m.seq"),
+        seq_before_joined_fail
+    );
+    assert_eq!(
+        concept_timestamps(&mut st.conn, "other"),
+        (None, None, None)
+    );
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "other", NOW)
+            .unwrap()
+            .status,
+        Status::NotStarted
+    );
+
+    // Same joined-transaction rollback when evaluate_after_answer itself fails.
+    st.conn.begin().unwrap();
+    queries::CREATE_MATERIAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("id", s("prior-mat-2")),
+                ("title", s("Prior 2")),
+                ("source", s("s")),
+                ("now", s(NOW)),
+            ]),
+        )
+        .unwrap();
+    let err = mastery::evaluate_after_answer(&mut st.conn, "missing", "a1", "m99").unwrap_err();
+    match &err {
+        Error::RolledBack { cause } => {
+            assert!(
+                matches!(&**cause, Error::UnknownConcept(c) if c == "missing"),
+                "{cause:?}"
+            );
+        }
+        other => panic!("expected Error::RolledBack, got {other:?}"),
+    }
+    assert!(!st.conn.in_transaction());
+    assert_eq!(
+        count(
+            &mut st.conn,
+            "MATCH (m:Material {id: 'prior-mat-2'}) RETURN count(m)"
+        ),
+        0
+    );
+
+    // 5. Validation errors write nothing.
     assert!(matches!(
         mastery::submit_and_evaluate(&mut st.conn, "q1", "a3", "17", NOW, "BAD_ID"),
         Err(Error::BadId {
@@ -1268,34 +1608,105 @@ fn transactions_roll_back_on_error_and_join_caller_transactions() {
         Err(Error::BadTimestamp { param, .. }) if param == "at"
     ));
     assert!(matches!(
-        mastery::evaluate_after_answer(&mut st.conn, "missing", "a1", "m99"),
+        mastery::evaluate_after_answer(&mut st.conn, "missing", "unknown-ans", "m99"),
         Err(Error::UnknownConcept(c)) if c == "missing"
+    ));
+    assert!(matches!(
+        mastery::evaluate_after_answer(&mut st.conn, "k", "unknown-ans", "m99"),
+        Err(Error::BadValue {
+            field: "answer_id",
+            ..
+        })
     ));
     assert_eq!(count(&mut st.conn, "MATCH (a:Answer) RETURN count(a)"), 2);
 }
 
 #[test]
+fn concurrent_submit_and_evaluate_retries_conflicts() {
+    let st = store();
+    let mut c_setup = st.db.connect().unwrap();
+    add_questions(&mut c_setup, "k", &["q1", "q2"]);
+    drop(c_setup);
+
+    let barrier = std::sync::Barrier::new(2);
+    let results: Vec<Result<Vec<Status>, Error>> = std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| {
+            let mut conn = st.db.connect().unwrap();
+            let mut out = Vec::new();
+            for i in 0..10 {
+                barrier.wait();
+                let ts = format!("2026-12-{:02}T09:00:00Z", i + 1);
+                let r = mastery::submit_and_evaluate(
+                    &mut conn,
+                    "q1",
+                    &format!("t1-a{i}"),
+                    "17",
+                    &ts,
+                    &format!("t1-m{i}"),
+                )?;
+                out.push(r.evaluation.unwrap().report.status);
+            }
+            Ok(out)
+        });
+        let h2 = sc.spawn(|| {
+            let mut conn = st.db.connect().unwrap();
+            let mut out = Vec::new();
+            for i in 0..10 {
+                barrier.wait();
+                let ts = format!("2026-12-{:02}T10:00:00Z", i + 1);
+                let r = mastery::submit_and_evaluate(
+                    &mut conn,
+                    "q2",
+                    &format!("t2-a{i}"),
+                    "17",
+                    &ts,
+                    &format!("t2-m{i}"),
+                )?;
+                out.push(r.evaluation.unwrap().report.status);
+            }
+            Ok(out)
+        });
+        vec![h1.join().unwrap(), h2.join().unwrap()]
+    });
+    for r in results {
+        assert!(r.is_ok(), "concurrent submit_and_evaluate failed: {r:?}");
+    }
+    let mut c_check = st.db.connect().unwrap();
+    assert_eq!(count(&mut c_check, "MATCH (a:Answer) RETURN count(a)"), 20);
+    assert_eq!(
+        mastery::evaluate_concept(&mut c_check, "k", "2026-12-11T00:00:00Z")
+            .unwrap()
+            .status,
+        Status::Mastered
+    );
+}
+
+#[test]
 fn mastery_touch_timestamps_guards_and_selective_updates() {
     let mut st = store();
+    let t0 = "2026-11-30T09:00:00Z";
     let t1 = "2026-12-01T09:00:00Z";
     let t2 = "2026-12-02T09:00:00Z";
+    let t3 = "2026-12-03T09:00:00Z";
 
-    // Null boolean flags are refused by Cypher and write nothing.
-    for flag in ["set_last_correct", "set_mastered", "set_slipped"] {
-        let mut p = params([
-            ("concept_id", s("k")),
-            ("at", s(t1)),
-            ("set_last_correct", Value::Bool(true)),
-            ("set_mastered", Value::Bool(false)),
-            ("set_slipped", Value::Bool(false)),
-        ]);
-        p.insert(flag.into(), Value::Null);
-        assert!(matches!(
-            queries::MASTERY_TOUCH_TIMESTAMPS.run(&mut st.conn, p),
-            Err(Error::NotApplied {
-                query: "mastery_touch_timestamps"
-            })
-        ));
+    // Null and non-boolean flags are refused by Cypher and write nothing.
+    for bad in [Value::Null, Value::Int(1), s("true")] {
+        for flag in ["set_last_correct", "set_mastered", "set_slipped"] {
+            let mut p = params([
+                ("concept_id", s("k")),
+                ("at", s(t1)),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(false)),
+                ("set_slipped", Value::Bool(false)),
+            ]);
+            p.insert(flag.into(), bad.clone());
+            assert!(matches!(
+                queries::MASTERY_TOUCH_TIMESTAMPS.run(&mut st.conn, p),
+                Err(Error::NotApplied {
+                    query: "mastery_touch_timestamps"
+                })
+            ));
+        }
     }
     assert_eq!(concept_timestamps(&mut st.conn, "k"), (None, None, None));
 
@@ -1333,5 +1744,316 @@ fn mastery_touch_timestamps_guards_and_selective_updates() {
     assert_eq!(
         concept_timestamps(&mut st.conn, "k"),
         (Some(t1.into()), Some(t2.into()), None)
+    );
+
+    // Set slipped_at to t2, then verify none of the three timestamps ever moves backward to t0.
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("at", s(t2)),
+                ("set_last_correct", Value::Bool(false)),
+                ("set_mastered", Value::Bool(false)),
+                ("set_slipped", Value::Bool(true)),
+            ]),
+        )
+        .unwrap();
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("at", s(t0)),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(true)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        concept_timestamps(&mut st.conn, "k"),
+        (Some(t1.into()), Some(t2.into()), Some(t2.into()))
+    );
+
+    // Later timestamp t3 moves all three forward.
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("at", s(t3)),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(true)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        concept_timestamps(&mut st.conn, "k"),
+        (Some(t3.into()), Some(t3.into()), Some(t3.into()))
+    );
+}
+
+// 9. Error paths and out-of-order answered_at timestamps ----------------------------------------
+
+#[test]
+fn decide_rejects_invalid_inputs_and_malformed_timestamps() {
+    let valid = vec![ev("a1", "q1", true, "2026-12-01T09:00:00Z", "2026-12-01")];
+
+    assert!(matches!(
+        mastery::decide("k", Status::Seen, "a1", &valid, -1, None, None, None),
+        Err(Error::BadValue {
+            field: "prior_slips",
+            ..
+        })
+    ));
+    assert!(matches!(
+        mastery::decide("k", Status::Seen, "missing", &valid, 0, None, None, None),
+        Err(Error::BadValue {
+            field: "answer_id",
+            ..
+        })
+    ));
+
+    for bad_ts in [
+        "2026-12-01T09:00Z",
+        "2026-12-01T09:00:00+00:00",
+        "2016-12-31T23:59:60Z",
+        "2026-12-01 09:00:00Z",
+        "2026-12-01T09:00:00.1234567891Z",
+        "garbage",
+    ] {
+        let bad_ev = vec![ev("a1", "q1", true, bad_ts, "2026-12-01")];
+        assert!(
+            matches!(
+                mastery::decide("k", Status::Seen, "a1", &bad_ev, 0, None, None, None),
+                Err(Error::BadTimestamp { .. })
+            ),
+            "answered_at {bad_ts}"
+        );
+        assert!(
+            matches!(
+                mastery::decide("k", Status::Seen, "a1", &valid, 0, Some(bad_ts), None, None),
+                Err(Error::BadTimestamp { ref param, .. }) if param == "subject_start"
+            ),
+            "subject_start {bad_ts}"
+        );
+        assert!(
+            matches!(
+                mastery::decide("k", Status::Seen, "a1", &valid, 0, None, Some(bad_ts), None),
+                Err(Error::BadTimestamp { ref param, .. }) if param == "cooldown_until"
+            ),
+            "cooldown_until {bad_ts}"
+        );
+        assert!(
+            matches!(
+                mastery::decide("k", Status::Seen, "a1", &valid, 0, None, None, Some(bad_ts)),
+                Err(Error::BadTimestamp { ref param, .. }) if param == "slipped_at"
+            ),
+            "slipped_at {bad_ts}"
+        );
+    }
+}
+
+#[test]
+fn out_of_order_answered_at_preserves_monotonicity_and_newest_wins() {
+    let d1 = "2026-12-01T09:00:00Z";
+    let d2 = "2026-12-02T09:00:00Z";
+    let d3 = "2026-12-03T09:00:00Z";
+    let d4 = "2026-12-04T09:00:00Z";
+    let d5 = "2026-12-05T10:00:00Z";
+
+    // Pure `decide` checks:
+    // (1) Earlier wrong answer while Mastered/Due does NOT demote when a newer answer exists.
+    let hist_with_old_wrong = vec![
+        ev("a1", "q1", true, d1, "2026-12-01"),
+        ev("a2", "q2", true, d2, "2026-12-02"),
+        ev("a3", "q3", true, d3, "2026-12-03"),
+        ev(
+            "a_old_wrong",
+            "q1",
+            false,
+            "2026-12-02T12:00:00Z",
+            "2026-12-02",
+        ),
+    ];
+    for status in [Status::Mastered, Status::Due] {
+        let d = mastery::decide(
+            "k",
+            status,
+            "a_old_wrong",
+            &hist_with_old_wrong,
+            0,
+            Some(d1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(d.next_status, status);
+        assert!(d.transition.is_none());
+        assert_eq!(d.report.slips, 0);
+        assert!(!d.set_slipped);
+    }
+
+    // Equal-timestamp tie-breaking: order in `evidence` (seq) determines newest answer.
+    let tie_wrong_first = vec![
+        ev("a1", "q1", true, d1, "2026-12-01"),
+        ev("a2", "q2", true, d2, "2026-12-02"),
+        ev("a_w", "q1", false, d3, "2026-12-03"),
+        ev("a_ok", "q3", true, d3, "2026-12-03"),
+    ];
+    let d_tie_no_slip = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a_w",
+        &tie_wrong_first,
+        0,
+        Some(d1),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(d_tie_no_slip.next_status, Status::Mastered);
+    assert!(d_tie_no_slip.transition.is_none());
+
+    let tie_wrong_last = vec![
+        ev("a1", "q1", true, d1, "2026-12-01"),
+        ev("a2", "q2", true, d2, "2026-12-02"),
+        ev("a_ok", "q3", true, d3, "2026-12-03"),
+        ev("a_w", "q1", false, d3, "2026-12-03"),
+    ];
+    let d_tie_slip = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a_w",
+        &tie_wrong_last,
+        0,
+        Some(d1),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(d_tie_slip.next_status, Status::Slipped);
+    assert!(d_tie_slip.transition.is_some());
+
+    // (2) Earlier wrong answer while Slipped does NOT shrink cooldown_until.
+    let d_no_shrink = mastery::decide(
+        "k",
+        Status::Slipped,
+        "a_old_wrong",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a_slip", "q1", false, d5, "2026-12-05"),
+            ev("a_old_wrong", "q1", false, d2, "2026-12-02"),
+        ],
+        1,
+        Some(d1),
+        Some("2026-12-07T10:00:00Z"),
+        Some(d5),
+    )
+    .unwrap();
+    assert_eq!(d_no_shrink.next_status, Status::Slipped);
+    assert_eq!(
+        d_no_shrink.report.cooldown_until.as_deref(),
+        Some("2026-12-07T10:00:00Z")
+    );
+    assert!(d_no_shrink.report.in_cooldown);
+
+    // End-to-end store tests:
+    // (A) Mastered -> backdated wrong answer -> stays Mastered; newest wrong answer -> Slipped;
+    //     subsequent backdated wrong answer -> does NOT shrink slipped_at or cooldown_until.
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+    submit_ok(&mut st.conn, "q1", "a1", d1, "m1");
+    submit_ok(&mut st.conn, "q2", "a2", d2, "m2");
+    let m3 = submit_ok(&mut st.conn, "q3", "a3", d3, "m3");
+    assert_eq!(m3.evaluation.unwrap().report.status, Status::Mastered);
+
+    let backdated_wrong = submit_wrong(
+        &mut st.conn,
+        "q1",
+        "a_back_w",
+        "2026-12-02T12:00:00Z",
+        "m_bw",
+    );
+    let ev_bw = backdated_wrong.evaluation.unwrap();
+    assert_eq!(ev_bw.report.status, Status::Mastered);
+    assert_eq!(ev_bw.report.slips, 0);
+    assert!(ev_bw.transition.is_none());
+    assert_eq!(concept_timestamps(&mut st.conn, "k").2, None);
+
+    // Earlier `at` passed to evaluate_concept filters future answers rather than yielding
+    // concept_span_secs > subject_span_secs.
+    let early_dec1 = mastery::evaluate_concept(&mut st.conn, "k", d1).unwrap();
+    assert_eq!(early_dec1.distinct_questions, 1);
+    assert_eq!(early_dec1.distinct_days, 1);
+    assert_eq!(early_dec1.concept_span_secs, 0);
+    assert_eq!(early_dec1.subject_span_secs, 0);
+    assert!(!early_dec1.spread_met);
+
+    let early_dec2 = mastery::evaluate_concept(&mut st.conn, "k", d2).unwrap();
+    assert_eq!(early_dec2.distinct_questions, 2);
+    assert_eq!(early_dec2.distinct_days, 2);
+    assert_eq!(early_dec2.concept_span_secs, 86_400);
+    assert_eq!(early_dec2.subject_span_secs, 86_400);
+    assert!(early_dec2.concept_span_secs <= early_dec2.subject_span_secs);
+
+    let before_all = mastery::evaluate_concept(&mut st.conn, "k", "2026-11-30T00:00:00Z").unwrap();
+    assert_eq!(before_all.distinct_questions, 0);
+    assert_eq!(before_all.distinct_days, 0);
+    assert_eq!(before_all.concept_span_secs, 0);
+    assert_eq!(before_all.subject_span_secs, 0);
+
+    // Newest wrong answer at d5 slips to Slipped.
+    let slip = submit_wrong(&mut st.conn, "q1", "a_slip", d5, "m_slip");
+    let ev_slip = slip.evaluation.unwrap();
+    assert_eq!(ev_slip.report.status, Status::Slipped);
+    assert_eq!(
+        ev_slip.report.cooldown_until.as_deref(),
+        Some("2026-12-07T10:00:00Z")
+    );
+
+    // Backdated wrong answer at d4 while Slipped does NOT shrink slipped_at or cooldown_until.
+    let old_wrong_slipped = submit_wrong(&mut st.conn, "q2", "a_old_slipped", d4, "m_old_slipped");
+    let ev_old_sl = old_wrong_slipped.evaluation.unwrap();
+    assert_eq!(ev_old_sl.report.status, Status::Slipped);
+    assert!(ev_old_sl.transition.is_none());
+    assert_eq!(
+        ev_old_sl.report.cooldown_until.as_deref(),
+        Some("2026-12-07T10:00:00Z")
+    );
+    assert_eq!(concept_timestamps(&mut st.conn, "k").2.as_deref(), Some(d5));
+    // Correct answer at Dec 6 (before Dec 7 10:00Z, even though > Dec 4 + 48h) is still in cooldown!
+    let blocked = submit_ok(
+        &mut st.conn,
+        "q2",
+        "a_dec6",
+        "2026-12-06T12:00:00Z",
+        "m_dec6",
+    );
+    let ev_blocked = blocked.evaluation.unwrap();
+    assert_eq!(ev_blocked.report.status, Status::Slipped);
+    assert!(ev_blocked.report.in_cooldown);
+
+    // (B) Backdated correct answer evaluated via submit_and_evaluate keeps spread_met window
+    //     consistent (concept_span_secs <= subject_span_secs) and preserves later last_correct_at.
+    let mut st2 = store();
+    add_questions(&mut st2.conn, "k", &["q1", "q2", "q3"]);
+    submit_ok(&mut st2.conn, "q1", "a1", "2026-12-10T09:00:00Z", "m1");
+    let s2 = submit_ok(&mut st2.conn, "q2", "a2", "2026-12-12T09:00:00Z", "m2");
+    assert_eq!(s2.evaluation.unwrap().report.status, Status::Practising);
+    // Backdated Dec 1 correct answer makes 3 days, 3 questions, score 9, 11-day span.
+    let back_ok = submit_ok(&mut st2.conn, "q3", "a0", "2026-12-01T09:00:00Z", "m3");
+    let ev_back_ok = back_ok.evaluation.unwrap();
+    assert_eq!(ev_back_ok.report.status, Status::Mastered);
+    assert_eq!(ev_back_ok.report.concept_span_secs, 11 * 86_400);
+    assert_eq!(ev_back_ok.report.subject_span_secs, 11 * 86_400);
+    assert!(ev_back_ok.report.spread_met);
+    assert_eq!(
+        concept_timestamps(&mut st2.conn, "k").0.as_deref(),
+        Some("2026-12-12T09:00:00Z")
     );
 }
