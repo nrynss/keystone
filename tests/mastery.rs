@@ -1,4 +1,5 @@
-//! T2.2 acceptance: mastery ladder earned from Keystone-graded evidence.
+//! T2.2 and T2.3 acceptance: mastery ladder earned from Keystone-graded evidence, forgetting,
+//! and spaced-repetition review intervals.
 
 use keystone::grade::{self, Choice, Key, NewQuestion};
 use keystone::mastery::{
@@ -872,6 +873,7 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     assert_eq!(e1.report.distinct_questions, 1);
     assert_eq!(e1.report.distinct_days, 1);
     assert_eq!(e1.report.concept_span_secs, 0);
+    assert_eq!(e1.report.due_at, None);
     let t1 = e1.transition.unwrap();
     assert_eq!(t1.from, Status::NotStarted);
     assert_eq!(t1.to, Status::Seen);
@@ -882,11 +884,18 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
         concept_timestamps(&mut st.conn, "k"),
         (Some("2026-12-01T09:00:00Z".into()), None, None)
     );
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", "2026-12-01T09:00:00Z")
+            .unwrap()
+            .due_at,
+        None
+    );
 
-    // Wrong answer on Seen: stays Seen, last_correct_at preserved, metrics unchanged.
+    // Wrong answer on Seen: stays Seen, last_correct_at preserved, metrics unchanged, due_at None.
     let w2 = submit_wrong(&mut st.conn, "q1", "a1w", "2026-12-01T10:00:00Z", "m1w");
     let ev_w2 = w2.evaluation.unwrap();
     assert!(ev_w2.transition.is_none());
+    assert_eq!(ev_w2.report.due_at, None);
     assert_eq!(ev_w2.report.distinct_questions, 1);
     assert_eq!(ev_w2.report.distinct_days, 1);
     assert_eq!(ev_w2.report.concept_span_secs, 0);
@@ -895,7 +904,7 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
         (Some("2026-12-01T09:00:00Z".into()), None, None)
     );
 
-    // Day 2: 2nd correct -> Seen -> Practising.
+    // Day 2: 2nd correct -> Seen -> Practising (due_at remains None with non-null last_correct_at).
     let s2 = submit_ok(&mut st.conn, "q1", "a2", "2026-12-02T09:00:00Z", "m2");
     let e2 = s2.evaluation.unwrap();
     assert_eq!(e2.report.status, Status::Practising);
@@ -903,6 +912,7 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     assert_eq!(e2.report.distinct_questions, 1);
     assert_eq!(e2.report.distinct_days, 2);
     assert_eq!(e2.report.concept_span_secs, 86_400);
+    assert_eq!(e2.report.due_at, None);
     let t2 = e2.transition.unwrap();
     assert_eq!(t2.from, Status::Seen);
     assert_eq!(t2.to, Status::Practising);
@@ -911,6 +921,12 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     assert_eq!(
         concept_timestamps(&mut st.conn, "k"),
         (Some("2026-12-02T09:00:00Z".into()), None, None)
+    );
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", "2026-12-02T09:00:00Z")
+            .unwrap()
+            .due_at,
+        None
     );
 
     // Wrong answers on Practising (including on a NEW question q3 and LATER day Dec 3):
@@ -941,6 +957,7 @@ fn full_ladder_progression_links_evidence_and_sets_timestamps() {
     assert_eq!(e3.report.status, Status::Practising);
     assert_eq!(e3.report.score, 7);
     assert!(e3.report.gates_met);
+    assert_eq!(e3.report.due_at, None);
     assert!(e3.transition.is_none());
     assert_eq!(
         concept_timestamps(&mut st.conn, "k"),
@@ -2231,6 +2248,44 @@ fn pure_decide_review_interval_doubling_boundaries_and_reset() {
     let d2 = "2026-12-02T09:00:00Z";
     let d3 = "2026-12-03T09:00:00Z";
 
+    // Seen and Practising with non-null last_correct_at always have due_at == None.
+    let seen_stay = mastery::decide(
+        "k",
+        Status::Seen,
+        "a1",
+        &[ev("a1", "q1", false, d2, "2026-12-02")],
+        0,
+        Some(d1),
+        None,
+        None,
+        3,
+        Some(d1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(seen_stay.next_status, Status::Seen);
+    assert_eq!(seen_stay.report.due_at, None);
+
+    let pract_stay = mastery::decide(
+        "k",
+        Status::Practising,
+        "a2",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q1", true, d2, "2026-12-02"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        3,
+        Some(d1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pract_stay.next_status, Status::Practising);
+    assert_eq!(pract_stay.report.due_at, None);
+
     // Practising -> Mastered sets due_at = at + 3d, keeps interval 3.
     let promote = mastery::decide(
         "k",
@@ -3187,5 +3242,472 @@ fn apply_due_reviews_transaction_rollback_and_bad_timestamp_safety() {
             .unwrap()
             .status,
         Status::Due
+    );
+}
+
+#[test]
+fn review_interval_days_one_day_boundary_works_across_decide_evaluate_due_and_set_interval() {
+    let d1 = "2026-12-01T09:00:00Z";
+    let d2 = "2026-12-02T09:00:00Z";
+    let d3 = "2026-12-03T09:00:00Z";
+
+    // 1. Pure decide at review_interval_days == 1:
+    //    - Practising -> Mastered keeps interval 1 and computes due_at = at + 1d.
+    let prom_1d = mastery::decide(
+        "k",
+        Status::Practising,
+        "a3",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        1,
+        Some(d2),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prom_1d.next_status, Status::Mastered);
+    assert_eq!(prom_1d.report.review_interval_days, 1);
+    assert_eq!(
+        prom_1d.report.due_at.as_deref(),
+        Some("2026-12-04T09:00:00Z")
+    );
+
+    //    - On-time Mastered review 1s before 1d doubles 1 -> 2.
+    let on_time_1d = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, "2026-12-04T08:59:59Z", "2026-12-04"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        1,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(on_time_1d.next_review_interval_days, Some(2));
+    assert_eq!(on_time_1d.report.review_interval_days, 2);
+    assert_eq!(
+        on_time_1d.report.due_at.as_deref(),
+        Some("2026-12-06T08:59:59Z")
+    );
+
+    //    - Exact 1d Mastered review is late: stays 1, shifts due_at by 1d.
+    let at_1d = mastery::decide(
+        "k",
+        Status::Mastered,
+        "a4",
+        &[
+            ev("a1", "q1", true, d1, "2026-12-01"),
+            ev("a2", "q2", true, d2, "2026-12-02"),
+            ev("a3", "q3", true, d3, "2026-12-03"),
+            ev("a4", "q1", true, "2026-12-04T09:00:00Z", "2026-12-04"),
+        ],
+        0,
+        Some(d1),
+        None,
+        None,
+        1,
+        Some(d3),
+        Some(d3),
+    )
+    .unwrap();
+    assert_eq!(at_1d.next_review_interval_days, None);
+    assert_eq!(at_1d.report.review_interval_days, 1);
+    assert_eq!(at_1d.report.due_at.as_deref(), Some("2026-12-05T09:00:00Z"));
+
+    // 2. Store E2E at review_interval_days == 1:
+    //    mastery_set_review_interval, evaluate_concept, list_due_for_review, due_for_review.cypher,
+    //    on-time doubling 1 -> 2, and apply_due_reviews.
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+    submit_ok(&mut st.conn, "q1", "a1", d1, "m1");
+    submit_ok(&mut st.conn, "q2", "a2", d2, "m2");
+    submit_ok(&mut st.conn, "q3", "a3", d3, "m3");
+
+    let set_r = queries::MASTERY_SET_REVIEW_INTERVAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("review_interval_days", Value::Int(1)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(col(&set_r, 0, "review_interval_days"), &Value::Int(1));
+
+    let rep = mastery::evaluate_concept(&mut st.conn, "k", d3).unwrap();
+    assert_eq!(rep.status, Status::Mastered);
+    assert_eq!(rep.review_interval_days, 1);
+    assert_eq!(rep.due_at.as_deref(), Some("2026-12-04T09:00:00Z"));
+
+    let before_1d = "2026-12-04T08:59:59Z";
+    assert!(
+        mastery::list_due_for_review(&mut st.conn, before_1d)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        queries::DUE_FOR_REVIEW
+            .run(&mut st.conn, params([("now", s(before_1d))]))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    let exact_1d = "2026-12-04T09:00:00Z";
+    let due_rust = mastery::list_due_for_review(&mut st.conn, exact_1d).unwrap();
+    assert_eq!(due_rust.len(), 1);
+    assert_eq!(due_rust[0].id, "k");
+    assert_eq!(due_rust[0].review_interval_days, 1);
+    assert_eq!(due_rust[0].due_at, exact_1d);
+
+    let due_cypher = queries::DUE_FOR_REVIEW
+        .run(&mut st.conn, params([("now", s(exact_1d))]))
+        .unwrap();
+    assert_eq!(due_cypher.rows.len(), 1);
+    assert_eq!(col(&due_cypher, 0, "id"), &s("k"));
+    assert_eq!(col(&due_cypher, 0, "review_interval_days"), &Value::Int(1));
+
+    // On-time answer while review_interval_days == 1 doubles 1 -> 2.
+    let dbl = submit_ok(&mut st.conn, "q1", "a4", "2026-12-04T08:00:00Z", "m4");
+    let e_dbl = dbl.evaluation.unwrap();
+    assert_eq!(e_dbl.report.review_interval_days, 2);
+    assert_eq!(e_dbl.report.due_at.as_deref(), Some("2026-12-06T08:00:00Z"));
+
+    // Reset back to 1 via query and apply_due_reviews at exact 1d after a4.
+    queries::MASTERY_SET_REVIEW_INTERVAL
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("review_interval_days", Value::Int(1)),
+            ]),
+        )
+        .unwrap();
+    let trs =
+        mastery::apply_due_reviews(&mut st.conn, "2026-12-05T08:00:00Z", |_| "m-due-1d".into())
+            .unwrap();
+    assert_eq!(trs.len(), 1);
+    assert_eq!(trs[0].from, Status::Mastered);
+    assert_eq!(trs[0].to, Status::Due);
+    assert!(trs[0].reason.contains("1d"), "reason={}", trs[0].reason);
+}
+
+#[test]
+fn late_mastered_review_and_due_recovery_at_six_days_keep_six() {
+    let mut st = store();
+    add_questions(&mut st.conn, "k", &["q1", "q2", "q3"]);
+
+    submit_ok(&mut st.conn, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+    submit_ok(&mut st.conn, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+    submit_ok(&mut st.conn, "q3", "a3", "2026-12-03T09:00:00Z", "m3");
+
+    // One on-time review doubles interval 3 -> 6, setting due_at = Dec 11 09:00Z.
+    let dbl = submit_ok(&mut st.conn, "q1", "a4", "2026-12-05T09:00:00Z", "m4");
+    let e_dbl = dbl.evaluation.unwrap();
+    assert_eq!(e_dbl.report.review_interval_days, 6);
+    assert_eq!(e_dbl.report.due_at.as_deref(), Some("2026-12-11T09:00:00Z"));
+
+    // Late Mastered review at exact due timestamp (Dec 11): keeps 6 (not reset to 3, not 12).
+    let at_due = submit_ok(&mut st.conn, "q2", "a5", "2026-12-11T09:00:00Z", "m5");
+    let e_at_due = at_due.evaluation.unwrap();
+    assert_eq!(e_at_due.report.status, Status::Mastered);
+    assert!(e_at_due.transition.is_none());
+    assert_eq!(e_at_due.report.review_interval_days, 6);
+    assert_eq!(
+        e_at_due.report.due_at.as_deref(),
+        Some("2026-12-17T09:00:00Z")
+    );
+
+    // Late Mastered review past due timestamp (Dec 18 > Dec 17) while still Mastered: keeps 6.
+    let past_due = submit_ok(&mut st.conn, "q3", "a6", "2026-12-18T09:00:00Z", "m6");
+    let e_past = past_due.evaluation.unwrap();
+    assert_eq!(e_past.report.status, Status::Mastered);
+    assert!(e_past.transition.is_none());
+    assert_eq!(e_past.report.review_interval_days, 6);
+    assert_eq!(
+        e_past.report.due_at.as_deref(),
+        Some("2026-12-24T09:00:00Z")
+    );
+
+    // Transition to Due via apply_due_reviews at Dec 24, then recover Due -> Mastered at Dec 25:
+    // interval must stay 6 (neither reset to 3 nor doubled to 12).
+    let due_trs =
+        mastery::apply_due_reviews(&mut st.conn, "2026-12-24T09:00:00Z", |_| "m-due-6".into())
+            .unwrap();
+    assert_eq!(due_trs.len(), 1);
+    assert!(
+        due_trs[0].reason.contains("6d"),
+        "reason={}",
+        due_trs[0].reason
+    );
+
+    let rec = submit_ok(&mut st.conn, "q1", "a7", "2026-12-25T09:00:00Z", "m7");
+    let e_rec = rec.evaluation.unwrap();
+    assert_eq!(e_rec.report.status, Status::Mastered);
+    assert_eq!(e_rec.report.review_interval_days, 6);
+    assert_eq!(e_rec.report.due_at.as_deref(), Some("2026-12-31T09:00:00Z"));
+    let tr_rec = e_rec.transition.unwrap();
+    assert_eq!(tr_rec.from, Status::Due);
+    assert_eq!(tr_rec.to, Status::Mastered);
+
+    let stored = queries::READ_CONCEPT
+        .run(&mut st.conn, params([("id", s("k"))]))
+        .unwrap();
+    assert_eq!(col(&stored, 0, "status"), &s("mastered"));
+    assert_eq!(col(&stored, 0, "review_interval_days"), &Value::Int(6));
+    assert_eq!(
+        mastery::evaluate_concept(&mut st.conn, "k", "2026-12-25T09:00:00Z")
+            .unwrap()
+            .review_interval_days,
+        6
+    );
+
+    // Subsequent on-time review after recovery (Dec 28 < Dec 31) doubles 6 -> 12.
+    let next = submit_ok(&mut st.conn, "q2", "a8", "2026-12-28T09:00:00Z", "m8");
+    let e_next = next.evaluation.unwrap();
+    assert_eq!(e_next.report.review_interval_days, 12);
+    assert_eq!(
+        e_next.report.due_at.as_deref(),
+        Some("2027-01-09T09:00:00Z")
+    );
+}
+
+#[test]
+fn concurrent_apply_due_reviews_retries_conflicts() {
+    // 1. Deterministic conflict retry: apply_due_reviews interleaves on attempt 1 with a
+    //    concurrent submit_and_evaluate on another concept (which bumps Meta.seq), forcing a
+    //    conflict and retry on attempt 2, and succeeds cleanly.
+    {
+        let st = store();
+        let mut c1 = st.db.connect().unwrap();
+        let mut c2 = st.db.connect().unwrap();
+        add_questions(&mut c1, "k", &["q1", "q2", "q3"]);
+        add_questions(&mut c1, "other", &["qo1"]);
+        submit_ok(&mut c1, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+        submit_ok(&mut c1, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+        submit_ok(&mut c1, "q3", "a3", "2026-12-03T09:00:00Z", "m3");
+
+        let mut attempts = 0usize;
+        let mut other_res = None;
+        let trs = mastery::apply_due_reviews(&mut c1, "2026-12-06T09:00:00Z", |cid| {
+            attempts += 1;
+            if attempts == 1 {
+                other_res = Some(mastery::submit_and_evaluate(
+                    &mut c2,
+                    "qo1",
+                    "ao-race",
+                    "17",
+                    "2026-12-06T08:00:00Z",
+                    "mo-race",
+                ));
+            }
+            format!("due-{cid}-{attempts}")
+        })
+        .unwrap();
+        assert!(other_res.unwrap().is_ok());
+        assert_eq!(attempts, 2, "expected conflict retry on attempt 2");
+        assert_eq!(trs.len(), 1);
+        assert_eq!(trs[0].id, "due-k-2");
+        assert_eq!(trs[0].to, Status::Due);
+        assert_eq!(
+            mastery::evaluate_concept(&mut c1, "k", "2026-12-06T09:00:00Z")
+                .unwrap()
+                .status,
+            Status::Due
+        );
+        assert_eq!(
+            mastery::evaluate_concept(&mut c1, "other", "2026-12-06T08:00:00Z")
+                .unwrap()
+                .status,
+            Status::Seen
+        );
+    }
+
+    // 2. Deterministic conflict retry when two connections race apply_due_reviews for the same
+    //    due concept: the loser conflicts, retries on the fresh snapshot, sees no due concepts,
+    //    and returns Ok(vec![]) with no duplicate MasteryChange.
+    {
+        let st = store();
+        let mut c1 = st.db.connect().unwrap();
+        let mut c2 = st.db.connect().unwrap();
+        add_questions(&mut c1, "k", &["q1", "q2", "q3"]);
+        submit_ok(&mut c1, "q1", "a1", "2026-12-01T09:00:00Z", "m1");
+        submit_ok(&mut c1, "q2", "a2", "2026-12-02T09:00:00Z", "m2");
+        submit_ok(&mut c1, "q3", "a3", "2026-12-03T09:00:00Z", "m3");
+
+        let mut c2_trs = None;
+        let c1_trs = mastery::apply_due_reviews(&mut c1, "2026-12-06T09:00:00Z", |cid| {
+            if c2_trs.is_none() {
+                c2_trs = Some(
+                    mastery::apply_due_reviews(&mut c2, "2026-12-06T09:00:00Z", |id| {
+                        format!("c2-due-{id}")
+                    })
+                    .unwrap(),
+                );
+            }
+            format!("c1-due-{cid}")
+        })
+        .unwrap();
+        assert_eq!(c2_trs.unwrap().len(), 1);
+        assert!(c1_trs.is_empty());
+        assert_eq!(
+            count(
+                &mut c1,
+                "MATCH (m:MasteryChange {to: 'due'})-[:OF]->(:Concept {id: 'k'}) RETURN count(m)"
+            ),
+            1
+        );
+    }
+
+    // 3. Multi-threaded race: two threads racing apply_due_reviews alongside a third thread
+    //    running submit_and_evaluate across 6 barrier-synchronized rounds.
+    let st = store();
+    let mut c_setup = st.db.connect().unwrap();
+    let concepts: Vec<graph::NewConcept> = (0..6)
+        .map(|i| graph::NewConcept {
+            id: format!("r{i}"),
+            name: format!("R{i}"),
+            description: "d".into(),
+            ..Default::default()
+        })
+        .collect();
+    graph::add_concepts(&mut c_setup, &[], &concepts, NOW).unwrap();
+    add_questions(&mut c_setup, "other", &["qo1", "qo2"]);
+    for i in 0..6 {
+        let cid = format!("r{i}");
+        let qs = [format!("qr{i}-1"), format!("qr{i}-2"), format!("qr{i}-3")];
+        let qrefs: Vec<&str> = qs.iter().map(String::as_str).collect();
+        add_questions(&mut c_setup, &cid, &qrefs);
+        submit_ok(
+            &mut c_setup,
+            &qs[0],
+            &format!("ar{i}-1"),
+            "2026-12-01T09:00:00Z",
+            &format!("mr{i}-1"),
+        );
+        submit_ok(
+            &mut c_setup,
+            &qs[1],
+            &format!("ar{i}-2"),
+            "2026-12-02T09:00:00Z",
+            &format!("mr{i}-2"),
+        );
+        submit_ok(
+            &mut c_setup,
+            &qs[2],
+            &format!("ar{i}-3"),
+            "2026-12-03T09:00:00Z",
+            &format!("mr{i}-3"),
+        );
+        queries::MASTERY_SET_REVIEW_INTERVAL
+            .run_applied(
+                &mut c_setup,
+                params([
+                    ("concept_id", s(&cid)),
+                    ("review_interval_days", Value::Int((i + 1) as i64)),
+                ]),
+            )
+            .unwrap();
+    }
+    drop(c_setup);
+
+    let barrier = std::sync::Barrier::new(3);
+    let (r1, r2, r3) = std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| -> keystone::Result<Vec<Transition>> {
+            let mut conn = st.db.connect().unwrap();
+            let mut out = Vec::new();
+            for i in 0..6 {
+                barrier.wait();
+                let ts = format!("2026-12-{:02}T09:00:00Z", i + 4);
+                out.extend(mastery::apply_due_reviews(&mut conn, &ts, |cid| {
+                    format!("t1-due-{cid}-{i}")
+                })?);
+            }
+            Ok(out)
+        });
+        let h2 = sc.spawn(|| -> keystone::Result<Vec<Transition>> {
+            let mut conn = st.db.connect().unwrap();
+            let mut out = Vec::new();
+            for i in 0..6 {
+                barrier.wait();
+                let ts = format!("2026-12-{:02}T09:00:00Z", i + 4);
+                out.extend(mastery::apply_due_reviews(&mut conn, &ts, |cid| {
+                    format!("t2-due-{cid}-{i}")
+                })?);
+            }
+            Ok(out)
+        });
+        let h3 = sc.spawn(|| -> keystone::Result<Vec<Status>> {
+            let mut conn = st.db.connect().unwrap();
+            let mut out = Vec::new();
+            for i in 0..6 {
+                barrier.wait();
+                let qid = if i % 2 == 0 { "qo1" } else { "qo2" };
+                let ts = format!("2026-12-{:02}T08:00:00Z", i + 4);
+                let sub = mastery::submit_and_evaluate(
+                    &mut conn,
+                    qid,
+                    &format!("ao-{i}"),
+                    "17",
+                    &ts,
+                    &format!("mo-{i}"),
+                )?;
+                out.push(sub.evaluation.unwrap().report.status);
+            }
+            Ok(out)
+        });
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+    });
+    let t1 = r1.unwrap();
+    let t2 = r2.unwrap();
+    assert!(r3.is_ok(), "concurrent submit_and_evaluate failed: {r3:?}");
+    assert_eq!(t1.len() + t2.len(), 6);
+
+    let mut c_check = st.db.connect().unwrap();
+    for i in 0..6 {
+        let cid = format!("r{i}");
+        assert_eq!(
+            mastery::evaluate_concept(&mut c_check, &cid, "2026-12-09T09:00:00Z")
+                .unwrap()
+                .status,
+            Status::Due
+        );
+        assert_eq!(
+            count(
+                &mut c_check,
+                &format!(
+                    "MATCH (m:MasteryChange {{to: 'due'}})-[:OF]->(:Concept {{id: '{cid}'}}) RETURN count(m)"
+                )
+            ),
+            1
+        );
+    }
+    assert_eq!(
+        mastery::evaluate_concept(&mut c_check, "other", "2026-12-09T09:00:00Z")
+            .unwrap()
+            .status,
+        Status::Mastered
+    );
+    assert!(
+        mastery::apply_due_reviews(&mut c_check, "2026-12-09T09:00:00Z", |cid| {
+            format!("idem-{cid}")
+        })
+        .unwrap()
+        .is_empty()
     );
 }

@@ -569,7 +569,40 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
     assert_eq!(st.count("MATCH (q:Question) RETURN count(q)"), 2);
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 1);
     assert_eq!(st.count("MATCH (m:MasteryChange) RETURN count(m)"), 0);
-    // Read query due_for_review rejects null and non-UTC $now in Rust and returns no row on null in Cypher.
+    // Read query due_for_review rejects null and non-UTC $now in Rust and returns no row on null
+    // in Cypher, even when a mastered concept with last_correct_at exists (verified inside a
+    // rolled-back transaction).
+    st.conn.begin().unwrap();
+    queries::RECORD_MASTERY_CHANGE
+        .run_applied(
+            &mut st.conn,
+            Store::change_params("m-due-null-guard", "k", "mastered", &[]),
+        )
+        .unwrap();
+    queries::MASTERY_TOUCH_TIMESTAMPS
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("concept_id", s("k")),
+                ("at", s(NOW)),
+                ("set_last_correct", Value::Bool(true)),
+                ("set_mastered", Value::Bool(true)),
+                ("set_slipped", Value::Bool(false)),
+            ]),
+        )
+        .unwrap();
+    // Positive control: with a later UTC timestamp, the mastered concept is due and returned.
+    assert_eq!(
+        st.conn
+            .query_with_params(
+                queries::DUE_FOR_REVIEW.text,
+                params([("now", s("2026-12-10T00:00:00Z"))]),
+            )
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
     for bad in [
         Value::Null,
         s("2026-12-01T09:00Z"),
@@ -587,6 +620,7 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
             .rows
             .is_empty()
     );
+    st.conn.rollback().unwrap();
     // meta_init guards its $now too (checked directly: the Meta node exists, so a null now
     // returns no row instead of the existing node).
     let r = st
@@ -1305,6 +1339,12 @@ fn guarded_writes_never_refuse_silently() {
         ("k", Value::Null),
         ("k", Value::Int(0)),
         ("k", Value::Int(-3)),
+        ("k", Value::Int(36_501)),
+        ("k", Value::Float(1.5)),
+        ("k", Value::Float(6.0)),
+        ("k", Value::Float(f64::INFINITY)),
+        ("k", Value::Float(f64::NAN)),
+        ("k", Value::Bool(true)),
         ("k", s("6")),
     ] {
         let p = params([("concept_id", s(cid)), ("review_interval_days", days)]);
@@ -1332,6 +1372,26 @@ fn guarded_writes_never_refuse_silently() {
         ),
         &Value::Int(3)
     );
+    for valid_days in [1, 36_500] {
+        let p = params([
+            ("concept_id", s("k")),
+            ("review_interval_days", Value::Int(valid_days)),
+        ]);
+        let r = queries::MASTERY_SET_REVIEW_INTERVAL
+            .run(&mut st.conn, p)
+            .unwrap();
+        assert_eq!(col(&r, 0, "review_interval_days"), &Value::Int(valid_days));
+        assert_eq!(
+            col(
+                &queries::READ_CONCEPT
+                    .run(&mut st.conn, params([("id", s("k"))]))
+                    .unwrap(),
+                0,
+                "review_interval_days"
+            ),
+            &Value::Int(valid_days)
+        );
+    }
     assert_eq!(st.count("MATCH (a:Answer) RETURN count(a)"), 0);
 
     // Reads still return their empty results.

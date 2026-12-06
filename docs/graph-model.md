@@ -155,7 +155,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
   grading); `record_mastery_change` refuses an unknown concept, a `$to` that is not one of
   the six statuses, and null time or ladder fields, and it returns `linked`, the number of
   evidence answers linked (only Keystone-graded answers to a question testing that concept); `mastery_touch_timestamps`
-  refuses an unknown concept, null parameters and non-boolean flags, and updates each timestamp monotonically (never backward); `mastery_set_review_interval` refuses an unknown concept, a null interval, or an interval `< 1`; `update_concept`
+  refuses an unknown concept, null parameters and non-boolean flags, and updates each timestamp monotonically (never backward); `mastery_set_review_interval` refuses an unknown concept, a null or non-integer interval, or an interval outside `1..=36_500`; `update_concept`
   refuses an unknown id and null fields; `create_requires` refuses missing concepts, self-loops and
   cycles; `delete_requires` returns no row when the edge is not there; `set_dependents` returns
   how many concepts it updated and `graph` refuses (and rolls back) unless that is all of them;

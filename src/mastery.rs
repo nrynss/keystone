@@ -606,8 +606,9 @@ pub fn apply_due_reviews(
 }
 
 /// Evaluates the mastery ladder for `concept_id` after `answer_id` was recorded, updating
-/// concept timestamps monotonically and writing a `MasteryChange` (with `change_id`) if the
-/// status changed.
+/// concept timestamps monotonically, updating `review_interval_days` (doubling on an on-time
+/// `mastered` review or resetting to [`INITIAL_REVIEW_INTERVAL_DAYS`] on a slip), and writing a
+/// `MasteryChange` (with `change_id`) if the status changed.
 ///
 /// Runs inside one transaction: when `conn` has no open transaction, retries on
 /// `relate::Error::Conflict` up to [`crate::graph::MAX_ATTEMPTS`] times and rolls back on error;
