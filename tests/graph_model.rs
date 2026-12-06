@@ -6,7 +6,8 @@ use std::path::Path;
 
 use keystone::queries::{self, Params, Query, params, s};
 use keystone::relate::{Connection, QueryResult, Value};
-use keystone::schema::{self, EmbeddingContract};
+use keystone::schema::{self, EmbeddingContract, StoreConfig};
+use keystone::{graph_walk, time};
 
 fn names(conn: &mut Connection, show: &str) -> BTreeSet<String> {
     conn.query(&format!("{show} YIELD name RETURN name"))
@@ -90,29 +91,84 @@ fn every_query_file_is_registered_and_loads_by_name() {
     ));
 }
 
-/// Every variable-length relationship pattern must be bounded to `*1..12` (or `*0..12`).
+const WALK_EXEMPT: &str = "// walk-exempt: existential cycle check";
+
+/// Every variable-length relationship pattern must be bounded to `*1..12` (or `*0..12`), except
+/// the one cycle check, which is exempt by an explicit marker on its line. The exemption is
+/// narrow: it holds only for an unbounded `*1..` walk wrapped in `shortestPath(` inside an
+/// `EXISTS {` on the marked line, in `create_requires` only, and the marker may not appear on any
+/// other line.
 #[test]
 fn every_variable_length_walk_is_bounded() {
+    let mut exempt_uses = Vec::new();
     for q in queries::ALL {
-        let code: String = q
-            .text
-            .lines()
-            .map(|l| l.split("//").next().unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut rest = code.as_str();
-        while let Some(i) = rest.find("-[") {
-            let end = rest[i..].find(']').expect("unclosed [") + i;
-            let rel = &rest[i..end];
-            if let Some(star) = rel.find('*') {
-                let bound = rel[star..].trim();
+        for line in q.text.lines() {
+            let marked = line.contains(WALK_EXEMPT);
+            let code = line.split("//").next().unwrap();
+            let mut rest = code;
+            let mut unbounded_in_exists = false;
+            while let Some(i) = rest.find("-[") {
+                let end = rest[i..].find(']').expect("unclosed [") + i;
+                let rel = &rest[i..end];
+                if let Some(star) = rel.find('*') {
+                    let bound = rel[star..].trim();
+                    if bound == "*1..12" || bound == "*0..12" {
+                        // bounded: fine
+                    } else if bound == "*1.." {
+                        let before = &code[..code.len() - rest.len() + i];
+                        let in_exists = before.contains("EXISTS {");
+                        let shortest = before
+                            .rsplit("EXISTS {")
+                            .next()
+                            .unwrap()
+                            .contains("shortestPath(");
+                        assert!(
+                            marked && in_exists && shortest,
+                            "{}: unbounded walk `{rel}]` is allowed only as `EXISTS {{ ... \
+                             shortestPath(...) }}` with the `{WALK_EXEMPT}` marker on its line",
+                            q.name
+                        );
+                        unbounded_in_exists = true;
+                    } else {
+                        panic!("{}: non-standard walk `{rel}]`", q.name);
+                    }
+                }
+                rest = &rest[end..];
+            }
+            if marked {
                 assert!(
-                    bound == "*1..12" || bound == "*0..12",
-                    "{}: unbounded or non-standard walk `{rel}]`",
+                    unbounded_in_exists,
+                    "{}: `{WALK_EXEMPT}` on a line with no unbounded EXISTS walk",
                     q.name
                 );
+                exempt_uses.push(q.name);
             }
-            rest = &rest[end..];
+        }
+    }
+    assert_eq!(
+        exempt_uses,
+        ["create_requires"],
+        "the exemption is for the cycle check only"
+    );
+}
+
+/// Queries never read the clock: every timestamp is a parameter passed from Rust.
+#[test]
+fn no_query_reads_the_clock() {
+    for q in queries::ALL {
+        let code = q.code();
+        for call in [
+            "datetime()",
+            "date()",
+            "time()",
+            "localdatetime()",
+            "localtime()",
+            "timestamp()",
+            "datetime.realtime",
+            "datetime.statement",
+            "datetime.transaction",
+        ] {
+            assert!(!code.contains(call), "{}: calls {call}", q.name);
         }
     }
 }
@@ -122,11 +178,16 @@ fn schema_applies_to_fresh_store_and_is_idempotent_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guide.rl");
     let contract = EmbeddingContract::default();
+    let config = StoreConfig {
+        embedding: contract.clone(),
+        timezone: "Asia/Kolkata".into(),
+    };
 
-    let (db, meta) = schema::open(&path, &contract).unwrap();
+    let (db, meta) = schema::open(&path, &config).unwrap();
     assert!(path.exists());
     assert_eq!(meta.schema_version, schema::SCHEMA_VERSION);
     assert_eq!(meta.embedding, contract);
+    assert_eq!(meta.timezone, "Asia/Kolkata");
     let mut c = db.connect().unwrap();
     let constraints = names(&mut c, "SHOW CONSTRAINTS");
     let indexes = names(&mut c, "SHOW INDEXES");
@@ -140,7 +201,7 @@ fn schema_applies_to_fresh_store_and_is_idempotent_on_reopen() {
         assert!(indexes.contains(*n), "missing index {n}: {indexes:?}");
     }
     // Applying again on the same handle changes nothing.
-    schema::apply(&mut c, &contract).unwrap();
+    schema::apply(&mut c, &config).unwrap();
     assert_eq!(names(&mut c, "SHOW CONSTRAINTS"), constraints);
     assert_eq!(names(&mut c, "SHOW INDEXES"), indexes);
     assert_eq!(count(&mut c, "MATCH (m:Meta) RETURN count(m)"), 1);
@@ -152,9 +213,15 @@ fn schema_applies_to_fresh_store_and_is_idempotent_on_reopen() {
         let other = EmbeddingContract {
             model: "other/model".into(),
             dim: 768,
+            ..contract.clone()
         };
-        let (db, meta) = schema::open(&path, &other).unwrap();
+        let other_config = StoreConfig {
+            embedding: other.clone(),
+            timezone: "America/New_York".into(),
+        };
+        let (db, meta) = schema::open(&path, &other_config).unwrap();
         assert_eq!(meta.embedding, contract);
+        assert_eq!(meta.timezone, "Asia/Kolkata");
         assert!(meta.check_embedding(&contract).is_ok());
         assert!(matches!(
             meta.check_embedding(&other),
@@ -175,7 +242,7 @@ fn schema_applies_to_fresh_store_and_is_idempotent_on_reopen() {
 #[test]
 fn constraints_reject_duplicate_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = schema::open(dir.path().join("g.rl"), &EmbeddingContract::default()).unwrap();
+    let (db, _) = schema::open(dir.path().join("g.rl"), &StoreConfig::default()).unwrap();
     let mut c = db.connect().unwrap();
     let err = c
         .query("CREATE (:Question {id: 'q'}), (:Question {id: 'q'})")
@@ -198,6 +265,17 @@ impl Runner<'_> {
 }
 
 const NOW: &str = "2026-12-01T09:00:00Z";
+const FIXTURE_TZ: &str = "Asia/Kolkata";
+
+fn kind_of(qid: &str) -> &'static str {
+    match qid {
+        "q-frac-1" => "numeric",
+        "q-frac-2" => "mcq",
+        "q-ratio-1" => "short_exact",
+        "q-rate-1" => "free_text",
+        _ => panic!("{qid}"),
+    }
+}
 
 fn seed(r: &mut Runner) {
     use queries::*;
@@ -231,6 +309,19 @@ fn seed(r: &mut Runner) {
         ]),
     );
     assert_eq!(col(&res, 0, "name"), &s("Fractions"));
+    // update_concept corrects what create_concept keeps.
+    let res = r.run(
+        UPDATE_CONCEPT,
+        params([
+            ("id", s("rates")),
+            ("name", s("Rates")),
+            ("description", s("Ratios with units, such as speed")),
+        ]),
+    );
+    assert_eq!(
+        col(&res, 0, "description"),
+        &s("Ratios with units, such as speed")
+    );
 
     for (from, to) in [
         ("ratios", "fractions"),
@@ -270,16 +361,34 @@ fn seed(r: &mut Runner) {
     }
 
     for (qid, cid, kind, key, choices) in [
-        ("q-frac-1", "fractions", "numeric", "0.5", Value::Null),
+        (
+            "q-frac-1",
+            "fractions",
+            "numeric",
+            "key-frac-1",
+            Value::Null,
+        ),
         (
             "q-frac-2",
             "fractions",
             "mcq",
-            "b",
+            "key-frac-2",
             str_list(["a: 1/3", "b: 1/2", "c: 2/3"]),
         ),
-        ("q-ratio-1", "ratios", "short_exact", "3:4", Value::Null),
-        ("q-rate-1", "rates", "free_text", "", Value::Null),
+        (
+            "q-ratio-1",
+            "ratios",
+            "short_exact",
+            "key-ratio-1",
+            Value::Null,
+        ),
+        (
+            "q-rate-1",
+            "rates",
+            "free_text",
+            "rubric-rate-1",
+            Value::Null,
+        ),
     ] {
         let res = r.run(
             CREATE_QUESTION,
@@ -339,9 +448,12 @@ fn seed(r: &mut Runner) {
                 ("correct", correct.clone()),
                 ("grader", s(grader)),
                 ("answered_at", s(at)),
+                ("day", s(&time::local_day(at, FIXTURE_TZ).unwrap())),
             ]),
         );
         assert_eq!(col(&res, 0, "correct"), &correct);
+        assert_eq!(col(&res, 0, "question_kind"), &s(kind_of(qid)));
+        assert_eq!(col(&res, 0, "seq"), &Value::Int(aid[1..].parse().unwrap()));
     }
 
     for (mid, to, at, evidence, reason) in [
@@ -378,11 +490,23 @@ fn seed(r: &mut Runner) {
                 ("at", s(at)),
                 ("reason", s(reason)),
                 ("evidence", str_list(evidence)),
+                ("score", Value::Int(n)),
+                ("distinct_questions", Value::Int(n)),
+                ("distinct_days", Value::Int(n)),
+                ("spread_met", Value::Bool(false)),
+                (
+                    "cooldown_until",
+                    if to == "slipped" {
+                        s("2026-12-05T10:00:00Z")
+                    } else {
+                        Value::Null
+                    },
+                ),
             ]),
         );
         assert_eq!(res.rows.len(), 1, "{mid}");
         assert_eq!(col(&res, 0, "to"), &s(to));
-        assert_eq!(col(&res, 0, "evidence"), &Value::Int(n), "{mid}");
+        assert_eq!(col(&res, 0, "linked"), &Value::Int(n), "{mid}");
     }
 }
 
@@ -415,17 +539,30 @@ fn check_reads(r: &mut Runner) {
     let res = r.run(LIST_REQUIRES, Params::new());
     assert_eq!(res.rows.len(), 5);
 
-    let res = r.run(CONCEPT_PREREQUISITES, params([("id", s("percent"))]));
-    let got: Vec<_> = (0..res.rows.len())
-        .map(|i| (col(&res, i, "id").clone(), col(&res, i, "depth").clone()))
+    // The prerequisite walk runs the layer query by name, once per layer.
+    r.ran.insert(PREREQUISITE_LAYER.name);
+    let got: Vec<_> = graph_walk::concept_prerequisites(&mut r.conn, "percent")
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.id, p.depth))
         .collect();
     assert_eq!(
         got,
         vec![
-            (s("ratios"), Value::Int(1)),
-            (s("division"), Value::Int(2)),
-            (s("fractions"), Value::Int(2)),
+            ("ratios".to_string(), 1),
+            ("division".to_string(), 2),
+            ("fractions".to_string(), 2),
         ]
+    );
+    assert!(
+        graph_walk::concept_prerequisites(&mut r.conn, "nope")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        graph_walk::concept_prerequisites(&mut r.conn, "division")
+            .unwrap()
+            .is_empty()
     );
 
     let res = r.run(GET_QUESTION, params([("id", s("q-frac-2"))]));
@@ -436,7 +573,7 @@ fn check_reads(r: &mut Runner) {
         "get_question must not return the key"
     );
     let res = r.run(READ_QUESTION_KEY, params([("id", s("q-frac-2"))]));
-    assert_eq!(col(&res, 0, "key"), &s("b"));
+    assert_eq!(col(&res, 0, "key"), &s("key-frac-2"));
 
     let res = r.run(LIST_ANSWERS, Params::new());
     let ids: Vec<_> = (0..res.rows.len())
@@ -445,6 +582,9 @@ fn check_reads(r: &mut Runner) {
     assert_eq!(ids, ["a4", "a3", "a2", "a1"].map(s));
     assert_eq!(col(&res, 0, "grader"), &s("model"));
     assert_eq!(col(&res, 0, "correct"), &Value::Null);
+    assert_eq!(col(&res, 0, "question_kind"), &s("free_text"));
+    assert_eq!(col(&res, 0, "seq"), &Value::Int(4));
+    assert_eq!(col(&res, 0, "day"), &s("2026-12-03"));
 
     let res = r.run(CONCEPT_HISTORY, params([("id", s("fractions"))]));
     let hist: Vec<_> = (0..res.rows.len())
@@ -454,6 +594,16 @@ fn check_reads(r: &mut Runner) {
             (col(&res, i, "from").clone(), col(&res, i, "to").clone(), ev)
         })
         .collect();
+    let seqs: Vec<_> = (0..res.rows.len())
+        .map(|i| col(&res, i, "seq").clone())
+        .collect();
+    assert_eq!(seqs, [5, 6, 7, 8].map(Value::Int));
+    assert!(format!("{:?}", col(&res, 2, "cooldown_until")).contains("2026-12-05T10:00:00"));
+    assert_eq!(col(&res, 0, "cooldown_until"), &Value::Null);
+    assert_eq!(col(&res, 1, "score"), &Value::Int(2));
+    assert_eq!(col(&res, 1, "distinct_questions"), &Value::Int(2));
+    assert_eq!(col(&res, 1, "distinct_days"), &Value::Int(2));
+    assert_eq!(col(&res, 1, "spread_met"), &Value::Bool(false));
     assert_eq!(
         hist,
         vec![
@@ -466,13 +616,27 @@ fn check_reads(r: &mut Runner) {
 
     let res = r.run(META_READ, Params::new());
     assert_eq!(col(&res, 0, "embedding_dim"), &Value::Int(384));
+    assert_eq!(col(&res, 0, "embedding_metric"), &s("cosine"));
+    assert_eq!(col(&res, 0, "embedding_normalized"), &Value::Bool(true));
+    assert_eq!(col(&res, 0, "timezone"), &s(FIXTURE_TZ));
+    // 4 answers and 4 mastery changes share one counter.
+    assert_eq!(col(&res, 0, "seq"), &Value::Int(8));
+
+    let res = r.run(READ_CONCEPT, params([("id", s("division"))]));
+    assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));
+    for f in ["last_correct_at", "mastered_at", "slipped_at"] {
+        assert_eq!(col(&res, 0, f), &Value::Null, "{f}");
+    }
 }
 
 #[test]
 fn open_reopen_and_run_every_query_on_fixture_graph() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.rl");
-    let contract = EmbeddingContract::default();
+    let contract = StoreConfig {
+        embedding: EmbeddingContract::default(),
+        timezone: FIXTURE_TZ.into(),
+    };
     let mut ran = HashSet::new();
 
     {
@@ -499,16 +663,27 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         let res = r.run(
             queries::META_INIT,
             params([
+                ("now", s(NOW)),
                 ("schema_version", Value::Int(99)),
                 ("embedding_model", s("other")),
                 ("embedding_dim", Value::Int(1)),
+                ("embedding_metric", s("dot")),
+                ("embedding_normalized", Value::Bool(false)),
+                ("timezone", s("Europe/Paris")),
             ]),
         );
-        assert_eq!(col(&res, 0, "schema_version"), &Value::Int(1));
+        assert_eq!(
+            col(&res, 0, "schema_version"),
+            &Value::Int(schema::SCHEMA_VERSION)
+        );
+        assert_eq!(col(&res, 0, "timezone"), &s(FIXTURE_TZ));
     }
     // Read-only reopen sees the same graph.
     {
-        let db = keystone::relate::Database::open_read_only(path.to_str().unwrap()).unwrap();
+        let (db, meta) = schema::open_read_only(&path).unwrap();
+        assert_eq!(meta.schema_version, schema::SCHEMA_VERSION);
+        assert_eq!(meta.timezone, FIXTURE_TZ);
+        assert_eq!(meta.embedding, contract.embedding);
         let mut c = db.connect().unwrap();
         assert_eq!(count(&mut c, "MATCH (c:Concept) RETURN count(c)"), 5);
         assert_eq!(count(&mut c, "MATCH (a:Answer) RETURN count(a)"), 4);

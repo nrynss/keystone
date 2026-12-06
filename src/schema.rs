@@ -8,24 +8,50 @@ use std::path::Path;
 use relate::{Connection, Database, Value};
 
 use crate::queries::{self, params, s};
+use crate::time;
 use crate::{Error, Result};
 
 /// Version of the graph model in `docs/graph-model.md`, stored on the Meta node.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
-/// The embedding model and dimension a store's vectors are made with.
+/// The embedding model, dimension and vector convention a store's vectors are made with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingContract {
     pub model: String,
     pub dim: i64,
+    /// Similarity the vector index uses: `"cosine"`.
+    pub metric: String,
+    /// Whether the stored vectors are unit length.
+    pub normalized: bool,
 }
 
 impl Default for EmbeddingContract {
-    /// fastembed's `BAAI/bge-small-en-v1.5`, 384 dimensions (the model the spike used).
+    /// fastembed's `BAAI/bge-small-en-v1.5`, 384 dimensions, cosine, normalised (the model the
+    /// spike used).
     fn default() -> Self {
         Self {
             model: "BAAI/bge-small-en-v1.5".to_string(),
             dim: 384,
+            metric: "cosine".to_string(),
+            normalized: true,
+        }
+    }
+}
+
+/// What a new store is created with. An existing store keeps its own values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreConfig {
+    pub embedding: EmbeddingContract,
+    /// The student's IANA timezone, e.g. `"Asia/Kolkata"`; decides which local day an answer
+    /// falls on ([`crate::time::local_day`]).
+    pub timezone: String,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            embedding: EmbeddingContract::default(),
+            timezone: "UTC".to_string(),
         }
     }
 }
@@ -35,6 +61,7 @@ impl Default for EmbeddingContract {
 pub struct Meta {
     pub schema_version: i64,
     pub embedding: EmbeddingContract,
+    pub timezone: String,
 }
 
 impl Meta {
@@ -48,6 +75,10 @@ impl Meta {
                 stored_dim: self.embedding.dim,
                 model: expected.model.clone(),
                 dim: expected.dim,
+                stored_metric: self.embedding.metric.clone(),
+                metric: expected.metric.clone(),
+                stored_normalized: self.embedding.normalized,
+                normalized: expected.normalized,
             })
         }
     }
@@ -55,35 +86,64 @@ impl Meta {
 
 /// Opens (or creates) the `.rl` store at `path` and applies the schema.
 ///
-/// `embedding` is recorded only when the store is new; an existing store keeps its own.
-pub fn open(path: impl AsRef<Path>, embedding: &EmbeddingContract) -> Result<(Database, Meta)> {
+/// `config` is recorded only when the store is new; an existing store keeps its own. Fails with
+/// [`Error::SchemaVersion`] if the store was written by a different schema version.
+pub fn open(path: impl AsRef<Path>, config: &StoreConfig) -> Result<(Database, Meta)> {
+    time::check_timezone(&config.timezone)?;
     let path = path.as_ref().to_string_lossy();
     let db = Database::open(path.as_ref())?;
-    let meta = apply(&mut db.connect()?, embedding)?;
+    let meta = apply(&mut db.connect()?, config)?;
+    Ok((db, meta))
+}
+
+/// Opens an existing store read-only, without applying anything, and returns its Meta.
+/// This is what the dashboard uses. Fails with [`Error::SchemaVersion`] on a version mismatch
+/// and [`Error::MissingMeta`] if the file was never opened with [`open`].
+pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Database, Meta)> {
+    let path = path.as_ref().to_string_lossy();
+    let db = Database::open_read_only(path.as_ref())?;
+    let meta = meta(&mut db.connect()?)?;
     Ok((db, meta))
 }
 
 /// Applies every schema statement, then creates the Meta node if it is missing.
 /// Returns the Meta node as stored (which may hold a different embedding contract).
-pub fn apply(conn: &mut Connection, embedding: &EmbeddingContract) -> Result<Meta> {
+///
+/// A store written by another schema version is refused before anything is changed.
+pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
+    time::check_timezone(&config.timezone)?;
+    if let Some(row) = queries::META_READ
+        .run(conn, Default::default())?
+        .rows
+        .first()
+    {
+        check_version(row)?;
+    }
     for q in queries::SCHEMA {
         conn.query(q.text)?;
     }
+    let e = &config.embedding;
     let r = queries::META_INIT.run(
         conn,
         params([
+            ("now", s(&time::now_utc())),
             ("schema_version", Value::Int(SCHEMA_VERSION)),
-            ("embedding_model", s(&embedding.model)),
-            ("embedding_dim", Value::Int(embedding.dim)),
+            ("embedding_model", s(&e.model)),
+            ("embedding_dim", Value::Int(e.dim)),
+            ("embedding_metric", s(&e.metric)),
+            ("embedding_normalized", Value::Bool(e.normalized)),
+            ("timezone", s(&config.timezone)),
         ]),
     )?;
     meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)
 }
 
-/// Reads the store's Meta node.
+/// Reads the store's Meta node, refusing a store of another schema version.
 pub fn meta(conn: &mut Connection) -> Result<Meta> {
     let r = queries::META_READ.run(conn, Default::default())?;
-    meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)
+    let row = r.rows.first().ok_or(Error::MissingMeta)?;
+    check_version(row)?;
+    meta_from_row(row)
 }
 
 /// Reads the store's embedding contract.
@@ -91,28 +151,48 @@ pub fn embedding_contract(conn: &mut Connection) -> Result<EmbeddingContract> {
     Ok(meta(conn)?.embedding)
 }
 
-fn meta_from_row(row: &[Value]) -> Result<Meta> {
-    let int = |i: usize, field: &'static str| match row.get(i) {
-        Some(Value::Int(n)) => Ok(*n),
+/// The store must have been written by exactly this schema version: a newer store may mean
+/// things this build does not know, an older one lacks fields the queries use, and there is no
+/// migration.
+fn check_version(row: &[Value]) -> Result<()> {
+    match row.first() {
+        Some(Value::Int(v)) if *v == SCHEMA_VERSION => Ok(()),
+        Some(Value::Int(v)) => Err(Error::SchemaVersion {
+            stored: *v,
+            supported: SCHEMA_VERSION,
+        }),
         v => Err(Error::BadValue {
-            field,
+            field: "schema_version",
             value: format!("{v:?}"),
         }),
+    }
+}
+
+fn meta_from_row(row: &[Value]) -> Result<Meta> {
+    let bad = |field: &'static str, v: Option<&Value>| Error::BadValue {
+        field,
+        value: format!("{v:?}"),
     };
-    let model = match row.get(1) {
-        Some(Value::String(m)) => m.to_string(),
-        v => {
-            return Err(Error::BadValue {
-                field: "embedding_model",
-                value: format!("{v:?}"),
-            });
-        }
+    let int = |i: usize, field: &'static str| match row.get(i) {
+        Some(Value::Int(n)) => Ok(*n),
+        v => Err(bad(field, v)),
+    };
+    let string = |i: usize, field: &'static str| match row.get(i) {
+        Some(Value::String(m)) => Ok(m.to_string()),
+        v => Err(bad(field, v)),
+    };
+    let normalized = match row.get(4) {
+        Some(Value::Bool(b)) => *b,
+        v => return Err(bad("embedding_normalized", v)),
     };
     Ok(Meta {
         schema_version: int(0, "schema_version")?,
         embedding: EmbeddingContract {
-            model,
+            model: string(1, "embedding_model")?,
             dim: int(2, "embedding_dim")?,
+            metric: string(3, "embedding_metric")?,
+            normalized,
         },
+        timezone: string(5, "timezone")?,
     })
 }

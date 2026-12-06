@@ -3,8 +3,10 @@
 //! This crate currently holds the graph model: the schema applied to each store
 //! ([`schema`]) and the named Cypher queries in `queries/*.cypher` ([`queries`]).
 
+pub mod graph_walk;
 pub mod queries;
 pub mod schema;
+pub mod time;
 
 pub use relate;
 
@@ -17,17 +19,37 @@ pub enum Error {
     UnknownQuery(String),
     #[error("store has no Meta node; apply the schema first")]
     MissingMeta,
+    #[error(
+        "`{query}` was not applied: its guard refused it (unknown id, bad value or not allowed)"
+    )]
+    NotApplied { query: &'static str },
+    #[error("`${param}` must be a UTC RFC 3339 timestamp ending in Z, not null: got {value}")]
+    BadTimestamp { param: String, value: String },
+    #[error("`${param}` must be an ISO date (YYYY-MM-DD), not null: got {value}")]
+    BadDay { param: String, value: String },
+    #[error("unknown IANA timezone `{0}`")]
+    BadTimezone(String),
+    #[error(
+        "store has schema version {stored}, this build supports {supported}; \
+         open it with a matching build (there is no migration)"
+    )]
+    SchemaVersion { stored: i64, supported: i64 },
     #[error("unexpected value in `{field}`: {value}")]
     BadValue { field: &'static str, value: String },
     #[error(
-        "embedding contract mismatch: store was embedded with {stored_model} ({stored_dim} dims), \
-         this build uses {model} ({dim} dims)"
+        "embedding contract mismatch: store was embedded with {stored_model} ({stored_dim} dims, \
+         {stored_metric}, normalized: {stored_normalized}), this build uses {model} ({dim} dims, \
+         {metric}, normalized: {normalized})"
     )]
     EmbeddingMismatch {
         stored_model: String,
         stored_dim: i64,
         model: String,
         dim: i64,
+        stored_metric: String,
+        metric: String,
+        stored_normalized: bool,
+        normalized: bool,
     },
 }
 
