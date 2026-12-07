@@ -37,6 +37,7 @@ use crate::grade::{self, Choice, Grader, Key, Kind, NewQuestion};
 use crate::graph::{self, NewConcept, NewMaterial};
 use crate::mastery::{self, Evaluation, Status, Transition};
 use crate::queries;
+use crate::recall;
 use crate::store::{self, StoreConn, StoreManager};
 use crate::study;
 use crate::time;
@@ -70,6 +71,8 @@ pub const MAX_ACCEPTED_LEN: usize = 200;
 pub const MAX_NEXT: u32 = 50;
 /// Largest `limit` of `at_risk` and `due_for_review`.
 pub const MAX_LIST: u32 = 100;
+/// Longest `recall` text, in characters (the search reads no further).
+pub const MAX_RECALL_TEXT: usize = crate::embed::MAX_QUERY_CHARS;
 
 // Inputs ------------------------------------------------------------------------------------------
 
@@ -289,6 +292,24 @@ pub struct ListInput {
     #[serde(default)]
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
+}
+
+/// `recall`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecallInput {
+    /// What the student is asking about or stuck on, in their words, e.g. "confused about
+    /// rates". One line, 1 to 1000 characters.
+    #[schemars(length(min = 1, max = 1000))]
+    pub text: String,
+    /// Most results, 1 to 50 (default 10).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+    /// How many prerequisite hops to walk from each direct hit, 0 to 4 (default 2; 0: hits only).
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 4))]
+    pub depth: Option<u32>,
 }
 
 /// `progress` (no arguments).
@@ -1219,6 +1240,128 @@ impl Tools {
             }),
             self.student_links(student),
         ))
+    }
+
+    // recall ------------------------------------------------------------------------------------
+
+    /// Read-only: no writer lock. The search text is embedded here, on the blocking thread, with
+    /// the background sync's embedder once it is ready; without one (`--embedder none`, the
+    /// model still loading or failing on the text) recall is keyword plus graph, and says so.
+    pub async fn recall(&self, student: &str, input: RecallInput) -> ToolResult {
+        check_text("text", &input.text, 1, MAX_RECALL_TEXT)?;
+        let limit = input.limit.unwrap_or(recall::DEFAULT_LIMIT as u32);
+        check_range("limit", limit, 1, recall::MAX_LIMIT as u32)?;
+        let depth = input.depth.unwrap_or(recall::DEFAULT_DEPTH);
+        check_range("depth", depth, 0, recall::MAX_DEPTH)?;
+        let now = self.now()?;
+        let embedder = self.syncer.embedder();
+        let text = input.text.clone();
+        let found = self
+            .with_store(student, move |conn| {
+                Ok(recall::recall(
+                    conn,
+                    embedder.as_deref(),
+                    &text,
+                    limit as usize,
+                    depth,
+                    &now,
+                )?)
+            })
+            .await?;
+        let (search, note) = match &found.vector {
+            recall::VectorHalf::Used => ("hybrid", None),
+            recall::VectorHalf::NoEmbedder if self.syncer.enabled() => (
+                "keyword",
+                Some("the embedding model is still loading: keyword and graph only for now"),
+            ),
+            recall::VectorHalf::NoEmbedder => (
+                "keyword",
+                Some("no embedder is configured (--embedder none): keyword and graph only"),
+            ),
+            recall::VectorHalf::Failed(_) => (
+                "keyword",
+                Some("the embedding model failed on this text: keyword and graph only"),
+            ),
+        };
+        let named = |id: &str, name: &str| json!({ "id": id, "name": name });
+        let results: Vec<Json> = found
+            .results
+            .iter()
+            .map(|r| {
+                let (why, reason, of, via) = match &r.why {
+                    recall::Why::Hit => (
+                        "direct_hit",
+                        "direct hit".to_string(),
+                        Json::Null,
+                        Json::Null,
+                    ),
+                    recall::Why::Prerequisite {
+                        of,
+                        of_name,
+                        via,
+                        via_name,
+                    } => (
+                        "prerequisite",
+                        if r.depth == 1 {
+                            format!("prerequisite of {of_name} (depth 1)")
+                        } else {
+                            format!(
+                                "prerequisite of {of_name} (depth {}, via {via_name})",
+                                r.depth
+                            )
+                        },
+                        named(of, of_name),
+                        named(via, via_name),
+                    ),
+                };
+                self.with_links(
+                    json!({
+                        "concept_id": r.id,
+                        "name": r.name,
+                        "description": r.description,
+                        "status": r.status,
+                        "dependents": r.dependents,
+                        "recent_slips": r.recent_slips,
+                        "why": why,
+                        "reason": reason,
+                        "depth": r.depth,
+                        "prerequisite_of": of,
+                        "via": via,
+                        "score": r.score,
+                        "structure": r.structure,
+                        "relevance": r.relevance,
+                        "signals": {
+                            "need": r.need,
+                            "slips": r.slip_signal,
+                            "load": r.load,
+                            "similarity": r.similarity,
+                            "keyword_score": r.keyword_score,
+                        },
+                    }),
+                    self.concept_links(student, &r.id),
+                )
+            })
+            .collect();
+        let mut out = json!({
+            "search": search,
+            "limit": limit,
+            "depth": depth,
+            "results": results,
+            "scoring": "score = 0.5 structure + 0.5 relevance; structure = 0.5 need (status) + \
+                        0.25 slips (last 30 days, 3 or more = 1) + 0.25 load (dependents / most \
+                        in the guide); relevance = fused search rank / best hit's, 0 for \
+                        prerequisites found only by the walk",
+        });
+        if let Some(note) = note {
+            out["note"] = json!(note);
+        }
+        if out["results"].as_array().is_some_and(Vec::is_empty) {
+            out["note"] = json!(match note {
+                Some(n) => format!("nothing matched; {n}"),
+                None => "nothing matched".to_string(),
+            });
+        }
+        Ok(self.with_links(out, self.student_links(student)))
     }
 
     // progress ----------------------------------------------------------------------------------

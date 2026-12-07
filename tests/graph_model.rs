@@ -770,6 +770,12 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         );
         let hits = embed::search_concepts(&mut r.conn, &fake, "parts of a whole", 3).unwrap();
         assert_eq!(hits[0].id, "fractions");
+        // Hybrid recall (src/recall.rs): the same hit, as one statement with the walk.
+        r.ran.insert(queries::RECALL.name);
+        let recalled =
+            keystone::recall::recall(&mut r.conn, Some(&fake), "parts of a whole", 3, 2, NOW)
+                .unwrap();
+        assert_eq!(recalled.results[0].id, "fractions");
         let n = graph::change(&mut r.conn, |_| Ok(())).unwrap().1;
         assert_eq!(n, 3, "fractions, division and ratios gain dependents");
         let deps: Vec<_> = graph_walk::concept_dependents(&mut r.conn, "fractions")

@@ -190,7 +190,7 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
     let c = &server.client;
 
     let tools = c.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
 
     // Add.
     call(
@@ -255,6 +255,18 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
     assert_eq!(why["blocking"][0]["id"], "fractions");
     let progress = call(c, "progress", json!({})).await;
     assert_eq!(progress["answers"]["total"], 2);
+    // Recall over the real binary (--embedder hash): ratios is a hit, fractions its prerequisite.
+    // The vector half may or may not have run yet (the sync is in the background); the keyword
+    // half finds ratios either way.
+    let recalled = call(c, "recall", json!({"text": "ratios"})).await;
+    assert_eq!(recalled["results"][0]["concept_id"], "ratios");
+    assert_eq!(recalled["results"][0]["why"], "direct_hit");
+    assert_eq!(recalled["results"][1]["concept_id"], "fractions");
+    assert_eq!(
+        recalled["results"][1]["reason"],
+        "prerequisite of Ratios (depth 1)"
+    );
+    assert!(!recalled.to_string().contains(MCQ_KEY), "{recalled}");
 
     // The deep links resolve on the running dashboard.
     let page = next["items"][0]["links"]["page"].as_str().unwrap();

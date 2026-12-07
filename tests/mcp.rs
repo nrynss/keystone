@@ -1,7 +1,7 @@
 //! T3.1: the MCP study tools, driven by an rmcp client over an in-process transport (the real
 //! stdio binary is in `tests/mcp_stdio.rs`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use keystone::dashboard::{self, ChangeFeed, ChangeKind};
 use keystone::embed::{self, Embedder, HashEmbedder};
 use keystone::mcp::stdio::HASH_DIM;
-use keystone::mcp::{EmbedderSource, Ids, Links, StudyServer, Syncer, Tools};
+use keystone::mcp::{EmbedderSource, Ids, Links, StudyServer, SyncOptions, Syncer, Tools};
 use keystone::queries;
 use keystone::schema::{EmbeddingContract, StoreConfig};
 use keystone::store::StoreManager;
@@ -55,6 +55,7 @@ struct Opts {
     capacity: usize,
     links: bool,
     syncer: Option<EmbedderSource>,
+    sync_options: SyncOptions,
     contract: EmbeddingContract,
 }
 
@@ -64,6 +65,7 @@ impl Default for Opts {
             capacity: 4,
             links: true,
             syncer: None,
+            sync_options: SyncOptions::default(),
             contract: EmbeddingContract::default(),
         }
     }
@@ -83,7 +85,7 @@ async fn fixture_with(o: Opts) -> Fx {
     let feed = ChangeFeed::new();
     let clock = TestClock::new(DAY1);
     let syncer = match o.syncer {
-        Some(src) => Syncer::start(manager.clone(), src),
+        Some(src) => Syncer::start_with(manager.clone(), src, o.sync_options),
         None => Syncer::disabled(),
     };
     let links = o
@@ -236,6 +238,7 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
             "grade_free_text",
             "next_to_study",
             "progress",
+            "recall",
             "submit_answer",
             "why",
         ]
@@ -770,6 +773,14 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
                 ("at_risk", json!({})),
                 ("due_for_review", json!({})),
                 ("progress", json!({})),
+                (
+                    "recall",
+                    json!({"text": "fractions ratios percentages", "depth": 4}),
+                ),
+                (
+                    "recall",
+                    json!({"text": "Which is a half? Type the number. Say it."}),
+                ),
             ] {
                 let r = call_raw(&fx.client, name, args.clone()).await;
                 assert_eq!(r.is_error, Some(false), "{name}");
@@ -1741,4 +1752,356 @@ fn the_mcp_layer_uses_only_the_safe_entry_points() {
         .count();
     assert_eq!(writes, 1);
     assert!(tools.contains("self.syncer.request(student)"));
+}
+
+// Recall (T5.3) -----------------------------------------------------------------------------------
+
+/// The hash embedder, ready at once, on a store made for it.
+fn hash_opts() -> Opts {
+    let hash = HashEmbedder::new(HASH_DIM);
+    Opts {
+        contract: hash.contract().clone(),
+        syncer: Some(EmbedderSource::Ready(Arc::new(hash))),
+        ..Opts::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_finds_hits_and_their_prerequisites_through_the_tool() {
+    let fx = fixture_with(hash_opts()).await;
+    seed(&fx).await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    let r = ok(&fx, "recall", json!({"text": "stuck on percentages"})).await;
+    assert_eq!(r["search"], "hybrid", "{r}");
+    assert_eq!((&r["limit"], &r["depth"]), (&json!(10), &json!(2)));
+    let rows = r["results"].as_array().unwrap();
+    let ids: Vec<&str> = rows
+        .iter()
+        .map(|x| x["concept_id"].as_str().unwrap())
+        .collect();
+    // Fractions holds up two concepts, Ratios one: both not started, so Fractions ranks first.
+    assert_eq!(ids, ["percentages", "fractions", "ratios"], "{r}");
+    assert_eq!(rows[0]["why"], "direct_hit");
+    assert_eq!(rows[0]["reason"], "direct hit");
+    assert_eq!(rows[0]["depth"], 0);
+    assert_eq!(rows[0]["relevance"], 1.0);
+    assert!(rows[0]["signals"]["similarity"].as_f64().unwrap() > 0.5);
+    assert!(rows[0]["signals"]["keyword_score"].as_f64().unwrap() > 0.0);
+    assert_eq!(rows[1]["why"], "prerequisite");
+    assert_eq!(
+        rows[1]["reason"],
+        "prerequisite of Percentages (depth 2, via Ratios)"
+    );
+    assert_eq!(
+        rows[1]["prerequisite_of"],
+        json!({"id": "percentages", "name": "Percentages"})
+    );
+    assert_eq!(rows[1]["via"], json!({"id": "ratios", "name": "Ratios"}));
+    assert_eq!(rows[1]["depth"], 2);
+    assert_eq!(rows[2]["reason"], "prerequisite of Percentages (depth 1)");
+    assert_eq!(rows[2]["depth"], 1);
+    // A walk-only concept ranks on structure alone.
+    for row in &rows[1..] {
+        assert_eq!(row["relevance"], 0.0);
+        assert_eq!(row["signals"]["similarity"], Json::Null);
+        let score = row["score"].as_f64().unwrap();
+        let structure = row["structure"].as_f64().unwrap();
+        assert!((score - 0.5 * structure).abs() < 1e-12, "{row}");
+    }
+    assert_eq!(
+        rows[0]["links"]["page"],
+        "http://127.0.0.1:7878/students/ann?concept=percentages"
+    );
+    // Bounds: depth 1 stops at ratios, depth 0 is the hits alone, limit cuts the list.
+    let d1 = ok(&fx, "recall", json!({"text": "percentages", "depth": 1})).await;
+    assert_eq!(d1["results"].as_array().unwrap().len(), 2, "{d1}");
+    let d0 = ok(&fx, "recall", json!({"text": "percentages", "depth": 0})).await;
+    assert_eq!(d0["results"].as_array().unwrap().len(), 1, "{d0}");
+    let l1 = ok(&fx, "recall", json!({"text": "percentages", "limit": 1})).await;
+    assert_eq!(l1["results"][0]["concept_id"], "percentages");
+    assert_eq!(l1["results"].as_array().unwrap().len(), 1);
+    // Nothing matched: an empty list and a note.
+    let none = ok(&fx, "recall", json!({"text": "photosynthesis"})).await;
+    assert_eq!(none["results"], json!([]));
+    assert_eq!(none["note"], "nothing matched");
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn recall_refuses_empty_long_and_control_text_and_out_of_range_bounds() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    for (args, code) in [
+        (json!({"text": ""}), "invalid_input"),
+        (json!({"text": "   "}), "invalid_input"),
+        (json!({"text": "x".repeat(1001)}), "input_too_large"),
+        (json!({"text": "rates\u{0007}"}), "invalid_input"),
+        (json!({"text": "two\nlines"}), "invalid_input"),
+        (json!({"text": "nul\u{0000}"}), "invalid_input"),
+        (json!({"text": "bidi \u{202E}"}), "invalid_input"),
+        (json!({"text": "rates", "limit": 0}), "invalid_input"),
+        (json!({"text": "rates", "limit": 51}), "invalid_input"),
+        (json!({"text": "rates", "depth": 5}), "invalid_input"),
+        (json!({"text": "rates", "extra": 1}), "invalid_input"),
+    ] {
+        let (got, msg) = refused(&fx, "recall", args.clone()).await;
+        assert_eq!(got, code, "{args}: {msg}");
+        assert!(msg.len() < 600, "{msg}");
+    }
+    // 1000 characters is accepted.
+    ok(&fx, "recall", json!({"text": "y".repeat(1000)})).await;
+}
+
+#[tokio::test]
+async fn recall_without_an_embedder_is_keyword_and_graph() {
+    // `--embedder none`: no model, concepts unembedded; recall still finds and walks.
+    let fx = fixture().await;
+    seed(&fx).await;
+    let r = ok(&fx, "recall", json!({"text": "ratios"})).await;
+    assert_eq!(r["search"], "keyword");
+    assert_eq!(
+        r["note"],
+        "no embedder is configured (--embedder none): keyword and graph only"
+    );
+    let ids: Vec<&str> = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["concept_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["ratios", "fractions"], "{r}");
+    assert_eq!(r["results"][0]["signals"]["similarity"], Json::Null);
+    assert!(
+        r["results"][0]["signals"]["keyword_score"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+}
+
+#[tokio::test]
+async fn recall_takes_no_writer_lock() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    // Hold ann's writer lock: recall, a read, still answers.
+    let _held = fx.tools.writers().lock("ann").await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        ok(&fx, "recall", json!({"text": "fractions"})),
+    )
+    .await
+    .expect("recall waited for the writer lock");
+    assert_eq!(r["results"][0]["concept_id"], "fractions");
+}
+
+// Retrying failed syncs ---------------------------------------------------------------------------
+
+/// Fails while `fail_left` is above zero (counting it down), then embeds like the hash embedder.
+/// Counts every call.
+struct Flaky {
+    inner: HashEmbedder,
+    fail_left: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Embedder for Flaky {
+    fn contract(&self) -> &EmbeddingContract {
+        self.inner.contract()
+    }
+    fn embed_texts(&self, texts: &[String]) -> keystone::Result<Vec<Vec<f32>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let failing = self
+            .fail_left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if failing {
+            return Err(keystone::Error::Embedding("flaky failure".into()));
+        }
+        self.inner.embed_texts(texts)
+    }
+}
+
+struct FlakyFx {
+    fx: Fx,
+    fail_left: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+async fn flaky_fixture(fail: usize, max_retries: u32) -> FlakyFx {
+    let hash = HashEmbedder::new(HASH_DIM);
+    let fail_left = Arc::new(AtomicUsize::new(fail));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fx = fixture_with(Opts {
+        contract: hash.contract().clone(),
+        syncer: Some(EmbedderSource::Ready(Arc::new(Flaky {
+            inner: hash,
+            fail_left: fail_left.clone(),
+            calls: calls.clone(),
+        }))),
+        sync_options: SyncOptions {
+            retry_every: Duration::from_millis(50),
+            max_retries,
+        },
+        ..Opts::default()
+    })
+    .await;
+    FlakyFx {
+        fx,
+        fail_left,
+        calls,
+    }
+}
+
+fn stored_vector(fx: &Fx, id: &str) -> Option<Vec<f32>> {
+    fx.manager
+        .with_connection("ann", |c| embed::stored_embedding(c, id))
+        .unwrap()
+}
+
+fn hash_vector(name: &str, description: &str) -> Vec<f32> {
+    embed::embed(
+        &HashEmbedder::new(HASH_DIM),
+        &[embed::concept_text(name, description)],
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// Waits (at most 10 s) until `f` holds.
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !f() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_sync_is_retried_on_a_later_tick_without_a_new_request() {
+    let FlakyFx { fx, calls, .. } = flaky_fixture(1, 5).await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "fractions", "name": "Fractions", "description": "Parts"}]}),
+    )
+    .await;
+    // The first sync fails: the concept has no vector and the student is on the retry list.
+    eventually("the first sync ran", || calls.load(Ordering::SeqCst) >= 1).await;
+    // The retry tick (50 ms) syncs it again, with no request from any tool.
+    eventually("the retry embedded the concept", || {
+        stored_vector(&fx, "fractions").is_some()
+    })
+    .await;
+    assert_eq!(
+        stored_vector(&fx, "fractions"),
+        Some(hash_vector("Fractions", "Parts"))
+    );
+    eventually("a success clears the retry list", || {
+        fx.tools.syncer().retrying().is_empty()
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "one failure, one retry");
+    // Nothing is left to retry, so nothing runs again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_concept_left_by_a_failed_sync_is_found_by_its_text_and_retried() {
+    // Both concepts are embedded; then one is renamed behind the syncer's back (the raw query,
+    // no sync), so its embedding_text no longer matches its text. The next sync fails; the retry
+    // finds exactly that concept by its text and re-embeds it.
+    let FlakyFx {
+        fx,
+        fail_left,
+        calls,
+    } = flaky_fixture(0, 5).await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [
+            {"id": "fractions", "name": "Fractions", "description": "Parts"},
+            {"id": "ratios", "name": "Ratios", "prerequisites": ["fractions"]},
+        ]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_vector(&fx, "fractions"),
+        Some(hash_vector("Fractions", "Parts"))
+    );
+    let ratios = stored_vector(&fx, "ratios");
+    assert!(ratios.is_some());
+    fx.manager
+        .with_connection("ann", |c| {
+            queries::UPDATE_CONCEPT.run(
+                c,
+                queries::params([
+                    ("id", queries::s("fractions")),
+                    ("name", queries::s("Fractions")),
+                    ("description", queries::s("Parts of a whole")),
+                ]),
+            )
+        })
+        .unwrap();
+    // Recall still finds it by its new words while its vector is stale.
+    let r = ok(&fx, "recall", json!({"text": "whole"})).await;
+    assert_eq!(r["results"][0]["concept_id"], "fractions", "{r}");
+    // The next sync fails (as a write that lost its conflict retries would).
+    let before = calls.load(Ordering::SeqCst);
+    fail_left.store(1, Ordering::SeqCst);
+    fx.tools.syncer().request("ann");
+    eventually(
+        "the sync failed and the retry re-embedded the stale concept",
+        || stored_vector(&fx, "fractions") == Some(hash_vector("Fractions", "Parts of a whole")),
+    )
+    .await;
+    // One failed call and one retry, each embedding only the stale concept.
+    assert_eq!(calls.load(Ordering::SeqCst), before + 2);
+    assert_eq!(stored_vector(&fx, "ratios"), ratios);
+    eventually("a success clears the retry list", || {
+        fx.tools.syncer().retrying().is_empty()
+    })
+    .await;
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_are_bounded() {
+    // A model that always fails: one sync plus max_retries (2) retries, then the student is
+    // dropped from the retry list until its next request.
+    let FlakyFx { fx, calls, .. } = flaky_fixture(usize::MAX, 2).await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "fractions", "name": "Fractions"}]}),
+    )
+    .await;
+    eventually("three syncs ran", || calls.load(Ordering::SeqCst) >= 3).await;
+    eventually("the student was dropped from the retry list", || {
+        fx.tools.syncer().retrying().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "1 sync + 2 retries, then no more"
+    );
+    assert_eq!(stored_vector(&fx, "fractions"), None);
+    // A new request starts over.
+    fx.tools.syncer().request("ann");
+    eventually("a new request syncs again", || {
+        calls.load(Ordering::SeqCst) >= 4
+    })
+    .await;
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
 }

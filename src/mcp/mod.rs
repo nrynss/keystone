@@ -30,12 +30,12 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router
 
 pub use error::ToolError;
 pub use links::Links;
-pub use sync::{EmbedderSource, Syncer};
+pub use sync::{EmbedderSource, SyncOptions, Syncer};
 pub use tools::{Clock, Ids, ToolResult, Tools, wall_clock};
 
 use tools::{
     AddConceptsInput, AddMaterialInput, AddQuestionsInput, GetQuestionInput, GradeFreeTextInput,
-    ListInput, NextToStudyInput, ProgressInput, SubmitAnswerInput, WhyInput,
+    ListInput, NextToStudyInput, ProgressInput, RecallInput, SubmitAnswerInput, WhyInput,
 };
 
 /// What the server tells the client about itself (`initialize`'s `instructions`).
@@ -44,7 +44,9 @@ only answers Keystone grades itself (mcq, numeric, short_exact) count, spread ov
 Typical flow: add_material and add_concepts (with prerequisites) from what the student is \
 studying, add_questions for each concept, then next_to_study to pick a concept, get_question to \
 ask (never invent the answer key in chat), submit_answer with the student's answer exactly as \
-given, and why / progress / at_risk / due_for_review to explain where they stand. free_text \
+given, and why / progress / at_risk / due_for_review to explain where they stand. When the \
+student says what they are stuck on (\"confused about rates\"), recall finds the matching \
+concepts and the weak prerequisites under them. free_text \
 answers are graded by you with grade_free_text and never count as mastery evidence. Responses \
 carry dashboard links (links.page) the student can open to check any claim.";
 
@@ -243,6 +245,17 @@ impl StudyServer {
     )]
     async fn due_for_review(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
         to_call_result(self.tools.due_for_review(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "Find what the student means and what may be behind it: concepts matching the \
+        text (by meaning and by keyword) and their prerequisites, walked through the concept graph, \
+        ranked half on how weak and load-bearing each is (status, recent slips, dependents) and \
+        half on how well it matches. Each result says why it is there: a direct hit, or a \
+        prerequisite of a hit at some depth. Read-only."
+    )]
+    async fn recall(&self, Parameters(input): Parameters<RecallInput>) -> CallToolResult {
+        to_call_result(self.tools.recall(&self.student, input).await)
     }
 
     #[tool(

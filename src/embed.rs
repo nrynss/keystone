@@ -657,7 +657,7 @@ fn hits(r: relate::QueryResult) -> Result<Vec<ConceptHit>> {
 }
 
 /// The search text, trimmed and cut to [`MAX_QUERY_CHARS`] characters.
-fn clip(text: &str) -> &str {
+pub(crate) fn clip(text: &str) -> &str {
     let text = text.trim();
     match text.char_indices().nth(MAX_QUERY_CHARS) {
         Some((i, _)) => &text[..i],

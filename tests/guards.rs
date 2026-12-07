@@ -348,6 +348,20 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
             }
             "vector_search_keyword" => params([("text", s("k")), ("limit", Value::Int(5))]),
             "vector_read_embedding" => params([("id", s("k"))]),
+            "recall" => params([
+                (
+                    "embedding",
+                    Value::List(std::sync::Arc::new(vec![Value::Float(0.05); 384])),
+                ),
+                ("dim", Value::Int(384)),
+                ("min_similarity", Value::Float(0.5)),
+                ("terms", s("k p")),
+                ("candidates", Value::Int(10)),
+                ("limit", Value::Int(5)),
+                ("depth", Value::Int(4)),
+                ("rrf_k", Value::Float(60.0)),
+                ("now", s(NOW)),
+            ]),
             _ => Params::new(),
         }
     };
