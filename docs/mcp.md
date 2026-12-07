@@ -83,7 +83,7 @@ Nothing in `src/mcp/` opens a database or a connection another way (a test scans
 of them fail. `Tools` now serialises writes per student with an async lock (`mcp::WriterLocks`,
 `Tools::writers()`, keyed by student id so T3.2's HTTP routing shares it): `add_material`,
 `add_concepts`, `add_questions`, `submit_answer` and `grade_free_text` take it; `get_question`,
-`why`, `at_risk` and `progress` only read and stay concurrent. `next_to_study` and
+`why`, `at_risk`, `progress` and `recall` only read and stay concurrent. `next_to_study` and
 `due_for_review` apply due reviews, so they first check read-only (`mastery::list_due_for_review`)
 and take the lock only when a review is due, re-checking under it (`apply_due_reviews` is
 idempotent); with nothing due, a slow write does not delay them. A call takes its in-flight permit before the lock, so
@@ -108,13 +108,16 @@ where the prefix is the process start time in base 36: unique across restarts an
 
 ### Embeddings
 
-No T3.1 tool searches concepts, so the default is `--embedder none`: no model is loaded and nothing
-is downloaded; new stores get the default (BGE) embedding contract and concepts stay unembedded
-until a process with `bge` syncs them.
+The default is `--embedder none`: no model is loaded and nothing is downloaded; new stores get the
+default (BGE) embedding contract and concepts stay unembedded until a process with `bge` syncs
+them. `recall` still works then, as **keyword plus graph**: the vector half of its search is
+skipped and it says so (`search: "keyword"` and a `note`). With `bge` or `hash` it is hybrid
+(`search: "hybrid"`) once the embedder is ready; while `bge` is still loading at startup, recall
+is keyword plus graph and its note says the model is loading.
 
 * `--embedder bge` (`BAAI/bge-small-en-v1.5` through fastembed): the weights (about 128 MB) are
-  downloaded **on first use**, into `FASTEMBED_CACHE_DIR` if set, else `HF_HOME`, else
-  `.fastembed_cache` in the working directory. The model is loaded by the background sync task at
+  downloaded **on first use**, into `HF_HOME` if set (fastembed prefers it), else
+  `FASTEMBED_CACHE_DIR`, else `.fastembed_cache` in the working directory. The model is loaded by the background sync task at
   startup, never on a request; until it is loaded, concepts wait, and if it fails to load, syncing
   is off for that process (logged).
 * `--embedder hash` (`HashEmbedder`, hashed words, 384 dims): no model, for tests and offline use.
@@ -132,6 +135,31 @@ sync that failed) is repaired off the request path. No tool renames concepts in 
 (through `embed::update_concept`), note that it returns `UpdatedConcept { updated, embedded }`:
 once `updated` is true the rename has committed even if `embedded` is an `Err`, so the tool must
 report success (the next sync repairs the vector).
+
+**Failed syncs are retried.** A background sync that fails (a vector write that lost all five
+conflict retries, a model error) or that skipped concepts renamed between its read and its write
+leaves those concepts stale: their `embedding_text` no longer matches their text. The student goes
+on a retry list, and a later tick of the sync task (`SyncOptions::retry_every`, 30 s after the
+failure) syncs them again with no request needed; `sync_embeddings` finds exactly the concepts
+whose `embedding_text` differs from `concept_text` or that have no vector, so a retry embeds only
+what is stale. It is bounded and cheap: only students whose last sync failed are retried, each at
+most once per tick, a retry reads one row per concept (no vectors), and after
+`SyncOptions::max_retries` (5) failed retries in a row the student is dropped from the list
+(logged) until its next request; `max_retries` 0 means a failed sync is never retried. A success
+clears it. Until the retry lands, recall still finds a stale concept by its new words (keyword
+half).
+
+**A sync never creates a store.** The sync task opens a student's store with
+`StoreManager::existing_store`: a student with no store file (never created, or deleted or moved
+since the request) has nothing to sync and leaves the retry list, so neither a request nor a timer
+retry can recreate an empty store.
+
+**The embedder is shared with recall.** `Syncer::embedder()` hands the read tools the sync task's
+embedder once it is ready, so `recall` embeds its search text with the same model (one short
+text, about 24 ms with bge, on the tool's blocking thread; the model's mutex may make it wait for
+a sync batch in progress). If that embedder is another model than the one a student's guide
+was embedded with, recall does not use it for that guide: it is keyword plus graph, with a
+`note` saying so.
 
 ## Streamable HTTP
 
@@ -335,11 +363,44 @@ Results are returned as `structuredContent` (and the same JSON as text). Most ca
 | `why` | `concept_id` | `study::why`: status, dates, `evidence_count`, `direct_prerequisites`, `required_by`, `gates` (`distinct_days`, `distinct_questions`, `spread`, `score`, `cooldown`, each with current, required and met), `prerequisites`, `blocking`, `blocking_chains` |
 | `at_risk` | `limit` (1-100, default 20) | `at_risk` (`study::at_risk`: mastered concepts with `slipped_prerequisites`, each with its `path`), `total`, `load_bearing` (`study::load_bearing_warnings` with their `message`), `total_load_bearing` |
 | `due_for_review` | `limit` (1-100, default 20) | `due`: `{concept_id, name, dependents, review_interval_days, due_at, links}`, most depended on first; `total`; `newly_due`: the `mastered -> due` transitions it applied (`{concept_id, from, to, at, reason}`) |
+| `recall` | `text` (one line, 1-1000), `limit` (1-50, default 10), `depth` (0-4, default 2) | `search` (`hybrid` or `keyword`), `limit`, `depth`, `results`: `{concept_id, name, description, status, dependents, recent_slips, why (direct_hit / prerequisite), reason ("direct hit", "prerequisite of Rates (depth 2, via Ratios)", "prerequisite of Ratios and Percentages (depth 1)"), depth, prerequisite_of [{id, name}] (every hit it is a prerequisite of; [] for a hit), via {id, name} or null, score, relevance, structure, anchor, signals {vector, keyword, cosine, keyword_score, matched_terms, need, slips, load}, links}` best first; `scoring` (the formula in words); `note` when keyword-only (no embedder, still loading, another model, the model failed) or nothing matched. Read-only, no writer lock. See below |
 | `progress` | none | `concepts {total, by_status}` (every rung), `questions`, `answers {total, keystone_graded {total, correct, wrong}, model_graded {total, correct, wrong, ungraded}, first_at, last_at}`, `review {due, becoming_due}` |
 
 `next_to_study` and `due_for_review` first apply `mastery::apply_due_reviews` (a write): a mastered
 concept whose review interval has elapsed becomes `due`, with a `MasteryChange` saying why, so the
 study order sees it. `progress` only reads; its `becoming_due` counts those not yet moved.
+
+### Recall
+
+`recall` is `recall::recall` (`docs/graph-model.md`, "Recall"): one Relate statement that searches
+by vector and by keyword, scores each hit on absolute relevance, walks `REQUIRES` from the hits
+to their prerequisites (`depth` hops, each concept once at its shortest depth) and ranks every
+result
+
+```
+score     = 0.5 relevance + 0.5 anchor x structure
+relevance = 1 - (1 - vector)(1 - keyword); 0 for a prerequisite the walk found that the search
+            did not
+vector    = clamp((cos - floor) / (full - floor), 0, 1), by the model's calibration
+            (bge-small-en-v1.5: floor 0.66, full 0.82, measured; docs/graph-model.md)
+keyword   = share of the search's content words (stopwords left out) found as whole words in the
+            concept's name or description
+anchor    = a hit's own relevance; a prerequisite's best hit's relevance
+structure = 0.5 need + 0.25 slips + 0.25 load
+need      = slipped 1.0, due 0.8, not_started 0.7, seen 0.6, practising 0.35, mastered 0
+slips     = min(slips in the last 30 days, 3) / 3
+load      = dependents / the most dependents of any concept in the guide
+```
+
+ties by depth, then id. A hit needs relevance 0.1 or more, so gibberish finds nothing
+(`note: "nothing matched"`), and structure counts only as far as the search is relevant: a
+slipped, load-bearing concept that barely matches cannot outrank the real match. A prerequisite
+lists every hit it is a prerequisite of at its depth (`prerequisite_of`, most relevant first); the
+`reason` names up to three, then "N more". So "confused about rates" brings up Rates, then the prerequisites most
+likely to be behind the confusion: slipped or never-studied ones that much rests on first, mastered
+ones last. The text is one-line (no control or bidi characters), 1 to 1000 characters; it is never
+stored. `recall` reads concepts and mastery changes only, never questions or keys (the key scan
+covers it).
 
 ### Answers and keys
 

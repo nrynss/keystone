@@ -479,6 +479,8 @@ queries! {
     VECTOR_SEARCH_NEAREST => "vector_search_nearest",
     VECTOR_SEARCH_KEYWORD => "vector_search_keyword",
     VECTOR_READ_EMBEDDING => "vector_read_embedding",
+    // Hybrid recall (src/recall.rs): both searches, the prerequisite walk and the ranking.
+    RECALL => "recall",
 }
 
 /// The schema statements, in the order they are applied.

@@ -179,6 +179,15 @@ async fn study(peer: &Peer<RoleClient>, tag: &str) -> (Json, Json) {
     let next = ok(peer, "next_to_study", json!({})).await;
     let progress = ok(peer, "progress", json!({})).await;
     assert_eq!(progress["answers"]["total"], 1, "{progress}");
+    // Recall over HTTP finds only this student's concept.
+    let recalled = ok(peer, "recall", json!({"text": tag})).await;
+    let found: Vec<&str> = recalled["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["concept_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(found, [format!("{tag}-c")], "{recalled}");
     (answer, next)
 }
 
@@ -198,7 +207,7 @@ async fn two_students_at_once_over_http_each_land_in_their_own_store() {
         server.mcp_url("Bob%20Smith")
     ))
     .await;
-    assert_eq!(ann.list_all_tools().await.unwrap().len(), 11);
+    assert_eq!(ann.list_all_tools().await.unwrap().len(), 12);
 
     let ((ann_answer, ann_next), (bob_answer, bob_next)) =
         tokio::join!(study(ann.peer(), "ann"), study(bob.peer(), "bob"));
