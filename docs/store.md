@@ -15,14 +15,19 @@ m.shutdown()?;                        // checkpoint everything, refuse new opens
 `<data_dir>/<id>.rl`. An id is 1 to 64 characters of `a-z`, `0-9`, `-`, `_`, starting with a
 letter or digit. No dots, separators, spaces, NULs or uppercase, so there is no path traversal,
 no hidden file, and no collision on a case-insensitive filesystem. Anything else is
-`Error::BadStudentId`, and nothing touches the disk. The HTTP layer should map its own student
-identity onto this format (for example a slug or a hash) before calling the manager.
+`Error::BadStudentId`, and nothing touches the disk. The HTTP transport maps its own student
+identity onto this format (`mcp::http::store_id`: the identity itself when it already is a safe
+id, else a slug plus a 64-bit SHA-256 suffix; `docs/mcp.md`, "Identity to store id").
 
 ## Open and create
 
 A missing student is created with `schema::open` and the manager's `StoreConfig`; an existing
 file is opened and the schema re-applied and version-checked (`Error::SchemaVersion` on a
 mismatch). An existing store keeps its own timezone and embedding contract.
+
+`StoreManager::store_in_zone(id, Some(tz))` is `store` with the manager's config but the IANA zone
+`tz` for a store it creates (checked first: `Error::BadTimezone`, nothing created). The HTTP
+transport uses it so a new student's store gets the zone from their URL.
 
 Read-only callers (such as the dashboard) use `StoreManager::existing_store` instead of `store`:
 it returns `Ok(None)` without creating a file or evicting cached stores when no regular `.rl`

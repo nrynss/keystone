@@ -409,12 +409,21 @@ pub struct Tools {
 /// returns; reads take no lock. Students never wait on each other. The background embedding sync
 /// does not take it (it would hold it while the model runs); the conflicts it can still cause are
 /// retried with a jittered backoff (`graph::conflict_backoff`).
+///
+/// **Bounded.** The map holds one entry per student seen. Once it has more than
+/// [`WriterLocks::PRUNE_AT`] entries, every insert first forgets the entries nobody holds or
+/// waits for, so it never holds more than `PRUNE_AT` idle entries plus one per writer that is
+/// running or queued; and a queued writer holds a tool-call permit, which the in-flight gate
+/// caps. Many HTTP students therefore cost at most `PRUNE_AT` idle entries.
 #[derive(Debug, Default)]
 pub struct WriterLocks {
     map: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl WriterLocks {
+    /// Entries kept before idle ones are pruned.
+    pub const PRUNE_AT: usize = 1024;
+
     /// Waits for `student`'s writer lock. Hold the guard for the length of the write.
     pub async fn lock(&self, student: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
@@ -422,13 +431,26 @@ impl WriterLocks {
                 .map
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.len() > 1024 {
-                // Forget locks nobody holds or waits for.
+            if map.len() >= Self::PRUNE_AT && !map.contains_key(student) {
+                // Forget locks nobody holds or waits for (the map's own reference is the 1).
                 map.retain(|_, l| Arc::strong_count(l) > 1);
             }
             map.entry(student.to_string()).or_default().clone()
         };
         lock.lock_owned().await
+    }
+
+    /// Entries in the map now (held, queued and idle).
+    pub fn len(&self) -> usize {
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Whether the map is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -487,6 +509,28 @@ impl Tools {
     /// The per-student writer locks (shared by every transport that uses these tools).
     pub fn writers(&self) -> &WriterLocks {
         &self.writers
+    }
+
+    /// Opens `student`'s store through the [`StoreManager`], creating it in the IANA zone
+    /// `timezone` if it is new (`None`: the manager's zone). An existing store keeps its own
+    /// zone. The HTTP transport calls this before a tool call that names a zone, so the first
+    /// contact decides a new student's zone. Counted as in-flight work, like a tool call.
+    pub async fn open_student(&self, student: &str, timezone: Option<&str>) -> ToolResult {
+        store::validate_student_id(student)?;
+        let permit = self.gate.enter()?;
+        let manager = self.manager.clone();
+        let student = student.to_string();
+        let timezone = timezone.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let store = manager.store_in_zone(&student, timezone.as_deref())?;
+            Ok(json!({ "student": student, "timezone": store.meta().timezone }))
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "tool task failed");
+            ToolError::internal()
+        })?
     }
 
     /// Runs `f` on a blocking thread with one `StoreConn` to `student`'s store, obtained from the
@@ -939,13 +983,28 @@ impl Tools {
         check_range("limit", limit, 1, MAX_NEXT)?;
         let now = self.now()?;
         let ids = self.ids.clone();
-        let (newly_due, items) = self
-            .with_writer(student, move |conn| {
-                let newly_due = apply_due(conn, &now, &ids)?;
-                let items = study::next_to_study(conn, &now, limit as usize)?;
-                Ok((newly_due, items))
+        // Read first: only when a review is due does this call need the writer lock.
+        let read_now = now.clone();
+        let read = self
+            .with_store(student, move |conn| {
+                if !mastery::list_due_for_review(conn, &read_now)?.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(study::next_to_study(conn, &read_now, limit as usize)?))
             })
             .await?;
+        let (newly_due, items) = match read {
+            Some(items) => (Vec::new(), items),
+            // Re-checked under the lock: another writer may have applied them meanwhile.
+            None => {
+                self.with_writer(student, move |conn| {
+                    let newly_due = apply_due(conn, &now, &ids)?;
+                    let items = study::next_to_study(conn, &now, limit as usize)?;
+                    Ok((newly_due, items))
+                })
+                .await?
+            }
+        };
         if !newly_due.is_empty() {
             self.feed.publish(student, ChangeKind::Mastery);
         }
@@ -1107,30 +1166,29 @@ impl Tools {
         check_range("limit", limit, 1, MAX_LIST)?;
         let now = self.now()?;
         let ids = self.ids.clone();
-        let (newly_due, due) = self
-            .with_writer(student, move |conn| {
-                // Mastered concepts whose interval has elapsed become `due` now (recorded as
-                // MasteryChanges), then every `due` concept is listed.
-                let newly_due = apply_due(conn, &now, &ids)?;
-                let all = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
-                let mut due = Vec::new();
-                for c in all {
-                    if c["status"] != json!(Status::Due.as_str()) {
-                        continue;
-                    }
-                    let id = c["id"].as_str().unwrap_or_default().to_string();
-                    let report = mastery::evaluate_concept(conn, &id, &now)?;
-                    due.push((c, report));
+        // Read first: only when a review is due does this call need the writer lock.
+        let read_now = now.clone();
+        let read = self
+            .with_store(student, move |conn| {
+                if !mastery::list_due_for_review(conn, &read_now)?.is_empty() {
+                    return Ok(None);
                 }
-                due.sort_by(|(a, _), (b, _)| {
-                    b["dependents"]
-                        .as_i64()
-                        .cmp(&a["dependents"].as_i64())
-                        .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-                });
-                Ok((newly_due, due))
+                Ok(Some(list_due(conn, &read_now)?))
             })
             .await?;
+        let (newly_due, due) = match read {
+            Some(due) => (Vec::new(), due),
+            None => {
+                self.with_writer(student, move |conn| {
+                    // Re-checked under the lock (another writer may have applied them):
+                    // mastered concepts whose interval has elapsed become `due` now (recorded
+                    // as MasteryChanges), then every `due` concept is listed.
+                    let newly_due = apply_due(conn, &now, &ids)?;
+                    Ok((newly_due, list_due(conn, &now)?))
+                })
+                .await?
+            }
+        };
         if !newly_due.is_empty() {
             self.feed.publish(student, ChangeKind::Mastery);
         }
@@ -1387,6 +1445,30 @@ fn check_range(field: &str, v: u32, min: u32, max: u32) -> Result<(), ToolError>
         )));
     }
     Ok(())
+}
+
+/// Every `due` concept with its evaluation, most depended on first (then by id). Read-only.
+fn list_due(
+    conn: &mut relate::Connection,
+    now: &str,
+) -> crate::Result<Vec<(Json, mastery::LadderReport)>> {
+    let all = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+    let mut due = Vec::new();
+    for c in all {
+        if c["status"] != json!(Status::Due.as_str()) {
+            continue;
+        }
+        let id = c["id"].as_str().unwrap_or_default().to_string();
+        let report = mastery::evaluate_concept(conn, &id, now)?;
+        due.push((c, report));
+    }
+    due.sort_by(|(a, _), (b, _)| {
+        b["dependents"]
+            .as_i64()
+            .cmp(&a["dependents"].as_i64())
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+    Ok(due)
 }
 
 /// [`mastery::apply_due_reviews`] with server-made change ids, each paired with its concept id

@@ -30,7 +30,7 @@ use crate::store::{self, StoreManager};
 pub const HASH_DIM: i64 = 384;
 
 /// How long shutdown waits for each stage (running tool calls, the sync, the dashboard).
-const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which embedder writes concept vectors (`--embedder`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +247,7 @@ async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 
 /// Installs the Ctrl-C (SIGINT) and, on Unix, SIGTERM handlers now (registered before this
 /// returns, so no signal is missed later in startup); the receiver turns `true` on the first one.
-fn install_stop() -> watch::Receiver<bool> {
+pub(crate) fn install_stop() -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(false);
     #[cfg(unix)]
     {

@@ -6,4 +6,4 @@ Work is tracked on the project board: one milestone per phase, one issue per tas
 
 The read-only dashboard (`keystone serve`, `web/`) is described in `docs/dashboard.md`.
 
-The MCP server (`keystone serve --stdio --student ID`, `src/mcp/`), its study tools and error codes are described in `docs/mcp.md`.
+The MCP server (`keystone serve --stdio --student ID` for one student on stdin/stdout, or `keystone serve --http` for every student over streamable HTTP at `http://127.0.0.1:7878/students/{student}/mcp`, `src/mcp/`, `src/serve.rs`), its study tools and error codes are described in `docs/mcp.md`.

@@ -212,9 +212,32 @@ impl StoreManager {
         lock(&self.inner).slots.len()
     }
 
+    /// The config new stores are created with.
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
+    }
+
     /// The student's store, opening (and creating, if new) it when it is not cached.
     pub fn store(&self, student: &str) -> Result<Arc<Store>> {
-        match self.open(student, true)? {
+        match self.open(student, true, &self.config)? {
+            Some(store) => Ok(store),
+            None => unreachable!("open with create always returns a store"),
+        }
+    }
+
+    /// [`Self::store`], but a store created by this call gets the IANA zone `timezone` instead
+    /// of the manager's (`None`: the manager's). An existing store keeps its own zone: the zone
+    /// only matters on creation. An unknown zone is [`Error::BadTimezone`] and creates nothing.
+    pub fn store_in_zone(&self, student: &str, timezone: Option<&str>) -> Result<Arc<Store>> {
+        let Some(tz) = timezone else {
+            return self.store(student);
+        };
+        crate::time::check_timezone(tz)?;
+        let config = StoreConfig {
+            timezone: tz.to_string(),
+            ..self.config.clone()
+        };
+        match self.open(student, true, &config)? {
             Some(store) => Ok(store),
             None => unreachable!("open with create always returns a store"),
         }
@@ -227,10 +250,15 @@ impl StoreManager {
     /// microsecond between the `symlink_metadata` check under the slot lock and `schema::open`
     /// would still create a fresh empty store; closing that tiny window requires an upstream flag.
     pub fn existing_store(&self, student: &str) -> Result<Option<Arc<Store>>> {
-        self.open(student, false)
+        self.open(student, false, &self.config)
     }
 
-    fn open(&self, student: &str, create: bool) -> Result<Option<Arc<Store>>> {
+    fn open(
+        &self,
+        student: &str,
+        create: bool,
+        config: &StoreConfig,
+    ) -> Result<Option<Arc<Store>>> {
         let path = self.path_for(student)?;
         // Fast path for non-creating callers: return an already-cached store (bumping LRU), or
         // return None without inserting a slot or evicting anything when no regular file exists.
@@ -302,7 +330,7 @@ impl StoreManager {
             self.forget_if_idle(student, &slot); // do not leave an empty slot behind
             return Ok(None);
         }
-        let (db, meta) = match schema::open(&path, &self.config) {
+        let (db, meta) = match schema::open(&path, config) {
             Ok(opened) => opened,
             Err(e) => {
                 drop(guard);

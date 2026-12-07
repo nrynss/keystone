@@ -9,20 +9,22 @@ fastembed = { version = "7.8.0", default-features = false, features = ["hf-hub-r
 jiff = { version = "1.1.0", features = ["tzdb-bundle-always"] }
 mime_guess = "2.0.5"
 relate = "1.5.0"
-rmcp = { version = "3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
 rust-embed = { version = "8.14.0", features = ["interpolate-folder-path", "debug-embed"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-util = "0.7.20"
+tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 http-body-util = "0.1.5"
-rmcp = { version = "3.12.1", default-features = false, features = ["client", "transport-child-process"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tempfile = "3.27.0"
-tower = "0.5.3"

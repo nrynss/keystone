@@ -241,15 +241,7 @@ async fn page(method: Method, uri: Uri) -> Response {
 
 /// Host check (DNS rebinding) and security headers.
 async fn guard(req: Request, next: Next) -> Response {
-    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
-    let host_ok = match hosts.as_slice() {
-        [h] => h.to_str().is_ok_and(is_loopback_host),
-        [] => req
-            .uri()
-            .authority()
-            .is_some_and(|a| is_loopback_host(a.as_str())),
-        _ => false,
-    };
+    let host_ok = host_allowed(&req);
     let trimmed = req.uri().path().trim_start_matches('/');
     let is_api = trimmed == "api" || trimmed.starts_with("api/");
     let mut res = if host_ok {
@@ -294,8 +286,23 @@ async fn guard(req: Request, next: Next) -> Response {
     res
 }
 
+/// The host allowlist (DNS rebinding): exactly one `Host` header (or, with none, the request
+/// target's authority) naming a loopback host ([`is_loopback_host`]). Shared with the MCP HTTP
+/// transport.
+pub(crate) fn host_allowed<B>(req: &axum::http::Request<B>) -> bool {
+    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+    match hosts.as_slice() {
+        [h] => h.to_str().is_ok_and(is_loopback_host),
+        [] => req
+            .uri()
+            .authority()
+            .is_some_and(|a| is_loopback_host(a.as_str())),
+        _ => false,
+    }
+}
+
 /// `localhost`, `127.0.0.1` or `[::1]` (any letter case), with an optional valid port (1..=65535).
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let valid_port = |p: &str| {
         !p.is_empty()
             && p.bytes().all(|b| b.is_ascii_digit())
