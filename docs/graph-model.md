@@ -511,10 +511,14 @@ nothing.
 
 **Who triggers a sync.** `embed::add_concepts` and `embed::update_concept` (the `update_concept`
 query, then a sync) sync themselves. Anything that writes concepts another way
-(`graph::add_concepts` alone, the raw `update_concept` query) leaves them for the next sync: the
-MCP layer (T3.1) must call the `embed` wrappers, or `embed::sync_embeddings` after its own writes.
+(`graph::add_concepts` alone, the raw `update_concept` query) leaves them for the next sync.
 Until then a renamed concept keeps its old vector (still found by its new words through the
-keyword half).
+keyword half). The MCP server writes concepts with `graph::add_concepts` and queues a sync on a
+background task (`mcp::Syncer`), so no sync runs on a request (`docs/mcp.md`, "Embeddings").
+
+`embed::update_concept` returns `UpdatedConcept { updated, embedded }`: once `updated` is true the
+rename has committed, even if the sync after it failed (`embedded` is then the `Err`), so a caller
+never reports a committed rename as failed; the next sync repairs the vector.
 
 **Cost of a sync, and its bounds.** Every sync reads one row per concept (name, description,
 stored text; never the vectors) and embeds all that need it, 64 per batch and statement. There is

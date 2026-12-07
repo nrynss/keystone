@@ -16,9 +16,14 @@ pub mod tools;
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ServerCapabilities,
+    ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 
 pub use error::ToolError;
 pub use links::Links;
@@ -191,6 +196,32 @@ impl StudyServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for StudyServer {
+    /// The router's call, with one change: arguments that do not match a tool's input type
+    /// (unknown field, wrong type, unknown question kind) come back from `rmcp` as a plain-text
+    /// tool error; they are given the `invalid_input` code like every other refusal.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let tcc = ToolCallContext::new(self, request, context);
+        match self.tool_router.call(tcc).await? {
+            CallToolResponse::Complete(r)
+                if r.is_error == Some(true) && r.structured_content.is_none() =>
+            {
+                let text: Vec<String> = r
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                Ok(CallToolResponse::Complete(to_call_result(Err(
+                    ToolError::invalid(text.join(" ")),
+                ))))
+            }
+            other => Ok(other),
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("keystone", env!("CARGO_PKG_VERSION")))

@@ -298,11 +298,18 @@ async fn unknown_fields_and_wrong_types_are_refused_by_the_schema() {
             .client
             .call_tool(CallToolRequestParams::new(name).with_arguments(args))
             .await;
-        // Refused before the tool runs: a protocol error (invalid params) or a tool error.
-        match r {
-            Err(_) => {}
-            Ok(r) => assert_eq!(r.is_error, Some(true), "{name} accepted bad arguments"),
-        }
+        // Refused before the tool runs, as a typed tool error like any other refusal.
+        let r = r.unwrap();
+        assert_eq!(r.is_error, Some(true), "{name} accepted bad arguments");
+        let v = r.structured_content.expect("structured error");
+        assert_eq!(v["code"], "invalid_input", "{name}: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("failed to deserialize parameters"),
+            "{v}"
+        );
     }
     // Nothing was written.
     let p = ok(&fx, "progress", json!({})).await;
