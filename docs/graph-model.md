@@ -577,3 +577,38 @@ before changing anything, if the store's version is not exactly this build's: a 
 mean things this build does not know, and there is no migration for an older one. `schema::open_read_only(path)`
 opens a store without applying anything (for the dashboard) and returns its Meta, with the same
 version check.
+
+## Simulation
+
+`keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]` (`src/simulate.rs`) writes a
+fresh `.rl` holding a seeded, simulated study history and prints a summary. It refuses to
+overwrite an existing path and does not create a missing parent directory. The store is built in a
+temporary file next to `PATH` and linked into place only on success, so a failed run leaves
+nothing and can be retried. Flags may not repeat; a bad value names its flag. It is used to tune
+the ladder numbers and to build the sample guide.
+
+- **Only public APIs.** The built-in curriculum (13 algebra concepts, six levels deep, mcq,
+  numeric, short-exact and free-text questions) goes in through `graph::add_concepts` and
+  `grade::create_question`; every answer through `mastery::submit_and_evaluate`; due reviews
+  through `mastery::apply_due_reviews`; the student picks concepts from `study::next_to_study`.
+- **Simulated time, one seed.** Event time starts at `2026-09-07T00:00:00Z` and is never read
+  from the clock. A SplitMix64 PRNG seeded by `--seed` makes every choice; ids are counters
+  (`a00001`, `m00001`). No hash-map order reaches a write.
+- **The student.** Per concept a skill (rises with every answer) and a memory stability in days
+  (multiplied by 1.9 for practice after a gap of half a day or more, 1.02 inside a day).
+  P(right) = guess + (0.96 - guess) * skill * exp(-gap / stability), guess 0.25 for mcq, 0.02
+  otherwise. Days are skipped with probability 0.45, plus one holiday of 5 to 9 days. A free-text
+  explanation is sometimes written and graded; it never counts.
+- **Same seed, same store.** `simulate::canonical_dump` renders the store through the named read
+  queries (never keys): Meta fields, concepts with history and evidence, prerequisite edges,
+  questions and answers. It leaves out materials, keys, the graph clock and every `created_at`
+  (`Meta.created_at` is the wall-clock time the file was created). Two runs with the same seed,
+  days and timezone are byte-identical, **on one platform**: the student's `f64::exp` can differ
+  by an ulp between math libraries. `SimReport.log` (one line per visit, with the study-order
+  explanation) is the other output; a test pins a digest of the dump plus the log.
+- **Default run** (seed 27, 56 days) has all six rungs occupied at the end, slips, due reviews
+  waiting and passed, and an at-risk warning. `tests/simulate.rs` asserts that every rung is
+  reached, with a slip and a due review, for the default seed on every `cargo test`. An ignored
+  test (`cargo test --test simulate -- --ignored`, four seeds at a time, several CPU-minutes) runs
+  seeds 1 to 30, checks each reaches every rung, and looks for one that ends with all six rungs
+  occupied and one with an at-risk warning; run it after changing the ladder or the student.

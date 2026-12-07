@@ -11,6 +11,7 @@ pub mod graph_walk;
 pub mod mastery;
 pub mod queries;
 pub mod schema;
+pub mod simulate;
 pub mod store;
 pub mod study;
 pub mod time;
@@ -33,6 +34,10 @@ pub enum Error {
         path: String,
         source: std::io::Error,
     },
+    #[error("refusing to overwrite the existing file {0}")]
+    OutputExists(String),
+    #[error("the directory {0} does not exist (it is not created)")]
+    OutputDirMissing(String),
     #[error("store has no Meta node; apply the schema first")]
     MissingMeta,
     #[error(

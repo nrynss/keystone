@@ -458,6 +458,7 @@ queries! {
     LIST_DEPENDENTS => "list_dependents",
     AUDIT_DEPENDENTS => "audit_dependents",
     GET_QUESTION => "get_question",
+    LIST_QUESTIONS => "list_questions",
     READ_QUESTION_KEY => "read_question_key",
     LIST_ANSWERS => "list_answers",
     QUESTIONS_EVIDENCE => "questions_evidence",

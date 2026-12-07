@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use keystone::dashboard::{self, ChangeFeed};
 use keystone::schema::StoreConfig;
+use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone [serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]]";
+const USAGE: &str = "usage: keystone [serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -26,11 +27,31 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("simulate") => match simulate(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("keystone simulate: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(_) => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// `keystone simulate`: replays a seeded study history into a new `.rl` file and prints a summary.
+fn simulate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (cfg, out) = simulate::parse_args(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let out = out.display().to_string();
+    let (report, summary) = simulate::create(std::path::Path::new(&out), &cfg)?;
+    println!(
+        "simulated seed {}, {} days ({} study days), timezone {}, into {out}",
+        cfg.seed, cfg.days, report.sessions, cfg.timezone
+    );
+    println!("{summary}");
+    Ok(())
 }
 
 async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
