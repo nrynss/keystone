@@ -11,6 +11,11 @@
 //! its SSE streams, the HTTP server stops, the background embedding sync stops, and
 //! [`StoreManager::shutdown`] checkpoints every open store and releases its lock. Each stage
 //! waits at most 10 s.
+//!
+//! **Public mode** ([`HttpConfig::public`], `--public-host`): any listen address, the public
+//! host only, OAuth sign-in ([`crate::mcp::auth`]), MCP at `/mcp` with the student from the
+//! access token, the dashboard for signed-in students' own data, and `/healthz`. It refuses to
+//! start without the upstream sign-in configured. Loopback mode is unchanged.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,6 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::dashboard::{self, ChangeFeed};
 use crate::embed::{Embedder, FastEmbedder, HashEmbedder};
+use crate::mcp::auth::{Auth, PublicConfig};
 use crate::mcp::http::{HttpOptions, McpHttp};
 use crate::mcp::stdio::{EmbedderChoice, HASH_DIM, STAGE_TIMEOUT, install_stop};
 use crate::mcp::{EmbedderSource, Ids, Links, Syncer, Tools, wall_clock};
@@ -33,13 +39,16 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     pub data: PathBuf,
-    /// Where to listen: a loopback address (anything else is refused). Port 0 takes a free one.
+    /// Where to listen: a loopback address (anything else is refused) unless `public` is set
+    /// (then any address, e.g. `0.0.0.0` in a container). Port 0 takes a free one.
     pub addr: SocketAddr,
     pub capacity: usize,
     pub embedder: EmbedderChoice,
     /// The IANA zone of a new student's store when the URL names none (`?tz=`).
     pub timezone: String,
     pub http: HttpOptions,
+    /// Public mode (off by default): see the module docs.
+    pub public: Option<PublicConfig>,
 }
 
 impl HttpConfig {
@@ -52,6 +61,7 @@ impl HttpConfig {
             embedder: EmbedderChoice::None,
             timezone: "UTC".into(),
             http: HttpOptions::default(),
+            public: None,
         }
     }
 }
@@ -66,6 +76,7 @@ pub struct HttpServer {
     dashboard: dashboard::Shutdown,
     stop_http: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
+    auth: Option<Arc<Auth>>,
 }
 
 /// Runs until SIGTERM or Ctrl-C, then shuts down cleanly (module docs).
@@ -78,7 +89,9 @@ pub async fn run(cfg: HttpConfig) -> Result<(), BoxError> {
 
 /// Binds and starts serving; returns at once.
 pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
-    dashboard::check_listen_addr(cfg.addr)?;
+    if cfg.public.is_none() {
+        dashboard::check_listen_addr(cfg.addr)?;
+    }
     if cfg.http.max_sessions == 0 {
         return Err("--max-sessions must be at least 1".into());
     }
@@ -95,6 +108,17 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
         timezone: cfg.timezone.clone(),
     };
     let manager = Arc::new(StoreManager::new(&cfg.data, cfg.capacity, config)?);
+    // Public mode checks its sign-in before anything listens: it never serves unauthenticated.
+    let auth = match &cfg.public {
+        Some(public) => match Auth::start(public, &cfg.data, &cfg.timezone) {
+            Ok(auth) => Some(auth),
+            Err(e) => {
+                let _ = manager.shutdown();
+                return Err(e.into());
+            }
+        },
+        None => None,
+    };
     if cfg.embedder == EmbedderChoice::Hash {
         tracing::warn!(
             "--embedder hash: new stores are bound to the hashed-words test embedder for good \
@@ -104,6 +128,9 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     let listener = match tokio::net::TcpListener::bind(cfg.addr).await {
         Ok(l) => l,
         Err(e) => {
+            if let Some(auth) = &auth {
+                auth.shutdown().await;
+            }
             let _ = manager.shutdown();
             return Err(format!("cannot listen on {}: {e}", cfg.addr).into());
         }
@@ -135,16 +162,37 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
         feed.clone(),
         wall_clock(),
         Ids::from_wall_clock(),
-        Some(Links::new(local)),
+        Some(match &auth {
+            Some(auth) => Links::with_base(auth.settings().base.clone()),
+            None => Links::new(local),
+        }),
         syncer.clone(),
     ));
-    let mcp = McpHttp::new(tools.clone(), local.port(), cfg.http);
     let dashboard = dashboard::Shutdown::new();
-    let app = mcp.router().merge(dashboard::router_with_shutdown(
-        manager.clone(),
-        feed,
-        dashboard.clone(),
-    ));
+    let (mcp, app) = match &auth {
+        None => {
+            let mcp = McpHttp::new(tools.clone(), local.port(), cfg.http);
+            let app = mcp.router().merge(dashboard::router_with_shutdown(
+                manager.clone(),
+                feed,
+                dashboard.clone(),
+            ));
+            (mcp, app)
+        }
+        Some(auth) => {
+            let mcp = McpHttp::public(tools.clone(), auth.clone(), cfg.http);
+            let app = mcp
+                .router()
+                .merge(auth.router())
+                .merge(dashboard::public_router(
+                    manager.clone(),
+                    feed,
+                    dashboard.clone(),
+                    auth.clone(),
+                ));
+            (mcp, app)
+        }
+    };
     let (stop_http, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -153,10 +201,20 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
             })
             .await
     });
-    tracing::info!(
-        "MCP on http://{local}/students/{{student}}/mcp, dashboard on http://{local}/ (data: {})",
-        cfg.data.display()
-    );
+    match &auth {
+        None => tracing::info!(
+            "MCP on http://{local}/students/{{student}}/mcp, dashboard on http://{local}/ (data: {})",
+            cfg.data.display()
+        ),
+        Some(auth) => tracing::info!(
+            "public mode on {local}: MCP at {}, dashboard at {}/, sign-in with GitHub (data: {}, \
+             auth store: {})",
+            auth.settings().resource,
+            auth.settings().base,
+            cfg.data.display(),
+            auth.store().path().display()
+        ),
+    }
     Ok(HttpServer {
         addr: local,
         manager,
@@ -166,6 +224,7 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
         dashboard,
         stop_http,
         task,
+        auth,
     })
 }
 
@@ -192,6 +251,11 @@ impl HttpServer {
         &self.mcp
     }
 
+    /// Public mode's sign-in (`None` in loopback mode).
+    pub fn auth(&self) -> Option<&Arc<Auth>> {
+        self.auth.as_ref()
+    }
+
     /// Drains and stops everything, then checkpoints and closes the stores (module docs).
     pub async fn shutdown(self) -> Result<(), BoxError> {
         if !self.tools.drain(STAGE_TIMEOUT).await {
@@ -212,6 +276,9 @@ impl HttpServer {
             Err(_) => tracing::warn!("HTTP server did not stop within {STAGE_TIMEOUT:?}"),
         }
         self.syncer.stop(STAGE_TIMEOUT).await;
+        if let Some(auth) = &self.auth {
+            auth.shutdown().await;
+        }
         self.manager.shutdown()?;
         tracing::info!("stores checkpointed and closed");
         Ok(())

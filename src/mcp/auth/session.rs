@@ -1,0 +1,237 @@
+//! The dashboard's browser sign-in: the same GitHub flow as MCP, ending in a session cookie
+//! (`__Host-keystone-session`: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only, path `/`).
+//!
+//! * `GET /auth/login?next=/path`: signs in with GitHub, then redirects to `next` (a path on
+//!   this server only).
+//! * `GET /auth/me`: `{"student", "login", "csrf"}` for the signed-in browser, else 401.
+//! * `GET /auth/logout`: a page with a sign-out form; `POST /auth/logout` (form field `csrf`,
+//!   and this server's `Origin` when the browser sends one) ends the session.
+//!
+//! The dashboard is read-only, so signing out is the only write a session can make. Its CSRF
+//! token is derived from the session cookie (base64url of SHA-256 over a fixed label and the
+//! cookie value): nothing extra is stored, and a page on another site can read neither.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use axum::Form;
+use axum::extract::{RawQuery, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::{Auth, FlowKind, SESSION_COOKIE, cookie, ct_eq, pages, set_cookie};
+use crate::dashboard::{SignIn, Viewer};
+
+/// The CSRF token of a session.
+pub fn csrf_token(session: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"keystone-dashboard-csrf\0");
+    h.update(session.as_bytes());
+    URL_SAFE_NO_PAD.encode(h.finalize())
+}
+
+/// A safe place to go after signing in: a path on this server (`/...`, not `//...`, no
+/// backslash or control character), else `/`.
+fn safe_next(next: Option<&str>) -> String {
+    match next {
+        Some(n)
+            if n.starts_with('/')
+                && !n.starts_with("//")
+                && n.len() <= 2000
+                && !n.contains('\\')
+                && !n.chars().any(char::is_control) =>
+        {
+            n.to_string()
+        }
+        _ => "/".to_string(),
+    }
+}
+
+/// `GET /auth/login[?next=/path]`.
+pub async fn login(State(auth): State<Arc<Auth>>, RawQuery(q): RawQuery) -> Response {
+    let next = url::form_urlencoded::parse(q.as_deref().unwrap_or("").as_bytes())
+        .find(|(k, _)| k == "next")
+        .map(|(_, v)| v.into_owned());
+    super::oauth::start_upstream(
+        &auth,
+        FlowKind::Dashboard {
+            next: safe_next(next.as_deref()),
+        },
+    )
+}
+
+/// Starts a session for `account` (after the GitHub callback) and redirects to `next`.
+pub(super) async fn start_session(auth: &Auth, account: &str, next: &str) -> Response {
+    let now = auth.now();
+    let ttl = auth.settings.lifetimes.session;
+    let store = auth.store.clone();
+    let account = account.to_string();
+    let value =
+        match tokio::task::spawn_blocking(move || store.create_session(&account, now + ttl, now))
+            .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "session creation failed");
+                return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "session task failed");
+                return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            }
+        };
+    let mut res = (
+        StatusCode::FOUND,
+        [(header::LOCATION, format!("{}{next}", auth.settings.base))],
+    )
+        .into_response();
+    let h = res.headers_mut();
+    h.append(header::SET_COOKIE, set_cookie(SESSION_COOKIE, &value, ttl));
+    h.append(header::SET_COOKIE, set_cookie(super::FLOW_COOKIE, "", 0));
+    res
+}
+
+impl Auth {
+    /// The account and login of the browser's session, if it has a live one.
+    pub async fn viewer_of(&self, headers: &HeaderMap) -> Option<(String, Option<String>, String)> {
+        let value = cookie(headers, SESSION_COOKIE)?;
+        if value.is_empty() || value.len() > 128 {
+            return None;
+        }
+        let store = self.store.clone();
+        let now = self.now();
+        let v = value.clone();
+        let found = tokio::task::spawn_blocking(move || store.session(&v, now))
+            .await
+            .ok()?
+            .map_err(|e| tracing::error!(error = %e, "session lookup failed"))
+            .ok()??;
+        Some((found.0, found.1, value))
+    }
+}
+
+/// `GET /auth/me`.
+pub async fn me(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    match auth.viewer_of(&headers).await {
+        Some((student, login, value)) => axum::Json(json!({
+            "student": student,
+            "login": login,
+            "csrf": csrf_token(&value),
+        }))
+        .into_response(),
+        None => unauthenticated(),
+    }
+}
+
+fn unauthenticated() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(json!({ "code": "unauthenticated", "error": "sign in at /auth/login" })),
+    )
+        .into_response()
+}
+
+/// `GET /auth/logout`: the sign-out form.
+pub async fn logout_page(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    match auth.viewer_of(&headers).await {
+        Some((_, login, value)) => {
+            pages::logout(&auth.settings, login.as_deref(), &csrf_token(&value))
+        }
+        None => pages::signed_out(&auth.settings),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LogoutForm {
+    csrf: String,
+}
+
+/// `POST /auth/logout`.
+pub async fn logout(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<LogoutForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    if !auth.settings.origin_allowed(&headers) {
+        return pages::error(StatusCode::FORBIDDEN, "cross-site form submission refused");
+    }
+    let Some(value) = cookie(&headers, SESSION_COOKIE).filter(|v| !v.is_empty()) else {
+        return pages::signed_out(&auth.settings);
+    };
+    let Ok(Form(form)) = form else {
+        return pages::error(StatusCode::BAD_REQUEST, "malformed sign-out form");
+    };
+    if !ct_eq(&form.csrf, &csrf_token(&value)) {
+        return pages::error(
+            StatusCode::FORBIDDEN,
+            "the sign-out form is stale; reload it",
+        );
+    }
+    let store = auth.store.clone();
+    let v = value.clone();
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || store.delete_session(&v)).await {
+        tracing::error!(error = %e, "session delete failed");
+    }
+    let mut res = pages::signed_out(&auth.settings);
+    res.headers_mut()
+        .append(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0));
+    res
+}
+
+impl SignIn for Auth {
+    fn host_allowed(&self, req: &Request) -> bool {
+        self.settings.host_allowed(req)
+    }
+
+    fn viewer<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = Option<Viewer>> + Send + 'a>> {
+        Box::pin(async move {
+            self.viewer_of(headers)
+                .await
+                .map(|(student, login, _)| Viewer { student, login })
+        })
+    }
+
+    fn login_url(&self, next: &str) -> String {
+        let next: String =
+            url::form_urlencoded::byte_serialize(safe_next(Some(next)).as_bytes()).collect();
+        format!("{}/auth/login?next={next}", self.settings.base)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_stays_on_this_server() {
+        assert_eq!(
+            safe_next(Some("/students/gh-1?concept=a")),
+            "/students/gh-1?concept=a"
+        );
+        for bad in [
+            "//evil.example",
+            "https://evil.example",
+            "/\\evil",
+            "evil",
+            "/a\nb",
+        ] {
+            assert_eq!(safe_next(Some(bad)), "/", "{bad}");
+        }
+        assert_eq!(safe_next(None), "/");
+    }
+
+    #[test]
+    fn csrf_is_bound_to_the_session() {
+        assert_ne!(csrf_token("a"), csrf_token("b"));
+        assert_eq!(csrf_token("a"), csrf_token("a"));
+    }
+}

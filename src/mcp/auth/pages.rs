@@ -1,0 +1,208 @@
+//! The few server-rendered pages of the sign-in: the consent page, error pages and the
+//! sign-out page. Every value is HTML-escaped; each page carries a CSP that allows only its own
+//! inline style and script (by hash) and only its own forms.
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use super::Settings;
+use super::github::GithubUser;
+use super::oauth::AuthzRequest;
+
+const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;\
+padding:0 1rem;color:#1d1d1f}h1{font-size:1.4rem}code,.host{font-family:ui-monospace,monospace;\
+background:#f2f2f2;padding:0 .2em}.warn{background:#fff4e5;border-left:4px solid #e8a33d;\
+padding:.5rem .8rem}.err{color:#b00020}label{display:block;margin:1rem 0 .3rem}\
+input{font:inherit;padding:.3rem;width:100%;box-sizing:border-box}\
+.actions{margin-top:1.5rem;display:flex;gap:1rem}button{font:inherit;padding:.5rem 1.2rem}";
+
+/// Fills the zone field with the browser's zone when the page asks for it (`data-auto`).
+const SCRIPT: &str = "var t=document.getElementById('tz');if(t&&t.dataset.auto==='1'){try{\
+var z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(z){t.value=z}}catch(e){}}";
+
+fn csp_hash(s: &str) -> String {
+    format!("'sha256-{}'", STANDARD.encode(Sha256::digest(s.as_bytes())))
+}
+
+/// HTML-escapes text and attribute values.
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{} - Keystone</title><style>{STYLE}</style></head><body>{body}\
+         <script>{SCRIPT}</script></body></html>",
+        esc(title)
+    );
+    let csp = format!(
+        "default-src 'none'; style-src {}; script-src {}; form-action {form_action}; \
+         frame-ancestors 'none'; base-uri 'none'",
+        csp_hash(STYLE),
+        csp_hash(SCRIPT)
+    );
+    let mut res = (status, html).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// An error page (shown instead of redirecting when the client or its redirect URI cannot be
+/// trusted).
+pub fn error(status: StatusCode, message: &str) -> Response {
+    page(
+        status,
+        "Sign-in problem",
+        &format!(
+            "<h1>Keystone could not sign you in</h1><p>{}</p>",
+            esc(message)
+        ),
+        "'none'",
+    )
+}
+
+/// The consent page: who is asking (client name), where the answer goes (the redirect URI's
+/// host, always shown, with a warning for a loopback address), who is signed in, and the time
+/// zone a new study record will use.
+pub fn consent(
+    settings: &Settings,
+    req: &AuthzRequest,
+    user: &GithubUser,
+    csrf: &str,
+    tz: &str,
+    problem: Option<&str>,
+) -> Response {
+    let target = Url::parse(&req.redirect_uri).ok();
+    let target_origin = target
+        .as_ref()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let host = target
+        .as_ref()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let loopback = target.as_ref().is_some_and(|u| {
+        matches!(u.host(), Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost"))
+            || matches!(u.host(), Some(url::Host::Ipv4(a)) if a.is_loopback())
+            || matches!(u.host(), Some(url::Host::Ipv6(a)) if a.is_loopback())
+    });
+    let warn = if loopback {
+        "<p class=\"warn\">This app receives the answer on <strong>your own computer</strong>. \
+         Any program on this computer could be pretending to be it: allow it only if you just \
+         connected Keystone from an app here (Claude Code, for example).</p>"
+    } else {
+        ""
+    };
+    let kind = if req.client.kind == "cimd" {
+        format!(
+            " (identified by <span class=\"host\">{}</span>)",
+            esc(&req.client.id)
+        )
+    } else {
+        String::new()
+    };
+    let problem = problem
+        .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
+        .unwrap_or_default();
+    let auto = if problem.is_empty() { "1" } else { "0" };
+    let body = format!(
+        "<h1>Allow {name} to use your Keystone study record?</h1>\
+         <p><strong>{name}</strong>{kind} is asking to read and change your study record \
+         (concepts, questions, answers and mastery) through Keystone's study tools.</p>\
+         <p>If you allow it, you are sent back to <span class=\"host\">{host}</span>.</p>{warn}\
+         <p>Signed in with GitHub as <strong>@{login}</strong> (account <code>{account}</code>).</p>\
+         <form method=\"post\" action=\"{base}/oauth/consent\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label for=\"tz\">Your time zone (used when your study record is created; an existing \
+         record keeps its own)</label>\
+         <input id=\"tz\" name=\"tz\" value=\"{tz}\" data-auto=\"{auto}\" maxlength=\"64\" \
+         autocomplete=\"off\" spellcheck=\"false\">{problem}\
+         <div class=\"actions\"><button type=\"submit\" name=\"decision\" value=\"allow\">Allow\
+         </button><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></div>\
+         </form>",
+        name = esc(&req.client.name),
+        host = esc(&host),
+        login = esc(&user.login),
+        account = esc(&user.store_id()),
+        base = esc(&settings.base),
+        csrf = esc(csrf),
+        tz = esc(tz),
+    );
+    // The form posts here, then redirects to the client: both must be allowed by form-action.
+    let action = if target_origin.is_empty() || target_origin == "null" {
+        "'self'".to_string()
+    } else {
+        format!("'self' {target_origin}")
+    };
+    page(StatusCode::OK, "Allow access", &body, &action)
+}
+
+/// The sign-out page (a form, so signing out is a POST with a CSRF token).
+pub fn logout(settings: &Settings, login: Option<&str>, csrf: &str) -> Response {
+    let who = login
+        .map(|l| format!(" as <strong>@{}</strong>", esc(l)))
+        .unwrap_or_default();
+    page(
+        StatusCode::OK,
+        "Sign out",
+        &format!(
+            "<h1>Sign out of Keystone</h1><p>You are signed in{who}.</p>\
+             <form method=\"post\" action=\"{base}/auth/logout\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <div class=\"actions\"><button type=\"submit\">Sign out</button></div></form>",
+            base = esc(&settings.base),
+            csrf = esc(csrf)
+        ),
+        "'self'",
+    )
+}
+
+/// After signing out.
+pub fn signed_out(settings: &Settings) -> Response {
+    page(
+        StatusCode::OK,
+        "Signed out",
+        &format!(
+            "<h1>Signed out</h1><p><a href=\"{}/auth/login\">Sign in again</a></p>",
+            esc(&settings.base)
+        ),
+        "'none'",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes() {
+        assert_eq!(
+            esc("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+    }
+}

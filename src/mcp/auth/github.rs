@@ -1,0 +1,295 @@
+//! GitHub as the upstream sign-in: an OAuth web-application flow with PKCE (the `oauth2`
+//! crate over `reqwest`), then `GET /user` for the account's numeric id.
+//!
+//! Keystone keeps nothing from GitHub but the numeric user id (the account identity, which never
+//! changes) and the login (a label, which can). The GitHub access token is used for that one
+//! `GET /user` and dropped; no scope is requested, so it can read only public profile data.
+
+use std::fmt;
+use std::time::Duration;
+
+use oauth2::basic::BasicClient;
+use oauth2::{
+    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
+    EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse, TokenUrl,
+};
+use serde::Deserialize;
+
+/// GitHub's endpoints. Tests point these at a fake provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubEndpoints {
+    pub authorize: String,
+    pub token: String,
+    pub user: String,
+}
+
+impl Default for GithubEndpoints {
+    fn default() -> Self {
+        Self {
+            authorize: "https://github.com/login/oauth/authorize".into(),
+            token: "https://github.com/login/oauth/access_token".into(),
+            user: "https://api.github.com/user".into(),
+        }
+    }
+}
+
+/// A secret that never prints.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// The upstream GitHub OAuth app: its client id and secret (from the environment or a file,
+/// never the repository) and its endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubConfig {
+    pub client_id: String,
+    pub client_secret: Secret,
+    pub endpoints: GithubEndpoints,
+}
+
+/// Environment variables for the GitHub OAuth app.
+pub const ENV_CLIENT_ID: &str = "KEYSTONE_GITHUB_CLIENT_ID";
+pub const ENV_CLIENT_SECRET: &str = "KEYSTONE_GITHUB_CLIENT_SECRET";
+pub const ENV_CLIENT_SECRET_FILE: &str = "KEYSTONE_GITHUB_CLIENT_SECRET_FILE";
+
+impl GithubConfig {
+    /// From `KEYSTONE_GITHUB_CLIENT_ID` and either `KEYSTONE_GITHUB_CLIENT_SECRET` or
+    /// `KEYSTONE_GITHUB_CLIENT_SECRET_FILE` (`secret_file` overrides both, e.g. a Docker
+    /// secret). `Ok(None)` when no client id is set; an error when it is set half-way.
+    pub fn from_env(
+        get: impl Fn(&str) -> Option<String>,
+        secret_file: Option<&std::path::Path>,
+    ) -> Result<Option<Self>, String> {
+        let id = get(ENV_CLIENT_ID).filter(|v| !v.trim().is_empty());
+        let file = secret_file
+            .map(|p| p.to_path_buf())
+            .or_else(|| get(ENV_CLIENT_SECRET_FILE).map(Into::into));
+        let secret = match file {
+            Some(path) => Some(
+                std::fs::read_to_string(&path)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the GitHub client secret file {}: {e}",
+                            path.display()
+                        )
+                    })?
+                    .trim()
+                    .to_string(),
+            ),
+            None => get(ENV_CLIENT_SECRET).map(|s| s.trim().to_string()),
+        }
+        .filter(|s| !s.is_empty());
+        match (id, secret) {
+            (None, None) => Ok(None),
+            (Some(id), Some(secret)) => Ok(Some(Self {
+                client_id: id.trim().to_string(),
+                client_secret: Secret(secret),
+                endpoints: GithubEndpoints::default(),
+            })),
+            (Some(_), None) => Err(format!(
+                "{ENV_CLIENT_ID} is set but no client secret is ({ENV_CLIENT_SECRET} or \
+                 {ENV_CLIENT_SECRET_FILE})"
+            )),
+            (None, Some(_)) => Err(format!(
+                "a GitHub client secret is set but {ENV_CLIENT_ID} is not"
+            )),
+        }
+    }
+}
+
+/// The GitHub account that signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GithubUser {
+    /// The stable numeric user id: the account identity.
+    pub id: u64,
+    /// The login: a label only (it can change, and a freed login can be taken by someone else).
+    pub login: String,
+}
+
+impl GithubUser {
+    /// The store id of a GitHub account: `gh-` and its numeric id (`gh-583231`). Always a valid
+    /// store id (`store::validate_student_id`), never derived from the login.
+    pub fn store_id(&self) -> String {
+        store_id(self.id)
+    }
+}
+
+/// The store id of the GitHub account with numeric id `id`.
+pub fn store_id(id: u64) -> String {
+    format!("gh-{id}")
+}
+
+type Client = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+/// The upstream client.
+pub struct Github {
+    client: Client,
+    user_url: String,
+    http: reqwest::Client,
+}
+
+/// Timeout for each request to GitHub (claude.ai gives the whole sign-in 10 s per endpoint, but
+/// the GitHub leg is driven by the browser, so this only bounds a stuck upstream).
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Github {
+    pub fn new(cfg: &GithubConfig, callback: &str) -> Result<Self, String> {
+        let bad = |what: &str, e: &dyn fmt::Display| format!("bad GitHub {what} URL: {e}");
+        let client = BasicClient::new(ClientId::new(cfg.client_id.clone()))
+            .set_client_secret(ClientSecret::new(cfg.client_secret.expose().to_string()))
+            .set_auth_uri(
+                AuthUrl::new(cfg.endpoints.authorize.clone()).map_err(|e| bad("authorize", &e))?,
+            )
+            .set_token_uri(
+                TokenUrl::new(cfg.endpoints.token.clone()).map_err(|e| bad("token", &e))?,
+            )
+            .set_redirect_uri(
+                RedirectUrl::new(callback.to_string()).map_err(|e| bad("callback", &e))?,
+            )
+            // GitHub documents the secret as a form parameter.
+            .set_auth_type(AuthType::RequestBody);
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(UPSTREAM_TIMEOUT)
+            .user_agent(concat!("keystone/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
+        Ok(Self {
+            client,
+            user_url: cfg.endpoints.user.clone(),
+            http,
+        })
+    }
+
+    /// The URL to send the browser to, with `state` and a fresh PKCE challenge; returns the URL
+    /// and the verifier to keep for [`Github::finish`].
+    pub fn authorize_url(&self, state: &str) -> (String, String) {
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let state = state.to_string();
+        let (url, _) = self
+            .client
+            .authorize_url(move || CsrfToken::new(state))
+            .set_pkce_challenge(challenge)
+            .url();
+        (url.to_string(), verifier.secret().clone())
+    }
+
+    /// Exchanges GitHub's code (with the PKCE verifier) and reads the signed-in user.
+    pub async fn finish(&self, code: &str, verifier: &str) -> Result<GithubUser, String> {
+        let http = self.http.clone();
+        let send = move |req: oauth2::HttpRequest| {
+            let http = http.clone();
+            async move { send(&http, req).await }
+        };
+        let token = self
+            .client
+            .exchange_code(AuthorizationCode::new(code.to_string()))
+            .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_string()))
+            .request_async(&send)
+            .await
+            .map_err(|e| format!("GitHub refused the code: {e}"))?;
+        let res = self
+            .http
+            .get(&self.user_url)
+            .bearer_auth(token.access_token().secret())
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|e| format!("GitHub user request failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("GitHub user request returned {}", res.status()));
+        }
+        let user: GithubUser = res
+            .json()
+            .await
+            .map_err(|e| format!("unexpected GitHub user response: {e}"))?;
+        if user.id == 0 || user.login.is_empty() || user.login.len() > 100 {
+            return Err("unexpected GitHub user response".into());
+        }
+        Ok(user)
+    }
+}
+
+/// `oauth2`'s HTTP request sent with `reqwest`.
+async fn send(
+    http: &reqwest::Client,
+    req: oauth2::HttpRequest,
+) -> Result<oauth2::HttpResponse, UpstreamError> {
+    let (parts, body) = req.into_parts();
+    let res = http
+        .request(parts.method, parts.uri.to_string())
+        .headers(parts.headers)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| UpstreamError(e.to_string()))?;
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res
+        .bytes()
+        .await
+        .map_err(|e| UpstreamError(e.to_string()))?;
+    let mut out = oauth2::HttpResponse::new(body.to_vec());
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    Ok(out)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UpstreamError(String);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_ids_come_from_the_numeric_id() {
+        let u = GithubUser {
+            id: 583231,
+            login: "Octocat".into(),
+        };
+        assert_eq!(u.store_id(), "gh-583231");
+        assert!(crate::store::validate_student_id(&u.store_id()).is_ok());
+        assert!(crate::store::validate_student_id(&store_id(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn config_from_env_needs_both_halves() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(GithubConfig::from_env(env(&[]), None), Ok(None));
+        assert!(GithubConfig::from_env(env(&[(ENV_CLIENT_ID, "id")]), None).is_err());
+        assert!(GithubConfig::from_env(env(&[(ENV_CLIENT_SECRET, "s")]), None).is_err());
+        let c = GithubConfig::from_env(
+            env(&[(ENV_CLIENT_ID, "id"), (ENV_CLIENT_SECRET, "s")]),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.client_secret.expose(), "s");
+        assert!(!format!("{c:?}").contains("\"s\""));
+    }
+}

@@ -19,7 +19,13 @@
 //! * **Shutdown** ([`McpHttp::wait_responses`], [`McpHttp::close`]): after `Tools::drain`, wait
 //!   for every POST response to be written, then cancel the sessions.
 //!
-//! See `docs/mcp.md`, "Streamable HTTP".
+//! **Public mode** ([`McpHttp::public`], `keystone serve --http --public-host`): the endpoint is
+//! `/mcp` and the student comes from the access token ([`crate::mcp::auth::Auth::authenticate`]),
+//! never from the URL; `/students/{identity}/mcp` is 404. The guards are the public host and this
+//! server's own `https` origin. Everything after the student is known (sessions, bodies,
+//! shutdown, the session pin) is shared with the loopback endpoint.
+//!
+//! See `docs/mcp.md`, "Streamable HTTP" and "Hosted (public mode)".
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +50,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub use sessions::BoundedSessions;
 
+use super::auth::{Auth, MCP_PATH};
 use super::{StudyServer, Tools};
 use crate::dashboard::{host_allowed, is_loopback_host};
 use crate::store::{MAX_STUDENT_ID_LEN, validate_student_id};
@@ -241,10 +248,19 @@ pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
 type Mcp = StreamableHttpService<StudyServer, BoundedSessions>;
 
+/// Where requests come from and how the student is found.
+enum Mode {
+    /// Loopback: the student is in the URL; `Host` and `Origin` are loopback (`port` is the
+    /// listening port).
+    Loopback { port: u16 },
+    /// Public: the student is in the access token; `Host` and `Origin` are the public host's.
+    Public(Arc<Auth>),
+}
+
 struct HttpState {
     service: Mcp,
     sessions: Arc<BoundedSessions>,
-    port: u16,
+    mode: Mode,
     responses: Arc<Semaphore>,
     closing: AtomicBool,
     cancel: CancellationToken,
@@ -260,22 +276,47 @@ impl McpHttp {
     /// The endpoint for a server listening on loopback port `port` (the `Origin` check needs
     /// it). Panics if `opts.max_sessions` is 0 (`serve::start` refuses it first).
     pub fn new(tools: Arc<Tools>, port: u16, opts: HttpOptions) -> Self {
+        let config = StreamableHttpServerConfig::default().with_allowed_origins(own_origins(port));
+        Self::build(tools, opts, config, Mode::Loopback { port })
+    }
+
+    /// The endpoint for public mode: `/mcp`, the student from the access token that `auth`
+    /// checks. `rmcp`'s own `Host` and `Origin` checks are set to the public host and origin.
+    /// Panics if `opts.max_sessions` is 0.
+    pub fn public(tools: Arc<Tools>, auth: Arc<Auth>, opts: HttpOptions) -> Self {
+        let s = auth.settings();
+        // rmcp matches an origin entry without a port on any port: give it the explicit one.
+        let origin = match url::Url::parse(&s.base) {
+            Ok(u) if u.port().is_none() => {
+                format!("{}:{}", s.base, u.port_or_known_default().unwrap_or(443))
+            }
+            _ => s.base.clone(),
+        };
+        let config = StreamableHttpServerConfig::default()
+            .with_allowed_hosts([s.host.clone()])
+            .with_allowed_origins([origin]);
+        Self::build(tools, opts, config, Mode::Public(auth))
+    }
+
+    fn build(
+        tools: Arc<Tools>,
+        opts: HttpOptions,
+        config: StreamableHttpServerConfig,
+        mode: Mode,
+    ) -> Self {
         assert!(opts.max_sessions > 0, "max_sessions must be at least 1");
         let cancel = CancellationToken::new();
         let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
-        let config = StreamableHttpServerConfig::default()
-            .with_cancellation_token(cancel.clone())
-            .with_allowed_origins(own_origins(port));
         let service = StreamableHttpService::new(
             move || Ok(StudyServer::per_request(tools.clone())),
             sessions.clone(),
-            config,
+            config.with_cancellation_token(cancel.clone()),
         );
         Self {
             state: Arc::new(HttpState {
                 service,
                 sessions,
-                port,
+                mode,
                 responses: Arc::new(Semaphore::new(RESPONSE_PERMITS as usize)),
                 closing: AtomicBool::new(false),
                 cancel,
@@ -283,10 +324,16 @@ impl McpHttp {
         }
     }
 
-    /// The router: [`ROUTE`] only, behind the `Host` and `Origin` guard.
+    /// The router: [`ROUTE`] only (loopback), or `/mcp` with [`ROUTE`] answering 404 (public),
+    /// behind the `Host` and `Origin` guard.
     pub fn router(&self) -> Router {
-        Router::new()
-            .route(ROUTE, any(handle))
+        let router = match self.state.mode {
+            Mode::Loopback { .. } => Router::new().route(ROUTE, any(handle)),
+            Mode::Public(_) => Router::new()
+                .route(MCP_PATH, any(handle_public))
+                .route(ROUTE, any(not_in_public_mode)),
+        };
+        router
             .route_layer(middleware::from_fn_with_state(self.state.clone(), guard))
             .with_state(self.state.clone())
     }
@@ -359,9 +406,16 @@ fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Respons
 
 /// `Host` and `Origin` checks, then security headers.
 async fn guard(State(st): State<Arc<HttpState>>, req: Request, next: Next) -> Response {
-    let mut res = if !host_allowed(&req) {
+    let (host_ok, origin_ok) = match &st.mode {
+        Mode::Loopback { port } => (host_allowed(&req), origin_allowed(req.headers(), *port)),
+        Mode::Public(auth) => (
+            auth.settings().host_allowed(&req),
+            auth.settings().origin_allowed(req.headers()),
+        ),
+    };
+    let mut res = if !host_ok {
         refuse(StatusCode::FORBIDDEN, "forbidden_host", "host not allowed")
-    } else if !origin_allowed(req.headers(), st.port) {
+    } else if !origin_ok {
         refuse(
             StatusCode::FORBIDDEN,
             "forbidden_origin",
@@ -414,6 +468,59 @@ async fn handle(
     {
         return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
     }
+    dispatch(&st, StudentRoute { student, timezone }, req).await
+}
+
+/// Public mode's `/mcp`: the bearer token says who the student is (`gh-<GitHub user id>`). A
+/// new student's store is created in the zone of `?tz=` if given, else the zone chosen at
+/// sign-in, else the server's default.
+async fn handle_public(
+    State(st): State<Arc<HttpState>>,
+    RawQuery(query): RawQuery,
+    req: Request,
+) -> Response {
+    if st.closing.load(Ordering::SeqCst) {
+        return shutting_down();
+    }
+    let Mode::Public(auth) = &st.mode else {
+        return not_in_public_mode().await;
+    };
+    let token = match auth.authenticate(req.headers()).await {
+        Ok(t) => t,
+        Err(res) => return res,
+    };
+    let query_tz = match parse_query(query.as_deref()) {
+        Ok(tz) => tz,
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, "bad_query", why),
+    };
+    if let Some(tz) = &query_tz
+        && let Err(why) = check_timezone(tz)
+    {
+        return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
+    }
+    let timezone = query_tz.or(token.tz);
+    dispatch(
+        &st,
+        StudentRoute {
+            student: token.account,
+            timezone,
+        },
+        req,
+    )
+    .await
+}
+
+async fn not_in_public_mode() -> Response {
+    refuse(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "per-student URLs are for loopback mode; this server's MCP endpoint is /mcp",
+    )
+}
+
+/// Everything after the student is known: the session cap, the body, the response permit, and
+/// `rmcp`.
+async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response {
     let post = req.method() == Method::POST;
     let opens_session = post && !req.headers().contains_key("mcp-session-id");
     if opens_session && st.sessions.is_full() {
@@ -458,8 +565,7 @@ async fn handle(
     } else {
         None
     };
-    req.extensions_mut()
-        .insert(StudentRoute { student, timezone });
+    req.extensions_mut().insert(route);
     let res = match st.service.clone().oneshot(req).await {
         Ok(res) => res,
         Err(never) => match never {},

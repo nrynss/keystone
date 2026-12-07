@@ -772,9 +772,28 @@ the keys are stored in the `.rl` file, so anyone who opens the raw file (for exa
 | A student's own machine (local MCP) | The student, and any local tool with access to the file once `keystone serve` has released its lock. The student would only be cheating themselves; the chat model still can't read a key or misreport an answer through MCP |
 | A guide handed to a tutor or classmate | The recipient, for every question, including ones they haven't answered yet |
 | The server, in HTTP mode with many students | Only whoever can read the server's data directory. Clients see only the named queries |
+| The hosted server (public mode) | The operator, and anyone who gets the host's disk or backups. Students see only their own data through MCP and the dashboard |
 
 The rule that a key is never returned covers what Keystone serves. It does not cover access to the
 file itself.
+
+### Hosted threat model
+
+Public mode (`docs/mcp.md`, *Hosted*) puts the same stores on the internet. Next to the local
+model above:
+
+| Who | Can | Cannot |
+|---|---|---|
+| Anyone on the internet | Read the OAuth metadata and `/healthz` (the commit), register a client, start a sign-in | Reach any tool, store or dashboard page without signing in with GitHub; choose a student by URL (`/students/{id}/mcp` is gone); create a store without signing in |
+| A signed-in student | Use the tools and dashboard on their own store `gh-<GitHub id>` | Reach another student's store or dashboard (the student comes from the token or session, never from a parameter; other students' API paths are 404); read an answer key before answering, exactly as locally |
+| A malicious MCP client (registered with DCR) | Ask a student to sign in to it; the consent page names it and the host it redirects to | Get a token without the student's consent, a code without PKCE, a code sent to an unregistered redirect, or a token for another resource |
+| Someone who steals a token | Use an access token for at most an hour | Use a stolen refresh token alongside its owner without the reuse revoking the whole family; use a replayed code without revoking what it produced |
+| A web page in the student's browser | Nothing: cookies are `SameSite=Lax` and `__Host-`, state-changing forms check `Origin` and a CSRF token, pages forbid framing | Sign the student in as someone else (the GitHub `state` is tied to a flow cookie) |
+| The proxy (Traefik, Cloudflare) | See every request and response in the clear (it terminates TLS), including bearer tokens | Change the issuer, audience or redirects by headers: `X-Forwarded-*` is ignored |
+| The operator, or anyone with the data directory | Read every student's `.rl` file, answer keys included, and `auth.rl` (accounts: GitHub id and login, client registrations, hashes) | Use anything in `auth.rl` as a credential: only hashes of codes, tokens and sessions are stored. The GitHub client secret is in the environment or a secret file, not on the data volume |
+
+GitHub is trusted for identity: whoever controls a GitHub account controls that student's
+Keystone store. Keystone never sees a GitHub password and drops GitHub's token at once.
 
 ## Schema versions
 

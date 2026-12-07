@@ -13,6 +13,15 @@ keystone serve --data data --addr 127.0.0.1:7878   # then open http://127.0.0.1:
 `keystone serve --stdio --student ID` runs the MCP server and this dashboard together in one
 process (`docs/mcp.md`); MCP tool results link to its pages.
 
+**Public mode** (`keystone serve --http --public-host HOST`, `docs/mcp.md`, *Hosted*) serves the
+same page and API on the public host, behind GitHub sign-in (`/auth/login`, a
+`__Host-keystone-session` cookie: `HttpOnly`, `Secure`, `SameSite=Lax`). A signed-in student sees
+**only their own store**: `/api/students` lists just them (once their store exists), any other
+student's API path is 404 (the same as a student who does not exist), an API request without a
+session is 401 `unauthenticated`, and a page request without one is redirected to sign in.
+Signing out is a POST with the CSRF token from `/auth/me`. The API stays read-only; nothing else
+writes.
+
 ## API
 
 All `GET` / `HEAD`, JSON, built from the named read queries (other methods receive JSON

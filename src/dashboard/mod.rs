@@ -56,10 +56,19 @@
 //! points the embed at a one-file stub when that directory has no `index.html`, so `cargo build`
 //! and `cargo test` work without Node. See `docs/dashboard.md`.
 //!
+//! # Public mode
+//!
+//! Under `keystone serve --http --public-host` the same routes are served by [`public_router`]:
+//! the `Host` must be the public host, and every route needs a signed-in browser ([`SignIn`]): an
+//! API request without one is 401 `unauthenticated`, a page route is redirected to the sign-in,
+//! and static assets (paths with a file extension: they hold no data) are served. A signed-in
+//! viewer sees only their own student: `/api/students` lists only them, and any other student
+//! id is 404 `not_found`, exactly like a student that does not exist.
+//!
 //! # Local only
 //!
-//! There is no sign-in, so [`serve`] is meant for a loopback address (`keystone serve` refuses
-//! anything else). Requests whose `Host` header is missing, empty, duplicated, has a non-numeric
+//! There is no sign-in in [`router`], so [`serve`] is meant for a loopback address (`keystone
+//! serve` refuses anything else). Requests whose `Host` header is missing, empty, duplicated, has a non-numeric
 //! or out-of-range port, or is not a loopback name are refused (403), which stops DNS-rebinding
 //! pages from reading a student's data; there is no CORS header, so other origins cannot read
 //! responses either. Responses carry `nosniff`, `no-referrer`, a CSP with
@@ -69,14 +78,16 @@ pub mod feed;
 pub mod json;
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::Extension;
 use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -141,11 +152,53 @@ impl Shutdown {
     }
 }
 
+/// Who is looking at the dashboard in public mode: a signed-in student.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewer {
+    /// The student's store id.
+    pub student: String,
+    /// A label for the account (the GitHub login), if known.
+    pub login: Option<String>,
+}
+
+/// The sign-in the dashboard asks in public mode (`crate::mcp::auth::Auth` implements it).
+pub trait SignIn: Send + Sync + 'static {
+    /// Whether the request names the public host.
+    fn host_allowed(&self, req: &Request) -> bool;
+    /// The signed-in viewer of a request (its session cookie), if any.
+    fn viewer<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = Option<Viewer>> + Send + 'a>>;
+    /// Where to send a browser to sign in and come back to `next` (a path).
+    fn login_url(&self, next: &str) -> String;
+}
+
 #[derive(Clone)]
 struct AppState {
     manager: Arc<StoreManager>,
     feed: ChangeFeed,
     shutdown: Shutdown,
+    /// `None`: local mode, everything visible. `Some`: public mode, own data only.
+    sign_in: Option<Arc<dyn SignIn>>,
+}
+
+impl AppState {
+    /// In public mode, a student is visible only to themselves: anything else is the same 404
+    /// as a student that does not exist.
+    fn check_viewer(
+        &self,
+        viewer: Option<&Extension<Viewer>>,
+        id: &str,
+    ) -> std::result::Result<(), ApiError> {
+        if self.sign_in.is_none() {
+            return Ok(());
+        }
+        match viewer {
+            Some(Extension(v)) if v.student == id => Ok(()),
+            _ => Err(ApiError::NotFound(format!("no student `{id}`"))),
+        }
+    }
 }
 
 /// The dashboard router over `manager`, subscribed to `feed`. Its event streams end only when the
@@ -160,6 +213,31 @@ pub fn router_with_shutdown(
     feed: ChangeFeed,
     shutdown: Shutdown,
 ) -> Router {
+    build(AppState {
+        manager,
+        feed,
+        shutdown,
+        sign_in: None,
+    })
+}
+
+/// The dashboard in public mode: the same routes, for signed-in students, each seeing only
+/// their own data (module docs, "Public mode").
+pub fn public_router(
+    manager: Arc<StoreManager>,
+    feed: ChangeFeed,
+    shutdown: Shutdown,
+    sign_in: Arc<dyn SignIn>,
+) -> Router {
+    build(AppState {
+        manager,
+        feed,
+        shutdown,
+        sign_in: Some(sign_in),
+    })
+}
+
+fn build(state: AppState) -> Router {
     Router::new()
         .route("/api/students", get(students))
         .route("/api/students/{id}/concepts", get(concepts))
@@ -167,12 +245,8 @@ pub fn router_with_shutdown(
         .route("/api/students/{id}/answers", get(answers))
         .route("/api/students/{id}/events", get(events))
         .fallback(page)
-        .layer(middleware::from_fn(guard))
-        .with_state(AppState {
-            manager,
-            feed,
-            shutdown,
-        })
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .with_state(state)
 }
 
 /// Serves the dashboard on `listener` until `shutdown` completes, then ends every open event
@@ -239,15 +313,16 @@ async fn page(method: Method, uri: Uri) -> Response {
     }
 }
 
-/// Host check (DNS rebinding) and security headers.
-async fn guard(req: Request, next: Next) -> Response {
-    let host_ok = host_allowed(&req);
+/// Host check (DNS rebinding), in public mode the sign-in, and security headers.
+async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let trimmed = req.uri().path().trim_start_matches('/');
     let is_api = trimmed == "api" || trimmed.starts_with("api/");
-    let mut res = if host_ok {
-        next.run(req).await
-    } else {
-        ApiError::Forbidden.into_response()
+    let mut res = match &st.sign_in {
+        None if host_allowed(&req) => next.run(req).await,
+        Some(sign_in) if sign_in.host_allowed(&req) => {
+            signed_in(sign_in.as_ref(), is_api, req, next).await
+        }
+        _ => ApiError::Forbidden.into_response(),
     };
     if res.status() == StatusCode::METHOD_NOT_ALLOWED
         && !res.headers().contains_key(header::CONTENT_TYPE)
@@ -284,6 +359,34 @@ async fn guard(req: Request, next: Next) -> Response {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
+}
+
+/// Public mode: attaches the signed-in [`Viewer`], or refuses (API: 401) or redirects to the
+/// sign-in (page routes). Static files (a path whose last segment has an extension) hold no
+/// student data and are served to anyone.
+async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
+    if let Some(viewer) = sign_in.viewer(req.headers()).await {
+        req.extensions_mut().insert(viewer);
+        return next.run(req).await;
+    }
+    if is_api {
+        return ApiError::Unauthenticated.into_response();
+    }
+    let path = req.uri().path();
+    if path.rsplit('/').next().unwrap_or("").contains('.') {
+        return next.run(req).await;
+    }
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return ApiError::MethodNotAllowed.into_response();
+    }
+    let next_path = req
+        .uri()
+        .path_and_query()
+        .map_or("/".to_string(), |p| p.as_str().to_string());
+    match HeaderValue::from_str(&sign_in.login_url(&next_path)) {
+        Ok(v) => (StatusCode::FOUND, [(header::LOCATION, v)]).into_response(),
+        Err(_) => ApiError::Internal.into_response(),
+    }
 }
 
 /// Checks an address to listen on: only `127.0.0.1` or `::1`. There is no sign-in, so nothing
@@ -349,6 +452,7 @@ enum ApiError {
     BadId(String),
     NotFound(String),
     Forbidden,
+    Unauthenticated,
     MethodNotAllowed,
     Closed,
     Internal,
@@ -376,6 +480,11 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "forbidden_host",
                 "host not allowed".into(),
+            ),
+            Self::Unauthenticated => (
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "sign in at /auth/login".into(),
             ),
             Self::MethodNotAllowed => {
                 let body = axum::Json(json!({
@@ -443,18 +552,38 @@ async fn read<T: Send + 'static>(
     found.ok_or(ApiError::NotFound(missing))
 }
 
-async fn students(State(st): State<AppState>) -> ApiResult {
+async fn students(State(st): State<AppState>, viewer: Option<Extension<Viewer>>) -> ApiResult {
     let manager = st.manager.clone();
-    let list = tokio::task::spawn_blocking(move || manager.students())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "dashboard task failed");
-            ApiError::Internal
-        })??;
+    let only = st
+        .sign_in
+        .as_ref()
+        .map(|_| viewer.map(|Extension(v)| v.student));
+    let list = tokio::task::spawn_blocking(move || match only {
+        // Public mode: only the viewer, and only once their store exists.
+        Some(only) => Ok(only
+            .filter(|id| {
+                manager
+                    .path_for(id)
+                    .is_ok_and(|p| crate::store::is_regular_file(&p))
+            })
+            .into_iter()
+            .collect()),
+        None => manager.students(),
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "dashboard task failed");
+        ApiError::Internal
+    })??;
     Ok(axum::Json(json!({ "students": list })))
 }
 
-async fn concepts(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn concepts(
+    State(st): State<AppState>,
+    viewer: Option<Extension<Viewer>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    st.check_viewer(viewer.as_ref(), &id)?;
     let student = id.clone();
     let (concepts, edges) = read(&st, id, |conn| {
         let c = queries::LIST_CONCEPTS.run(conn, Default::default())?;
@@ -475,7 +604,12 @@ fn reached(list: Vec<Reached>) -> Json {
         .collect()
 }
 
-async fn concept(State(st): State<AppState>, Path((id, cid)): Path<(String, String)>) -> ApiResult {
+async fn concept(
+    State(st): State<AppState>,
+    viewer: Option<Extension<Viewer>>,
+    Path((id, cid)): Path<(String, String)>,
+) -> ApiResult {
+    st.check_viewer(viewer.as_ref(), &id)?;
     let student = id.clone();
     let want = cid.clone();
     let found = read(&st, id, move |conn| {
@@ -506,9 +640,11 @@ async fn concept(State(st): State<AppState>, Path((id, cid)): Path<(String, Stri
 
 async fn answers(
     State(st): State<AppState>,
+    viewer: Option<Extension<Viewer>>,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> ApiResult {
+    st.check_viewer(viewer.as_ref(), &id)?;
     let limit = q
         .as_deref()
         .unwrap_or("")
@@ -553,11 +689,13 @@ impl<S: tokio_stream::Stream> tokio_stream::Stream for UntilShutdown<S> {
 
 async fn events(
     State(st): State<AppState>,
+    viewer: Option<Extension<Viewer>>,
     Path(id): Path<String>,
 ) -> std::result::Result<Response, ApiError> {
     if st.shutdown.is_triggered() {
         return Err(ApiError::Closed);
     }
+    st.check_viewer(viewer.as_ref(), &id)?;
     require_student(&st.manager, &id)?;
     // Subscribe before replying, so nothing published after the response head is missed.
     let rx = st.feed.subscribe();

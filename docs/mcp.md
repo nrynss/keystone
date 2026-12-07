@@ -188,7 +188,7 @@ first call that fails (a bad argument, say) still pins the session to its studen
 **Every new student URL creates a store.** There is no sign-in: the first tool call through
 `/students/{anything}/mcp` creates that student's `.rl` file (about 40 KB empty; a probe of 2,500
 students wrote 107 MB). This is why the server is loopback-only; anything that exposes it must
-authenticate and decide who may create students.
+authenticate and decide who may create students: that is public mode, below.
 
 ### Identity to store id
 
@@ -324,6 +324,175 @@ Refusals before MCP are JSON `{"code", "error"}`: 400 `bad_student_id`, `bad_tim
 `bad_query`, `bad_body`; 403 `forbidden_host`, `forbidden_origin`; 413 `too_large`; 503
 `too_many_sessions`, `shutting_down`.
 Everything after that is MCP, with the tool error codes below.
+
+## Hosted: public mode
+
+`keystone serve --http --public-host keystone.nryn.dev` (`src/mcp/auth/`, `src/serve.rs`) serves
+the same tools to students on the internet, behind a TLS-terminating proxy (Traefik and
+Cloudflare for keystone.nryn.dev). It is **off by default**; without `--public-host` everything
+above is unchanged (loopback only, one URL per student, no sign-in).
+
+Keystone is both the MCP **protected resource** and its **authorization server**, following the
+MCP authorization spec (revision 2026-07-28) and OAuth 2.1; GitHub is the upstream sign-in.
+Students sign in with GitHub; Keystone issues its own tokens. `rmcp`'s `auth` feature is
+client-side only (discovery, registration, PKCE and refresh for MCP *clients*), so the server
+side is a small axum layer; the tests drive it with `rmcp`'s own OAuth client
+(`AuthorizationManager`), which checks it from the other side. The GitHub leg uses the `oauth2`
+crate over `reqwest`.
+
+### Endpoints
+
+| Path | What |
+|---|---|
+| `POST /mcp` (and `GET`, `DELETE`) | MCP, bearer token required. The student comes from the token. `?tz=` as in loopback mode |
+| `/students/{identity}/mcp` | 404 `not_found` in public mode: the student is never chosen by the URL |
+| `GET /.well-known/oauth-protected-resource/mcp` | Protected Resource Metadata (RFC 9728) for `https://HOST/mcp`. Also at `/.well-known/oauth-protected-resource` (for the origin as the resource; a token asked for with either is bound to `/mcp`) |
+| `GET /.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414). Issuer `https://HOST` |
+| `POST /oauth/register` | Dynamic Client Registration (RFC 7591): public clients only (`token_endpoint_auth_method` `none`), ids `kc_…` |
+| `GET /oauth/authorize` | Authorization request: `response_type=code`, PKCE `S256` required, `state`, `scope` (`keystone`, `offline_access`), `resource` (RFC 8707) |
+| `GET /oauth/github/callback` | GitHub's redirect back (register this as the GitHub OAuth app's callback) |
+| `POST /oauth/consent` | The consent page's answer (CSRF token, `Origin` checked) |
+| `POST /oauth/token` | `authorization_code` (with `code_verifier`, `redirect_uri`, `resource`) and `refresh_token`. Form body only |
+| `POST /oauth/revoke` | Token revocation (RFC 7009): revokes the whole grant. Always 200 |
+| `GET /auth/login?next=/path` | Dashboard sign-in (same GitHub flow, no consent page) |
+| `GET /auth/me` | `{student, login, csrf}` for the dashboard session, else 401 |
+| `GET`/`POST /auth/logout` | Sign out (the POST needs the CSRF token and our `Origin`) |
+| `GET /healthz` | `{"status":"ok","commit":"<git sha>"}`; the commit is `KEYSTONE_COMMIT` at build time, else `git rev-parse HEAD`, else `unknown` |
+| `/`, `/students/…`, `/api/…` | The dashboard, for the signed-in student's own data only (`docs/dashboard.md`) |
+
+A request to `/mcp` without a token gets 401 with
+`WWW-Authenticate: Bearer resource_metadata="https://HOST/.well-known/oauth-protected-resource/mcp", scope="keystone"`;
+an unknown, expired, revoked or wrong-audience token adds `error="invalid_token"`; a malformed
+header is 400 `invalid_request`. Tokens are accepted in the `Authorization` header only, never in
+the query string.
+
+### The MCP sign-in flow
+
+1. The client gets the 401, reads the resource metadata, then the authorization server metadata.
+2. It registers (DCR), or uses a Client ID Metadata Document URL as its `client_id` (below).
+3. It sends the student's browser to `/oauth/authorize` with a PKCE `S256` challenge, `state` and
+   `resource=https://HOST/mcp`. Keystone checks the client and the **exact** `redirect_uri` (a
+   registered `http://localhost`/`127.0.0.1`/`[::1]` redirect matches on any port, as RFC 8252
+   says for native apps; nothing else is relaxed: no prefix, trailing-slash or case folding).
+   A bad client or redirect shows an error page and never redirects; other errors go back to the
+   client with `error`, `state` and `iss`.
+4. Keystone keeps the request in a short-lived server-side flow (10 minutes) keyed by a random
+   `__Host-keystone-flow` cookie, and sends the browser to GitHub with its own `state` and PKCE.
+5. GitHub sends the browser back to `/oauth/github/callback`. Keystone checks the `state`
+   against the flow cookie (constant time; a callback in another browser is refused, so nobody
+   can sign a victim in as themselves), redeems GitHub's code, reads `GET /user` and drops the
+   GitHub token. No GitHub scope is requested: only the public profile is read.
+6. A **consent page** names the client, the host it will send the student back to (with a
+   warning for a loopback redirect), the GitHub login and the store id, and asks for a time zone
+   (filled in from the browser). The spec requires consent here, because Keystone proxies one
+   static GitHub app for many dynamically registered clients; without it a malicious client
+   could ride an earlier GitHub approval.
+7. Allow: a code (60 s, single use) goes to the client's `redirect_uri` with `state` and `iss`
+   (RFC 9207). Deny: `access_denied`.
+8. The client redeems the code at `/oauth/token` with the PKCE verifier, the same `redirect_uri`
+   and `client_id`, and `resource`. It gets an access token (1 hour) and a refresh token.
+
+### Identity, stores and time zones
+
+The identity is GitHub's **numeric user id**, which never changes (a login can be renamed and
+then claimed by someone else). The store id is `gh-<id>`, so the GitHub user `ann` with id 1001
+studies in `gh-1001.rl`. The login is shown on pages but never used to find a store. `gh-` ids
+are valid store ids and do not collide with loopback ids that went through hashing (those end in
+`-` and 16 hex digits).
+
+A new store's time zone is the one chosen on the consent page, stored with the grant; a `?tz=` on
+`/mcp` wins over it; else the server's `--timezone`. Both go through the T3.2 zone check. As in
+loopback mode the zone matters only when the store is created, on the first tool call.
+
+### Tokens and their storage
+
+| Thing | Lifetime | Notes |
+|---|---|---|
+| Authorization code | 60 s | Single use. A second redemption is refused **and revokes everything the first produced** (RFC 9700). Any failed redemption burns the code |
+| Access token | 1 hour | Opaque (`ksa_…`), bound to the resource `https://HOST/mcp` and the client |
+| Refresh token | 30 days, rotated on every use | `ksr_…`. Using an old one again revokes the whole family (every token of that grant) |
+| Grant (a sign-in) | 90 days at most | Refreshing cannot extend a family past this; then the student signs in again |
+| Dashboard session | 7 days | `__Host-keystone-session` cookie: `HttpOnly; Secure; SameSite=Lax; Path=/` |
+| Sign-in flow | 10 minutes | In memory only (lost on restart: the student starts again) |
+| Registered client | Kept while it holds a grant; one with no grant is removed a day after registering | claude.ai registers a new client per connection |
+
+Tokens are 256 random bits. **Only SHA-256 hashes** of codes, tokens and session cookies are
+stored, so a copy of the auth store holds nothing usable; secrets are compared in constant time
+(`subtle`) after the lookup. Refresh reuse has **no grace window**: if a refresh response is lost
+in transit, the client's next refresh looks like reuse and the student signs in again. That is
+the cost of detecting a stolen refresh token at once.
+
+The auth state lives in its own Relate store, `<data>/.auth/auth.rl` (`--auth-store PATH` to move
+it), outside the student list, with its own named queries in `auth_queries/` (the same
+conventions as `queries/`; times are integer Unix seconds). A background task removes expired
+codes, tokens, families, sessions and unused clients every 10 minutes. Accounts (`gh-<id>`, the
+GitHub id, the latest login, first and last sign-in) are kept.
+
+### Hosts, origins and the proxy
+
+* **Listen address**: any (`--addr 0.0.0.0:7878` in a container). Public mode does not apply the
+  loopback-only rule.
+* **`Host`** must be the public host (any port, since the proxy may pass one). The one exception
+  is a loopback `Host` for `GET /healthz`, for the container's health check; every other path on
+  a loopback or foreign `Host` is 403 `forbidden_host`.
+* **`Origin`**, when present, must be `https://HOST` exactly, else 403 (`/mcp`, consent, logout).
+* **`X-Forwarded-*` is ignored entirely.** The external URL is configuration
+  (`https://` + `--public-host`), not something a request can claim, so a spoofed
+  `X-Forwarded-Host` or `-Proto` cannot change issuer, audience, redirect or cookie decisions.
+  Cookies are always `Secure` (the proxy terminates TLS; the browser only ever sees https). The
+  client address is not used for anything, so there is no need to trust a forwarded one.
+* Pages carry a CSP with script and style hashes, `frame-ancestors 'none'` and a per-page
+  `form-action`; every response is `no-store`, `nosniff`, `no-referrer`, `X-Frame-Options: DENY`.
+
+### Configuration
+
+| Setting | Where |
+|---|---|
+| Public host | `--public-host keystone.nryn.dev` (needs `--http`) |
+| GitHub OAuth app client id | `KEYSTONE_GITHUB_CLIENT_ID` |
+| GitHub OAuth app secret | `KEYSTONE_GITHUB_CLIENT_SECRET`, or a file: `KEYSTONE_GITHUB_CLIENT_SECRET_FILE` or `--github-client-secret-file PATH` (for container secrets) |
+| Auth store | `--auth-store PATH` (default `<data>/.auth/auth.rl`) |
+| CIMD origins | `--cimd-origin https://claude.ai` (repeatable; default none) |
+| Commit in `/healthz` | `KEYSTONE_COMMIT` at **build** time (a container build has no `.git`) |
+
+Public mode **refuses to start** unless both GitHub values are set; half a configuration is an
+error too. The secret is never logged. Nothing about the app is in the repository.
+
+The GitHub OAuth app (created by the operator, not by Keystone) needs the callback URL
+`https://keystone.nryn.dev/oauth/github/callback`.
+
+```sh
+KEYSTONE_GITHUB_CLIENT_ID=... KEYSTONE_GITHUB_CLIENT_SECRET_FILE=/run/secrets/github \
+  keystone serve --http --public-host keystone.nryn.dev --addr 0.0.0.0:7878 --data /data
+```
+
+### Connecting claude.ai
+
+Settings, Connectors, *Add custom connector*, URL `https://keystone.nryn.dev/mcp` (optionally
+`?tz=Asia/Kolkata`), no client id or secret (claude.ai registers itself). Connecting opens the
+GitHub sign-in, then Keystone's consent page. Claude Code:
+
+```sh
+claude mcp add --transport http keystone https://keystone.nryn.dev/mcp
+```
+
+then `/mcp` in Claude Code to sign in. The dashboard is `https://keystone.nryn.dev/`.
+
+### Deviations and choices
+
+* **Registration.** The spec prefers Client ID Metadata Documents, with DCR as the fallback. DCR
+  is on; CIMD is implemented but **off unless `--cimd-origin` lists trusted origins**: fetching
+  arbitrary client URLs from the server is server-side request forgery waiting to happen, and
+  claude.ai falls back to DCR when the metadata says CIMD is unsupported. A CIMD fetch follows no
+  redirects, times out after 5 s, reads at most 64 KiB, requires `client_id` to equal the URL and
+  public-client auth, and is cached per `max-age` (at most an hour).
+* **Scopes.** One scope, `keystone`. `offline_access` is accepted and advertised by the
+  authorization server but refresh tokens are issued regardless (MCP clients rely on them).
+* **No JWTs.** Tokens are opaque and looked up; the resource and the authorization server are one
+  process, so there is nothing to gain from self-contained tokens and revocation is immediate.
+* **Two resource metadata documents.** Clients that strip the path find the origin's; the token
+  is bound to `/mcp` either way.
+* **Refresh reuse is strict** (no grace window), as above.
 
 ## Tools
 

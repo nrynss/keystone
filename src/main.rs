@@ -1,7 +1,8 @@
 //! `keystone` binary. `keystone serve` runs the dashboard; `keystone serve --stdio` runs the MCP
 //! server for one student on stdin/stdout with the dashboard beside it; `keystone serve --http`
 //! runs MCP over streamable HTTP for every student (`/students/{student}/mcp`) with the dashboard
-//! on the same port; `keystone simulate` replays a seeded study history.
+//! on the same port (or, with `--public-host`, hosted: OAuth sign-in through GitHub, MCP at
+//! `/mcp`); `keystone simulate` replays a seeded study history.
 //!
 //! Logs go to stderr through a `tracing` subscriber (`RUST_LOG` filters them; default `info`),
 //! never to stdout, which is the MCP channel under `--stdio`.
@@ -12,13 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keystone::dashboard::{self, ChangeFeed};
+use keystone::mcp::auth::{GithubConfig, PublicConfig};
 use keystone::mcp::stdio::{self, EmbedderChoice, StdioConfig};
 use keystone::schema::StoreConfig;
 use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin ORIGIN]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -114,6 +116,10 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut http_mode = false;
     let mut timezone = None;
     let mut max_sessions = None;
+    let mut public_host = None;
+    let mut auth_store = None;
+    let mut secret_file = None;
+    let mut cimd_origins = Vec::new();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
@@ -131,6 +137,10 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             "--embedder" => embedder = Some(value()?.parse::<EmbedderChoice>()?),
             "--timezone" => timezone = Some(value()?.clone()),
             "--max-sessions" => max_sessions = Some(value()?.parse::<usize>()?),
+            "--public-host" => public_host = Some(value()?.clone()),
+            "--auth-store" => auth_store = Some(value()?.clone()),
+            "--github-client-secret-file" => secret_file = Some(value()?.clone()),
+            "--cimd-origin" => cimd_origins.push(value()?.clone()),
             _ => return Err(USAGE.into()),
         }
     }
@@ -139,6 +149,18 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     }
     if !http_mode && (timezone.is_some() || max_sessions.is_some()) {
         return Err(format!("--timezone and --max-sessions are for --http only\n{USAGE}").into());
+    }
+    if public_host.is_none()
+        && (auth_store.is_some() || secret_file.is_some() || !cimd_origins.is_empty())
+    {
+        return Err(format!(
+            "--auth-store, --github-client-secret-file and --cimd-origin are for --public-host \
+             only\n{USAGE}"
+        )
+        .into());
+    }
+    if public_host.is_some() && !http_mode {
+        return Err(format!("--public-host needs --http\n{USAGE}").into());
     }
     if http_mode {
         if student.is_some() || no_dashboard {
@@ -157,6 +179,16 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
         }
         if let Some(n) = max_sessions {
             cfg.http.max_sessions = n;
+        }
+        if let Some(host) = public_host {
+            let mut public = PublicConfig::new(host);
+            public.github = GithubConfig::from_env(
+                |k| std::env::var(k).ok(),
+                secret_file.as_deref().map(std::path::Path::new),
+            )?;
+            public.auth_store = auth_store.map(Into::into);
+            public.cimd_origins = cimd_origins;
+            cfg.public = Some(public);
         }
         return http_serve::run(cfg).await;
     }

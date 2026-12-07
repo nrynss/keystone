@@ -5,10 +5,14 @@
 //! * [`stdio`]: `keystone serve --stdio`, the MCP server on stdin/stdout with the dashboard
 //!   on loopback in the same process.
 //! * [`http`]: MCP over streamable HTTP, one URL per student (`/students/{student}/mcp`), run by
-//!   `keystone serve --http` (`crate::serve`).
+//!   `keystone serve --http` (`crate::serve`); in public mode one URL (`/mcp`) for every
+//!   signed-in student.
+//! * [`auth`]: public mode's OAuth sign-in (Keystone as the authorization server, GitHub
+//!   upstream) and the bearer check on `/mcp`.
 //!
 //! See `docs/mcp.md` for the process model, every tool's input and output, and the error codes.
 
+pub mod auth;
 pub mod error;
 pub mod http;
 pub mod links;
