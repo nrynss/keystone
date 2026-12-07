@@ -2,13 +2,12 @@
 //! (simulate, bench).
 
 use std::net::SocketAddr;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use keystone::dashboard::{self, ChangeFeed};
 use keystone::schema::StoreConfig;
-use keystone::simulate::{self, SimConfig};
+use keystone::simulate;
 use keystone::store::StoreManager;
 
 const USAGE: &str = "usage: keystone [serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
@@ -44,21 +43,9 @@ async fn main() -> ExitCode {
 
 /// `keystone simulate`: replays a seeded study history into a new `.rl` file and prints a summary.
 fn simulate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut cfg = SimConfig::default();
-    let mut out: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        let mut value = || it.next().ok_or(format!("{flag} needs a value"));
-        match flag.as_str() {
-            "--seed" => cfg.seed = value()?.parse()?,
-            "--days" => cfg.days = value()?.parse()?,
-            "--timezone" => cfg.timezone = value()?.clone(),
-            "--out" => out = Some(value()?.clone()),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let out = out.ok_or("--out PATH is required")?;
-    let (report, summary) = simulate::create(Path::new(&out), &cfg)?;
+    let (cfg, out) = simulate::parse_args(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let out = out.display().to_string();
+    let (report, summary) = simulate::create(std::path::Path::new(&out), &cfg)?;
     println!(
         "simulated seed {}, {} days ({} study days), timezone {}, into {out}",
         cfg.seed, cfg.days, report.sessions, cfg.timezone

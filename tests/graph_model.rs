@@ -583,6 +583,12 @@ fn check_reads(r: &mut Runner) {
         "get_question must not return the key"
     );
     assert_eq!(strs(col(&res, 0, "choice_ids")), ["a", "b", "c"]);
+    let res = r.run(LIST_QUESTIONS, Default::default());
+    assert!(res.rows.len() >= 2);
+    assert!(
+        !res.header.columns.iter().any(|c| c.starts_with("key")),
+        "list_questions must not return a key"
+    );
     let res = r.run(READ_QUESTION_KEY, params([("id", s("q-frac-2"))]));
     assert_eq!(col(&res, 0, "key_choice"), &s("b"));
     // Not answered yet: no key.

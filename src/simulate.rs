@@ -651,6 +651,7 @@ struct Student {
     last_question: BTreeMap<String, String>,
     answers: u32,
     changes: u32,
+    log: Vec<String>,
 }
 
 impl Student {
@@ -719,6 +720,10 @@ pub struct SimReport {
     pub sessions: u32,
     /// The time of the final review check.
     pub ended_at: String,
+    /// One line per visit: when, which concept `next_to_study` led to, its rung and its
+    /// explanation. The explanation depends on the time passed to `next_to_study`, so this log
+    /// (which the store does not keep) shows a wall-clock leak the dump alone would not.
+    pub log: Vec<String>,
 }
 
 /// Replays the seeded history into a **fresh** store (the curriculum is created first), then runs
@@ -759,6 +764,7 @@ pub fn run(conn: &mut Connection, cfg: &SimConfig) -> Result<SimReport> {
         last_question: BTreeMap::new(),
         answers: 0,
         changes: 0,
+        log: Vec::new(),
     };
     let holiday_start = 14 + st.rng.below(7) as i64;
     let holiday_end = holiday_start + 5 + st.rng.below(5) as i64;
@@ -779,6 +785,7 @@ pub fn run(conn: &mut Connection, cfg: &SimConfig) -> Result<SimReport> {
         config: cfg.clone(),
         sessions,
         ended_at: at(end),
+        log: st.log,
     })
 }
 
@@ -803,6 +810,13 @@ fn session(
             1 + st.rng.below(items.len() - 1)
         };
         let id = items[pick].id.clone();
+        st.log.push(format!(
+            "{} visit {} ({}): {}",
+            at(now),
+            id,
+            items[pick].status.as_str(),
+            items[pick].explanation
+        ));
         let qs = &by_concept[id.as_str()];
         let graded: Vec<&SimQuestion> = qs
             .iter()
@@ -881,30 +895,118 @@ fn write_free_text(
     grade::grade_free_text(conn, &aid, ok, &at(now + 30))
 }
 
-/// Creates a new store file at `path` (refusing to overwrite anything that exists there) and
-/// simulates into it.
+/// Creates a new store file at `path` and simulates into it. Refuses to overwrite anything that
+/// exists there ([`Error::OutputExists`]) and does not create a missing parent directory
+/// ([`Error::OutputDirMissing`]).
+///
+/// The store is built in a temporary file next to `path` and linked into place only when the run
+/// succeeded (the link fails if `path` appeared meanwhile, so two runs cannot both win). A failed
+/// run leaves nothing behind, so it can be retried.
 pub fn create(path: &Path, cfg: &SimConfig) -> Result<(SimReport, Summary)> {
+    create_with(path, cfg, |_| Ok(()))
+}
+
+/// [`create`], with `after` run on the finished store before it is put in place; an error from it
+/// abandons the run (used to test that a failure leaves nothing behind).
+pub fn create_with(
+    path: &Path,
+    cfg: &SimConfig,
+    after: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<(SimReport, Summary)> {
     check_config(cfg)?;
+    let exists = || Error::OutputExists(path.display().to_string());
     if path.symlink_metadata().is_ok() {
-        return Err(Error::Io {
-            path: path.display().to_string(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "refusing to overwrite an existing file",
-            ),
-        });
+        return Err(exists());
     }
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    if !dir.is_dir() {
+        return Err(Error::OutputDirMissing(dir.display().to_string()));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::OutputExists(path.display().to_string()))?
+        .to_string_lossy();
+    let temp = dir.join(format!(".{name}.{}.partial.rl", std::process::id()));
+    let lock = dir.join(format!(".{name}.{}.partial.rl.lock", std::process::id()));
+    let cleanup = || {
+        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(&lock);
+    };
+    cleanup();
+    let built = build(&temp, cfg, after);
+    let (report, summary) = match built {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup();
+            return Err(e);
+        }
+    };
+    let placed = match std::fs::hard_link(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(exists()),
+        // No hard links here (some filesystems): fall back to a rename after another check.
+        Err(_) if path.symlink_metadata().is_err() => {
+            std::fs::rename(&temp, path).map_err(|source| Error::Io {
+                path: path.display().to_string(),
+                source,
+            })
+        }
+        Err(_) => Err(exists()),
+    };
+    cleanup();
+    placed?;
+    Ok((report, summary))
+}
+
+fn build(
+    temp: &Path,
+    cfg: &SimConfig,
+    after: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<(SimReport, Summary)> {
     let config = StoreConfig {
         timezone: cfg.timezone.clone(),
         ..StoreConfig::default()
     };
-    let (db, _) = schema::open(path, &config)?;
+    let (db, _) = schema::open(temp, &config)?;
     let mut conn = db.connect()?;
     let report = run(&mut conn, cfg)?;
     let summary = summarize(&mut conn)?;
+    after(&mut conn)?;
     drop(conn);
     db.checkpoint_if_pending()?;
     Ok((report, summary))
+}
+
+/// Parses the arguments of `keystone simulate` (after the subcommand name) into the config and
+/// the output path. Every error names the flag; a repeated flag is refused.
+pub fn parse_args(args: &[String]) -> std::result::Result<(SimConfig, std::path::PathBuf), String> {
+    let mut cfg = SimConfig::default();
+    let mut out: Option<String> = None;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let flag = flag.as_str();
+        if !["--seed", "--days", "--timezone", "--out"].contains(&flag) {
+            return Err(format!("unknown argument `{flag}`"));
+        }
+        if seen.contains(&flag) {
+            return Err(format!("{flag} given more than once"));
+        }
+        seen.push(flag);
+        let v = it.next().ok_or(format!("{flag} needs a value"))?;
+        let num = |what: &str| format!("{flag}: invalid {what} '{v}'");
+        match flag {
+            "--seed" => cfg.seed = v.parse().map_err(|_| num("number"))?,
+            "--days" => cfg.days = v.parse().map_err(|_| num("number"))?,
+            "--timezone" => cfg.timezone = v.clone(),
+            _ => out = Some(v.clone()),
+        }
+    }
+    let out = out.ok_or("--out PATH is required")?;
+    Ok((cfg, out.into()))
 }
 
 // Summary -------------------------------------------------------------------------------------
@@ -1067,12 +1169,13 @@ fn dump_result(out: &mut String, label: &str, r: &QueryResult) {
     }
 }
 
-/// Every node and relationship of the store the simulation writes, as sorted text: the Meta
-/// node, the concepts (with every property and their status history and evidence), the
-/// prerequisite edges, the questions (never their keys), and the answers. Built from the named
-/// read queries, so it shows exactly what the public APIs show. Two stores with the same seed,
-/// days and timezone give identical text. `Meta.created_at` is left out: it is the wall-clock
-/// time the file was created.
+/// The store's contents as sorted text, built from the named read queries (so it shows what the
+/// public APIs show): the Meta fields, each concept with all its properties, its status history
+/// and the evidence of each change, the prerequisite edges, every question (never its key), and
+/// every answer. Not in it: materials and `FROM_MATERIAL` links, answer keys, the graph clock, and
+/// the `created_at` fields (`Meta.created_at` is the wall-clock time the file was created); no
+/// named query reads them. Two runs with the same seed, days and timezone on the same platform
+/// give identical text (the student's `f64::exp` may differ by an ulp between math libraries).
 pub fn canonical_dump(conn: &mut Connection) -> Result<String> {
     let mut out = String::new();
     dump_result(
@@ -1099,19 +1202,11 @@ pub fn canonical_dump(conn: &mut Connection) -> Result<String> {
         "requires",
         &queries::LIST_REQUIRES.run(conn, Default::default())?,
     );
-    let mut qids: Vec<String> = curriculum()
-        .questions
-        .into_iter()
-        .map(|q| q.question.id)
-        .collect();
-    qids.sort();
-    for id in &qids {
-        dump_result(
-            &mut out,
-            "question",
-            &queries::GET_QUESTION.run(conn, params([("id", s(id))]))?,
-        );
-    }
+    dump_result(
+        &mut out,
+        "question",
+        &queries::LIST_QUESTIONS.run(conn, Default::default())?,
+    );
     dump_result(
         &mut out,
         "answer",

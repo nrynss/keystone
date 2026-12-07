@@ -582,7 +582,10 @@ version check.
 
 `keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]` (`src/simulate.rs`) writes a
 fresh `.rl` holding a seeded, simulated study history and prints a summary. It refuses to
-overwrite an existing path. It is used to tune the ladder numbers and to build the sample guide.
+overwrite an existing path and does not create a missing parent directory. The store is built in a
+temporary file next to `PATH` and linked into place only on success, so a failed run leaves
+nothing and can be retried. Flags may not repeat; a bad value names its flag. It is used to tune
+the ladder numbers and to build the sample guide.
 
 - **Only public APIs.** The built-in curriculum (13 algebra concepts, six levels deep, mcq,
   numeric, short-exact and free-text questions) goes in through `graph::add_concepts` and
@@ -597,7 +600,13 @@ overwrite an existing path. It is used to tune the ladder numbers and to build t
   otherwise. Days are skipped with probability 0.45, plus one holiday of 5 to 9 days. A free-text
   explanation is sometimes written and graded; it never counts.
 - **Same seed, same store.** `simulate::canonical_dump` renders the store through the named read
-  queries (never keys); two runs with the same seed, days and timezone are byte-identical.
-  `Meta.created_at` (the wall-clock time the file was created) is not in the dump.
+  queries (never keys): Meta fields, concepts with history and evidence, prerequisite edges,
+  questions and answers. It leaves out materials, keys, the graph clock and every `created_at`
+  (`Meta.created_at` is the wall-clock time the file was created). Two runs with the same seed,
+  days and timezone are byte-identical, **on one platform**: the student's `f64::exp` can differ
+  by an ulp between math libraries. `SimReport.log` (one line per visit, with the study-order
+  explanation) is the other output; a test pins a digest of the dump plus the log.
 - **Default run** (seed 27, 56 days) has all six rungs occupied at the end, slips, due reviews
-  waiting and passed, and an at-risk warning; `tests/simulate.rs` asserts it.
+  waiting and passed, and an at-risk warning. `tests/simulate.rs` asserts that every rung is
+  reached, with a slip and a due review (for the default seed and for seeds 1 to 30), and scans
+  seeds 1 to 30 for one that ends with all six rungs occupied and one with an at-risk warning.
