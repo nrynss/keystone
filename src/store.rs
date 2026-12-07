@@ -83,6 +83,31 @@ pub fn validate_student_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes what a failed creation left at `path` (the `.rl` file and any sidecar named after it).
+fn discard_new_store(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let n = entry.file_name();
+        let Some(n) = n.to_str() else { continue };
+        if n == name || n.starts_with(&format!("{name}-")) || n.starts_with(&format!("{name}.")) {
+            let p = entry.path();
+            let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            if let Err(e) = removed {
+                tracing::warn!(path = %p.display(), error = %e, "could not remove a failed new store");
+            }
+        }
+    }
+}
+
 /// One open student store, shared by `Arc`. Dropping the last handle closes the database.
 pub struct Store {
     id: String,
@@ -212,9 +237,32 @@ impl StoreManager {
         lock(&self.inner).slots.len()
     }
 
+    /// The config new stores are created with.
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
+    }
+
     /// The student's store, opening (and creating, if new) it when it is not cached.
     pub fn store(&self, student: &str) -> Result<Arc<Store>> {
-        match self.open(student, true)? {
+        match self.open(student, true, &self.config)? {
+            Some(store) => Ok(store),
+            None => unreachable!("open with create always returns a store"),
+        }
+    }
+
+    /// [`Self::store`], but a store created by this call gets the IANA zone `timezone` instead
+    /// of the manager's (`None`: the manager's). An existing store keeps its own zone: the zone
+    /// only matters on creation. An unknown zone is [`Error::BadTimezone`] and creates nothing.
+    pub fn store_in_zone(&self, student: &str, timezone: Option<&str>) -> Result<Arc<Store>> {
+        let Some(tz) = timezone else {
+            return self.store(student);
+        };
+        schema::check_timezone(tz)?;
+        let config = StoreConfig {
+            timezone: tz.to_string(),
+            ..self.config.clone()
+        };
+        match self.open(student, true, &config)? {
             Some(store) => Ok(store),
             None => unreachable!("open with create always returns a store"),
         }
@@ -227,10 +275,15 @@ impl StoreManager {
     /// microsecond between the `symlink_metadata` check under the slot lock and `schema::open`
     /// would still create a fresh empty store; closing that tiny window requires an upstream flag.
     pub fn existing_store(&self, student: &str) -> Result<Option<Arc<Store>>> {
-        self.open(student, false)
+        self.open(student, false, &self.config)
     }
 
-    fn open(&self, student: &str, create: bool) -> Result<Option<Arc<Store>>> {
+    fn open(
+        &self,
+        student: &str,
+        create: bool,
+        config: &StoreConfig,
+    ) -> Result<Option<Arc<Store>>> {
         let path = self.path_for(student)?;
         // Fast path for non-creating callers: return an already-cached store (bumping LRU), or
         // return None without inserting a slot or evicting anything when no regular file exists.
@@ -302,9 +355,17 @@ impl StoreManager {
             self.forget_if_idle(student, &slot); // do not leave an empty slot behind
             return Ok(None);
         }
-        let (db, meta) = match schema::open(&path, &self.config) {
+        let existed = std::fs::symlink_metadata(&path).is_ok();
+        let (db, meta) = match schema::open(&path, config) {
             Ok(opened) => opened,
             Err(e) => {
+                // Creation is all or nothing: a store this call began (the file did not exist)
+                // and could not finish is removed, so no half-made store is left for a later
+                // open (the dashboard's, say) to complete with other settings. The `Database`
+                // was dropped inside `schema::open`, releasing the file; the slot lock is held.
+                if !existed {
+                    discard_new_store(&path);
+                }
                 drop(guard);
                 self.forget_if_idle(student, &slot); // do not leave an empty slot behind
                 return Err(e);

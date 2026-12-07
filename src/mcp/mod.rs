@@ -4,10 +4,13 @@
 //! * [`StudyServer`]: an `rmcp` server handler exposing them for one student.
 //! * [`stdio`]: `keystone serve --stdio`, the MCP server on stdin/stdout with the dashboard
 //!   on loopback in the same process.
+//! * [`http`]: MCP over streamable HTTP, one URL per student (`/students/{student}/mcp`), run by
+//!   `keystone serve --http` (`crate::serve`).
 //!
 //! See `docs/mcp.md` for the process model, every tool's input and output, and the error codes.
 
 pub mod error;
+pub mod http;
 pub mod links;
 pub mod stdio;
 pub mod sync;
@@ -45,12 +48,26 @@ given, and why / progress / at_risk / due_for_review to explain where they stand
 answers are graded by you with grade_free_text and never count as mastery evidence. Responses \
 carry dashboard links (links.page) the student can open to check any claim.";
 
-/// The study tools as an MCP server for one student. Cloned per session by `rmcp`.
+/// The study tools as an MCP server. Cloned per session by `rmcp`.
+///
+/// Bound to one student ([`StudyServer::new`], stdio) or taking the student from each HTTP
+/// request ([`StudyServer::per_request`], `keystone serve --http`).
 #[derive(Clone)]
 pub struct StudyServer {
     tools: Arc<Tools>,
     student: Arc<str>,
+    binding: Binding,
     tool_router: ToolRouter<Self>,
+}
+
+#[derive(Clone)]
+enum Binding {
+    /// `student` is fixed for the server's life.
+    Fixed,
+    /// The student comes from each request's [`http::StudentRoute`]. The first tool call of a
+    /// session pins the session to its student; a later call through another student's URL
+    /// with the same session is refused.
+    PerRequest(Arc<std::sync::OnceLock<String>>),
 }
 
 impl StudyServer {
@@ -59,12 +76,55 @@ impl StudyServer {
         Self {
             tools,
             student: student.into(),
+            binding: Binding::Fixed,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// A server that takes the student from each HTTP request (the [`http::StudentRoute`] the
+    /// HTTP layer puts in the request's extensions). One per MCP session.
+    pub fn per_request(tools: Arc<Tools>) -> Self {
+        Self {
+            tools,
+            student: "".into(),
+            binding: Binding::PerRequest(Arc::default()),
             tool_router: Self::tool_router(),
         }
     }
 
     pub fn tools(&self) -> &Arc<Tools> {
         &self.tools
+    }
+
+    /// For a per-request server: a copy bound to this request's student, after checking the
+    /// session is not pinned to another one and creating a new student's store in the zone the
+    /// URL names.
+    async fn bind(&self, context: &RequestContext<RoleServer>) -> Result<Option<Self>, ToolError> {
+        let Binding::PerRequest(pinned) = &self.binding else {
+            return Ok(None);
+        };
+        let route = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<http::StudentRoute>())
+            .cloned()
+            .ok_or_else(|| ToolError::invalid("no student in the request URL"))?;
+        if pinned.get_or_init(|| route.student.clone()) != &route.student {
+            return Err(ToolError::invalid(
+                "this MCP session belongs to another student: start a new session at this \
+                 student's URL",
+            ));
+        }
+        if route.timezone.is_some() {
+            self.tools
+                .open_student(&route.student, route.timezone.as_deref())
+                .await?;
+        }
+        Ok(Some(Self {
+            student: route.student.as_str().into(),
+            binding: Binding::Fixed,
+            ..self.clone()
+        }))
     }
 }
 
@@ -204,8 +264,13 @@ impl ServerHandler for StudyServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let tcc = ToolCallContext::new(self, request, context);
-        match self.tool_router.call(tcc).await? {
+        let bound = match self.bind(&context).await {
+            Ok(bound) => bound,
+            Err(e) => return Ok(CallToolResponse::Complete(to_call_result(Err(e)))),
+        };
+        let server = bound.as_ref().unwrap_or(self);
+        let tcc = ToolCallContext::new(server, request, context);
+        match server.tool_router.call(tcc).await? {
             CallToolResponse::Complete(r)
                 if r.is_error == Some(true) && r.structured_content.is_none() =>
             {

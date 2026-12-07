@@ -30,7 +30,7 @@ use crate::store::{self, StoreManager};
 pub const HASH_DIM: i64 = 384;
 
 /// How long shutdown waits for each stage (running tool calls, the sync, the dashboard).
-const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which embedder writes concept vectors (`--embedder`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,12 +86,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub async fn run(cfg: StdioConfig) -> Result<(), BoxError> {
     let mut stop = install_stop();
     store::validate_student_id(&cfg.student)?;
-    if let Some(addr) = cfg.dashboard
-        && !addr.ip().is_loopback()
-    {
-        return Err(
-            format!("{addr} is not a loopback address: the dashboard has no sign-in").into(),
-        );
+    if let Some(addr) = cfg.dashboard {
+        dashboard::check_listen_addr(addr)?;
     }
     let config = StoreConfig {
         embedding: cfg.embedder.contract(),
@@ -247,7 +243,7 @@ async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 
 /// Installs the Ctrl-C (SIGINT) and, on Unix, SIGTERM handlers now (registered before this
 /// returns, so no signal is missed later in startup); the receiver turns `true` on the first one.
-fn install_stop() -> watch::Receiver<bool> {
+pub(crate) fn install_stop() -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(false);
     #[cfg(unix)]
     {

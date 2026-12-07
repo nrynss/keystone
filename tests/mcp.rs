@@ -1000,6 +1000,83 @@ async fn writers_queue_per_student_and_drain_waits_for_them() {
     assert_eq!(refused(&fx, "progress", json!({})).await.0, "shutting_down");
 }
 
+#[tokio::test]
+async fn next_and_due_take_the_writer_lock_only_when_a_review_is_due() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    seed_questions(&fx).await;
+    // Nothing is due: with ann's writer lock held (a slow write, say), both still answer.
+    let held = fx.tools.writers().lock("ann").await;
+    let quick = |name: &'static str| {
+        let peer = fx.client.peer().clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), call_raw(&peer, name, json!({})))
+                .await
+                .unwrap_or_else(|_| panic!("{name} waited for the writer lock"))
+        }
+    };
+    assert_eq!(quick("next_to_study").await.is_error, Some(false));
+    assert_eq!(quick("due_for_review").await.is_error, Some(false));
+    drop(held);
+
+    // Master fractions (as in the clock test above), then let its review fall due.
+    let days = [
+        ("2026-12-01T09:00:00Z", "q-mcq", "b"),
+        ("2026-12-02T09:00:00Z", "q-num", "1234.5678"),
+        ("2026-12-03T09:00:00Z", "q-mcq", "b"),
+        ("2026-12-04T09:00:00Z", "q-num", "1234.5678"),
+    ];
+    let mut last = Json::Null;
+    for (at, q, a) in days {
+        fx.clock.set(at);
+        last = ok(&fx, "submit_answer", json!({"question_id": q, "answer": a})).await;
+    }
+    assert_eq!(last["mastery"]["status"], "mastered", "{last}");
+    let interval = last["mastery"]["review_interval_days"].as_i64().unwrap();
+    fx.clock
+        .set(&format!("2026-12-{:02}T10:00:00Z", 4 + interval));
+    // Now a review is due: the call has to wait for the lock to apply it.
+    let held = fx.tools.writers().lock("ann").await;
+    let peer = fx.client.peer().clone();
+    let due = tokio::spawn(async move { call_raw(&peer, "due_for_review", json!({})).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !due.is_finished(),
+        "applied a due review without the writer lock"
+    );
+    drop(held);
+    let r = due.await.unwrap();
+    let v = r.structured_content.unwrap();
+    assert_eq!(v["newly_due"][0]["concept_id"], "fractions", "{v}");
+    // Applied once: the next call finds nothing new and does not need the lock.
+    let held = fx.tools.writers().lock("ann").await;
+    let v = quick("next_to_study").await.structured_content.unwrap();
+    assert_eq!(v["newly_due"], json!([]), "{v}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn the_writer_lock_map_forgets_idle_students() {
+    use keystone::mcp::tools::WriterLocks;
+    let w = WriterLocks::default();
+    let held = w.lock("kept").await;
+    for i in 0..3 * WriterLocks::PRUNE_AT {
+        drop(w.lock(&format!("s{i}")).await);
+        assert!(w.len() <= WriterLocks::PRUNE_AT + 1, "{}", w.len());
+    }
+    // A held lock survives every prune, and is still the same lock.
+    let t = {
+        let w = Arc::new(w);
+        let w2 = w.clone();
+        let t = tokio::spawn(async move { drop(w2.lock("kept").await) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t.is_finished(), "a pruned lock let a second writer in");
+        t
+    };
+    drop(held);
+    t.await.unwrap();
+}
+
 // Input hygiene -----------------------------------------------------------------------------------
 
 #[tokio::test]

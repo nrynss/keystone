@@ -22,9 +22,17 @@ An MCP client config (Claude Desktop, for example):
 `--stdio` is an explicit flag, not inferred from stdin being a pipe: `keystone serve` with no flag
 is still the dashboard alone, and a mistyped invocation never silently speaks JSON-RPC.
 
+For every student at once over streamable HTTP, see [Streamable HTTP](#streamable-http) below:
+
+```sh
+keystone serve --http [--data data] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] \
+               [--capacity 64] [--timezone UTC] [--max-sessions 1024]
+```
+
 ### Process model
 
-* **One process, one student.** A `.rl` file is locked whole by the process that writes it, so the
+* **One process, one student** (under `--stdio`; `--http` serves many students from one process,
+  below). A `.rl` file is locked whole by the process that writes it, so the
   dashboard cannot be a second process. `--stdio` runs the MCP server on stdin/stdout **and** the
   dashboard HTTP server on loopback in the same process, sharing one `StoreManager` and one
   `ChangeFeed`. A second server for the same student fails at startup (`cannot open student`).
@@ -74,14 +82,22 @@ Nothing in `src/mcp/` opens a database or a connection another way (a test scans
 (`Conflict`), so a client firing several write tools at once on one student used to see about half
 of them fail. `Tools` now serialises writes per student with an async lock (`mcp::WriterLocks`,
 `Tools::writers()`, keyed by student id so T3.2's HTTP routing shares it): `add_material`,
-`add_concepts`, `add_questions`, `submit_answer`, `grade_free_text`, and `next_to_study` /
-`due_for_review` (they apply due reviews) take it; `get_question`, `why`, `at_risk` and
-`progress` only read and stay concurrent. A call takes its in-flight permit before the lock, so
+`add_concepts`, `add_questions`, `submit_answer` and `grade_free_text` take it; `get_question`,
+`why`, `at_risk` and `progress` only read and stay concurrent. `next_to_study` and
+`due_for_review` apply due reviews, so they first check read-only (`mastery::list_due_for_review`)
+and take the lock only when a review is due, re-checking under it (`apply_due_reviews` is
+idempotent); with nothing due, a slow write does not delay them. A call takes its in-flight permit before the lock, so
 `drain` at shutdown waits for queued writers and the lock holder never waits on `drain`. Students
 never wait on each other. The background embedding sync does not take the lock, so its writes can
 still overlap a tool's; every write path retries a conflict up to 5 times with a short jittered
 exponential backoff (`graph::conflict_backoff`: 2 ms doubling per retry, plus up to as much again
 in jitter).
+
+The lock map is bounded (`WriterLocks::PRUNE_AT`, 1024): once it holds that many entries, adding
+a new student first forgets every entry nobody holds or waits for. So it never holds more than
+1024 idle entries plus one per running or queued writer (and every queued writer holds one of the
+in-flight permits). A test drives 3 072 students through it and checks the bound and that a held
+lock survives pruning.
 
 ### Time and ids
 
@@ -116,6 +132,170 @@ sync that failed) is repaired off the request path. No tool renames concepts in 
 (through `embed::update_concept`), note that it returns `UpdatedConcept { updated, embedded }`:
 once `updated` is true the rename has committed even if `embedded` is an `Err`, so the tool must
 report success (the next sync repairs the vector).
+
+## Streamable HTTP
+
+`keystone serve --http` (`src/serve.rs`, `src/mcp/http.rs`) serves MCP over `rmcp`'s
+streamable-HTTP transport for **every student**, and the dashboard, in one process on one loopback
+port. Both share one `StoreManager`, one `ChangeFeed` and one `Tools`, so the per-student writer
+lock serialises one student's writes across every HTTP session (and tool links point at the same
+port). The log line at startup gives the address:
+`MCP on http://127.0.0.1:7878/students/{student}/mcp, dashboard on http://127.0.0.1:7878/`.
+
+### One URL per student
+
+```
+http://127.0.0.1:7878/students/{student}/mcp[?tz=Asia/Kolkata]
+```
+
+The student is in the **URL path**, read from each request (`rmcp` hands the tool handler the
+request's `Parts`; the router has already put a `StudentRoute` in its extensions). A path rather
+than a header because a Claude Desktop custom connector is configured with a URL only and cannot
+set headers; a path also keeps the student visible in every client config and log line. Each
+session is pinned to the student of its first tool call: the same `Mcp-Session-Id` sent to
+another student's URL gets an `invalid_input` tool error (`this MCP session belongs to another
+student`), and nothing is created for that student. The pin is set before the call runs, so a
+first call that fails (a bad argument, say) still pins the session to its student.
+
+**Every new student URL creates a store.** There is no sign-in: the first tool call through
+`/students/{anything}/mcp` creates that student's `.rl` file (about 40 KB empty; a probe of 2,500
+students wrote 107 MB). This is why the server is loopback-only; anything that exposes it must
+authenticate and decide who may create students.
+
+### Identity to store id
+
+`{student}` is a percent-decoded identity, mapped deterministically to a store id
+(`mcp::http::store_id`):
+
+0. The identity is NFC-normalised first. A name with an accent can arrive composed (`Zoë` as
+   U+00EB) or decomposed (`e` plus U+0308, as macOS file names and some keyboards produce); they
+   look the same to the student, so they are one student. Nothing else is folded: identities are
+   **case-sensitive** (`Ann` and `ann` are two students, see step 4), and compatibility forms
+   (NFKC: full-width letters, ligatures) are not merged, since those are visibly different.
+1. The identity must be 1 to 128 characters with no control character, else HTTP 400
+   `bad_student_id` (so is a segment that is not UTF-8).
+2. Its slug: ASCII letters lowercased; digits, `-`, `_` kept; each run of other characters one
+   `-`; leading `-`/`_` and trailing `-` trimmed.
+3. If the slug equals the identity, the identity is a valid store id
+   (`store::validate_student_id`: `a-z 0-9 - _`, 1 to 64, starts with a letter or digit, not a
+   Windows device name), and it does not end in `-` plus 16 lowercase hex digits, the id is the
+   identity itself: `ann` is `ann.rl`, the same file `--stdio --student ann` uses.
+4. Otherwise (the slug changed it, or it is invalid, reserved or hash-shaped) the id is the slug
+   cut to 47 characters, `-`, and the first 16 hex digits (64 bits) of the SHA-256 of the
+   (NFC) identity: `Bob Smith` is `bob-smith-<hash>`, `Ann` is `ann-<hash>` (not `ann`), `con` is
+   `con-<hash>`, `日本` is `h-<hash>`.
+
+The raw identity never names a file unless it already is a safe id. Distinct identities never
+share an id short of a 64-bit hash collision: step-3 ids never end in `-` and 16 hex digits,
+step-4 ids always do, and two step-4 ids match only if their hashes do. (A stdio student whose id
+happens to end in `-` and 16 hex digits maps to a hashed id over HTTP; use its own store id only
+through `--stdio`.)
+
+### Time zones
+
+`StoreManager` creates stores with one `StoreConfig`; a store created through
+`StoreManager::store_in_zone` gets the zone it is given instead. Over HTTP the zone comes from the
+`tz` query parameter (a URL is all a connector takes), else the server's `--timezone` (default
+`UTC`). Both are checked with `schema::check_timezone`, **exactly the check store creation
+makes**: jiff must know the zone and so must Relate (its `datetime({timezone})`, run on a
+process-wide `:memory:` database, so nothing touches the disk). That means the exact case and
+Relate's zone set: `Asia/Kolkata` is fine, `asia/kolkata`, `posixrules` and `Factory` (which jiff
+alone accepts) are refused. A bad `tz` is HTTP 400 `bad_timezone` before anything is created; a
+bad `--timezone` stops startup.
+
+`tz` must be 1 to 64 characters of `A-Z a-z 0-9 / _ + -`. The query is parsed by hand: a literal
+`+` stays a plus (`?tz=Etc/GMT+5` works, as does `%2B`; no zone name has a space), `%XX` is
+decoded, and any other parameter, a repeated `tz` or a bad escape is 400 `bad_query`.
+
+The zone only matters **when it creates the store** (first contact): an existing store keeps its
+own zone, and a later URL naming another zone changes nothing. When several sessions' first calls
+race with different zones, one of them creates the store and its zone is the one stored (a test
+races four). Nothing is created by the handshake; the first tool call creates the store.
+
+**Creation is all or nothing.** If creating a store fails part-way (`schema::open` refuses
+something after Relate has begun the file), `StoreManager` removes the file (and anything named
+after it) before releasing the slot, so no half-made store is left for the dashboard or a later
+call to finish with other settings.
+
+### Security
+
+* **Loopback only.** `--addr` must be `127.0.0.1` or `[::1]` (any port); anything else is refused
+  at startup, with no flag to override it, as there is no sign-in. Other loopback addresses such
+  as `127.0.0.2` are refused too, because the `Host` allowlist below would then refuse every
+  request (the same check, `dashboard::check_listen_addr`, applies to `keystone serve` and to the
+  dashboard under `--stdio`). Expose it to another machine only behind something that
+  authenticates; that is not part of T3.2.
+* **`Host`**: the dashboard's allowlist (`dashboard::host_allowed`): exactly one `Host` naming
+  `localhost`, `127.0.0.1` or `[::1]` with an optional valid port, else 403 `forbidden_host`
+  (DNS rebinding).
+* **`Origin`** (the MCP spec requires checking it): a request without `Origin` passes (every
+  non-browser client, Claude Code included); one with `Origin` must be this server's own origin,
+  `http://` plus a loopback name and exactly the listening port, else 403 `forbidden_origin`
+  (`null`, `https`, other hosts, other ports and duplicates are refused). So a web page on any
+  other origin, another local dev server included, cannot drive the tools from a browser.
+* Both checks run in our router before `rmcp` sees the request; `rmcp`'s own `Host` and `Origin`
+  checks stay on behind them. Responses carry `nosniff`, `no-referrer` and `no-store`.
+* **No answer keys in responses or default logs**, as under stdio: the same tools, and the same
+  `rmcp=info` cap on the log filter (a test runs the binary and scans its stderr).
+
+### Sessions
+
+`rmcp`'s in-memory session manager wrapped in `mcp::http::BoundedSessions`:
+
+* **A hard cap.** At most `--max-sessions` (default 1024, at least 1; `0` is refused) sessions. A
+  place is reserved atomically before `rmcp` creates a session and released when the session
+  closes: by the client's `DELETE`, or when its worker ends (idle expiry, a failed handshake,
+  shutdown), or when creating it fails. A new session past the cap gets 503 `too_many_sessions`
+  with `Retry-After: 30` (a test fires 120 `initialize`s at once against a cap of 10).
+* **Idle expiry.** A session with no traffic for 30 minutes is closed (`rmcp`'s keep-alive); the
+  client starts a new one, as the spec requires on a 404.
+* Only `initialize` creates a session. The stateless path that 2026-07-28 clients use (no
+  `initialize`, no `Mcp-Session-Id`) holds no session and is **not counted** against the cap;
+  while the cap is full those requests are refused with 503 too, because they cannot be told from
+  an `initialize` before the body is read. Each such request lives only as long as its call.
+
+### Shutdown
+
+SIGTERM or Ctrl-C: new tool calls are refused (`shutting_down`) and running ones finish their
+store work (`Tools::drain`), then the server waits for every POST response under way to be
+written (so those results reach their clients), ends every MCP session and the dashboard's SSE
+streams, stops the HTTP server, stops the background sync, and `StoreManager::shutdown`
+checkpoints every open store and releases its lock. Each stage waits at most 10 s. New HTTP
+requests during shutdown get 503 `shutting_down`.
+
+Only a POST whose body has been read counts as a response under way: the router reads the body
+(at most 4 MiB, else 413 `too_large`) before taking its place, and the read races shutdown, so a
+client that never finishes its upload gets 503 `shutting_down` at once and cannot hold shutdown
+up. Open GET event streams end when the sessions do. A test holds one of each open and shutdown
+takes well under 3 s.
+
+### Client config
+
+Claude Code:
+
+```sh
+claude mcp add --transport http keystone http://127.0.0.1:7878/students/ann/mcp
+# or, with a zone for a new student:
+claude mcp add --transport http keystone "http://127.0.0.1:7878/students/ann/mcp?tz=Asia/Kolkata"
+```
+
+or in `.mcp.json`:
+
+```json
+{ "mcpServers": { "keystone": {
+    "type": "http", "url": "http://127.0.0.1:7878/students/ann/mcp?tz=Asia/Kolkata" } } }
+```
+
+Claude Desktop: Settings, Connectors, *Add custom connector*, with the same URL. The connector
+must be able to reach that URL: a loopback server is reachable only from a client that connects
+from the same machine. Where it is not, use the stdio config above (one student per process).
+
+### HTTP errors
+
+Refusals before MCP are JSON `{"code", "error"}`: 400 `bad_student_id`, `bad_timezone`,
+`bad_query`, `bad_body`; 403 `forbidden_host`, `forbidden_origin`; 413 `too_large`; 503
+`too_many_sessions`, `shutting_down`.
+Everything after that is MCP, with the tool error codes below.
 
 ## Tools
 

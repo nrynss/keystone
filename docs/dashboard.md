@@ -3,7 +3,8 @@
 A read-only page over the student stores, served by `keystone serve` (`src/dashboard/`, `web/`).
 It runs in the same process as the writer because a `.rl` file is locked whole by whichever
 `Database` has it open; the dashboard shares the `StoreManager`. No sign-in and no editing, so it
-binds to a loopback address only (`keystone serve` refuses anything else).
+binds to `127.0.0.1` or `[::1]` only (`keystone serve` refuses anything else, other loopback
+addresses included, since the Host check below would refuse every request to them).
 
 ```sh
 keystone serve --data data --addr 127.0.0.1:7878   # then open http://127.0.0.1:7878/

@@ -151,6 +151,23 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
     Ok(meta)
 }
 
+/// Fails with [`Error::BadTimezone`] unless a store could be created in the zone `tz`: exactly
+/// the check [`open`] makes (jiff knows it, then Relate's `datetime({timezone})` accepts it, so
+/// the exact case and Relate's own zone set; `asia/kolkata`, `posixrules` and `Factory` are
+/// refused), run on a process-wide `:memory:` Relate database, so nothing touches the disk.
+pub fn check_timezone(tz: &str) -> Result<()> {
+    static PROBE: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
+    time::check_timezone(tz)?;
+    let db = match PROBE.get() {
+        Some(db) => db,
+        None => {
+            let db = Database::open(":memory:")?;
+            PROBE.get_or_init(|| db)
+        }
+    };
+    check_store_timezone(&mut db.connect()?, tz)
+}
+
 /// Fails with [`Error::BadTimezone`] unless both jiff and Relate know the zone `tz`.
 fn check_store_timezone(conn: &mut Connection, tz: &str) -> Result<()> {
     match queries::META_CHECK_TIMEZONE.run(conn, params([("timezone", s(tz))])) {

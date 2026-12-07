@@ -425,3 +425,60 @@ fn existing_store_never_creates_or_evicts_on_miss() {
     assert!(m2.existing_store("ann").unwrap().is_some());
     assert!(m2.existing_store("missing").unwrap().is_none());
 }
+
+#[test]
+fn the_zone_check_matches_what_store_creation_accepts() {
+    for ok in [
+        "UTC",
+        "Asia/Kolkata",
+        "Etc/GMT+5",
+        "America/Argentina/Buenos_Aires",
+    ] {
+        schema::check_timezone(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    // jiff takes these (any case, its own aliases); Relate, and so store creation, does not.
+    for bad in [
+        "asia/kolkata",
+        "ASIA/KOLKATA",
+        "posixrules",
+        "Factory",
+        "Mars/Base",
+        "",
+    ] {
+        assert!(
+            matches!(schema::check_timezone(bad), Err(Error::BadTimezone(_))),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_store_that_cannot_be_created_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    // A config zone jiff accepts and Relate refuses: the open fails after the file was begun.
+    let config = StoreConfig {
+        timezone: "posixrules".into(),
+        ..StoreConfig::default()
+    };
+    let m = StoreManager::new(dir.path(), 4, config).unwrap();
+    assert!(matches!(m.store("kol"), Err(Error::BadTimezone(_))));
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(m.students().unwrap().is_empty());
+    assert!(m.existing_store("kol").unwrap().is_none());
+    assert_eq!(m.cached(), 0);
+    // A good manager then creates it with its own zone.
+    let good = manager(dir.path(), 4);
+    assert_eq!(good.store("kol").unwrap().meta().timezone, "UTC");
+    // store_in_zone refuses a zone Relate does not know before creating anything.
+    assert!(matches!(
+        good.store_in_zone("lee", Some("asia/kolkata")),
+        Err(Error::BadTimezone(_))
+    ));
+    assert_eq!(good.students().unwrap(), vec!["kol".to_string()]);
+    let z = good.store_in_zone("lee", Some("Asia/Kolkata")).unwrap();
+    assert_eq!(z.meta().timezone, "Asia/Kolkata");
+}

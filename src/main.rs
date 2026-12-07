@@ -1,6 +1,7 @@
 //! `keystone` binary. `keystone serve` runs the dashboard; `keystone serve --stdio` runs the MCP
-//! server for one student on stdin/stdout with the dashboard beside it; `keystone simulate`
-//! replays a seeded study history.
+//! server for one student on stdin/stdout with the dashboard beside it; `keystone serve --http`
+//! runs MCP over streamable HTTP for every student (`/students/{student}/mcp`) with the dashboard
+//! on the same port; `keystone simulate` replays a seeded study history.
 //!
 //! Logs go to stderr through a `tracing` subscriber (`RUST_LOG` filters them; default `info`),
 //! never to stdout, which is the MCP channel under `--stdio`.
@@ -13,10 +14,11 @@ use std::time::Duration;
 use keystone::dashboard::{self, ChangeFeed};
 use keystone::mcp::stdio::{self, EmbedderChoice, StdioConfig};
 use keystone::schema::StoreConfig;
+use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -109,6 +111,9 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut no_dashboard = false;
     let mut addr_given = false;
     let mut embedder = None;
+    let mut http_mode = false;
+    let mut timezone = None;
+    let mut max_sessions = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
@@ -120,11 +125,40 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             }
             "--capacity" => capacity = value()?.parse()?,
             "--stdio" => stdio_mode = true,
+            "--http" => http_mode = true,
             "--student" => student = Some(value()?.clone()),
             "--no-dashboard" => no_dashboard = true,
             "--embedder" => embedder = Some(value()?.parse::<EmbedderChoice>()?),
+            "--timezone" => timezone = Some(value()?.clone()),
+            "--max-sessions" => max_sessions = Some(value()?.parse::<usize>()?),
             _ => return Err(USAGE.into()),
         }
+    }
+    if stdio_mode && http_mode {
+        return Err(format!("--stdio and --http conflict: pick one\n{USAGE}").into());
+    }
+    if !http_mode && (timezone.is_some() || max_sessions.is_some()) {
+        return Err(format!("--timezone and --max-sessions are for --http only\n{USAGE}").into());
+    }
+    if http_mode {
+        if student.is_some() || no_dashboard {
+            return Err(format!(
+                "--student and --no-dashboard are for --stdio: under --http the student is in \
+                 each request's URL\n{USAGE}"
+            )
+            .into());
+        }
+        let mut cfg = HttpConfig::new(data);
+        cfg.addr = addr;
+        cfg.capacity = capacity;
+        cfg.embedder = embedder.unwrap_or(EmbedderChoice::None);
+        if let Some(tz) = timezone {
+            cfg.timezone = tz;
+        }
+        if let Some(n) = max_sessions {
+            cfg.http.max_sessions = n;
+        }
+        return http_serve::run(cfg).await;
     }
     if stdio_mode {
         let student = student.ok_or(format!("--stdio needs --student ID\n{USAGE}"))?;
@@ -145,15 +179,11 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     }
     if student.is_some() || no_dashboard || embedder.is_some() {
         return Err(format!(
-            "--student, --no-dashboard and --embedder are for --stdio only\n{USAGE}"
+            "--student, --no-dashboard and --embedder need --stdio (or --http, for --embedder)\n{USAGE}"
         )
         .into());
     }
-    if !addr.ip().is_loopback() {
-        return Err(
-            format!("{addr} is not a loopback address: the dashboard has no sign-in").into(),
-        );
-    }
+    dashboard::check_listen_addr(addr)?;
     let manager = Arc::new(StoreManager::new(&data, capacity, StoreConfig::default())?);
     let feed = ChangeFeed::new();
     let listener = tokio::net::TcpListener::bind(addr).await?;

@@ -3,7 +3,7 @@
 //! The graph model is the schema applied to each store ([`schema`]) and the named Cypher queries
 //! in `queries/*.cypher` ([`queries`]). On it sit grading ([`grade`]), the mastery ladder
 //! ([`mastery`]), study order ([`study`]), embeddings ([`embed`]), the dashboard ([`dashboard`])
-//! and the MCP server ([`mcp`]).
+//! and the MCP server ([`mcp`]); [`serve`] runs MCP over streamable HTTP with the dashboard.
 
 pub mod dashboard;
 pub mod embed;
@@ -14,6 +14,7 @@ pub mod mastery;
 pub mod mcp;
 pub mod queries;
 pub mod schema;
+pub mod serve;
 pub mod simulate;
 pub mod store;
 pub mod study;
