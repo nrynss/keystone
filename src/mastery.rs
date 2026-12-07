@@ -870,6 +870,7 @@ fn in_tx<T>(conn: &mut Connection, mut f: impl FnMut(&mut Connection) -> Result<
                 if matches!(e, Error::Relate(relate::Error::Conflict))
                     && attempts < crate::graph::MAX_ATTEMPTS
                 {
+                    crate::graph::conflict_backoff(attempts);
                     continue;
                 }
                 return Err(e);

@@ -213,7 +213,6 @@ fn all_secrets() -> Vec<String> {
         SECRET_TOL.to_string(),
         SECRET_SHORT.to_string(),
         SECRET_RUBRIC.to_string(),
-        "correct_choice".to_string(),
     ]
 }
 
@@ -678,6 +677,38 @@ async fn a_bad_student_id_is_refused_before_touching_the_filesystem() {
 
 // Answer keys -------------------------------------------------------------------------------------
 
+/// The correct option id of the leak-test mcq: distinctive, and listed among the options (where
+/// it may appear) but never marked as the answer anywhere before the question is answered.
+const MCQ_KEY: &str = "kx7-correct";
+
+/// The JSON with every `choices` field removed (the only place an option id may appear).
+fn without_choices(v: &Json) -> Json {
+    match v {
+        Json::Object(m) => Json::Object(
+            m.iter()
+                .filter(|(k, _)| k.as_str() != "choices")
+                .map(|(k, v)| (k.clone(), without_choices(v)))
+                .collect(),
+        ),
+        Json::Array(a) => Json::Array(a.iter().map(without_choices).collect()),
+        other => other.clone(),
+    }
+}
+
+fn keys(v: &Json) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+/// The structured content of a result, after checking the text content says the same.
+fn structured(r: &CallToolResult) -> Json {
+    let v = r.structured_content.clone().expect("structured content");
+    let text = r.content[0].as_text().unwrap().text.clone();
+    assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), v);
+    v
+}
+
 #[tokio::test]
 async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
     let fx = fixture().await;
@@ -687,7 +718,8 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
         "add_questions",
         json!({"questions": [
             {"kind": "mcq", "id": "q-mcq", "concept_id": "fractions", "prompt": "Which is a half?",
-             "choices": [{"id": "a", "text": "1/3"}, {"id": "b", "text": SECRET_CHOICE_TEXT}], "correct_choice": "b"},
+             "choices": [{"id": "zq-wrong", "text": "1/3"}, {"id": MCQ_KEY, "text": SECRET_CHOICE_TEXT}],
+             "correct_choice": MCQ_KEY},
             {"kind": "numeric", "id": "q-num", "concept_id": "fractions", "prompt": "Type the number",
              "value": SECRET_NUM, "tolerance": SECRET_TOL},
             {"kind": "short_exact", "id": "q-short", "concept_id": "ratios", "prompt": "Say it",
@@ -697,21 +729,36 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
         ]}),
     )
     .await;
-    let secrets = all_secrets();
-    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    // Negative control: the scan sees a key.
-    assert!(leaks(&json!({"k": SECRET_NUM}), &secrets).is_some());
-    let scan = |v: &Json, secrets: &[&str]| {
-        if let Some(l) = leaks(v, secrets) {
+    let with_mcq = |mut s: Vec<String>| {
+        s.push(MCQ_KEY.to_string());
+        s
+    };
+    let scan = |v: &Json, secrets: &[String]| {
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        if let Some(l) = leaks(&without_choices(v), &secrets) {
             panic!("key leaked: {l}");
         }
     };
-    scan(&serde_json::to_value(&added).unwrap(), &secrets);
+    // Negative controls: the scan sees a key, including the mcq key outside the options.
+    assert!(leaks(&json!({"k": SECRET_NUM}), &["1234.5678"]).is_some());
+    assert!(
+        leaks(
+            &without_choices(&json!({"choices": [MCQ_KEY], "key": MCQ_KEY})),
+            &[MCQ_KEY]
+        )
+        .is_some()
+    );
+    let added = structured(&added);
+    scan(&added, &with_mcq(all_secrets()));
+    // Exactly these fields: nothing else can carry a key.
+    for q in added["questions"].as_array().unwrap() {
+        assert_eq!(keys(q), ["concept_id", "id", "kind", "links"], "{q}");
+    }
+    assert_eq!(keys(&added), ["questions"]);
 
     let read_everything = |secrets: Vec<String>| {
         let fx = &fx;
         async move {
-            let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
             for (name, args) in [
                 ("get_question", json!({"question_id": "q-mcq"})),
                 ("get_question", json!({"question_id": "q-num"})),
@@ -724,16 +771,44 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
                 ("due_for_review", json!({})),
                 ("progress", json!({})),
             ] {
-                let r = call_raw(&fx.client, name, args).await;
+                let r = call_raw(&fx.client, name, args.clone()).await;
                 assert_eq!(r.is_error, Some(false), "{name}");
-                scan(&serde_json::to_value(&r).unwrap(), &secrets);
+                let v = structured(&r);
+                scan(&v, &secrets);
+                if name == "get_question" {
+                    assert_eq!(
+                        keys(&v),
+                        [
+                            "answer_with",
+                            "choices",
+                            "concept_id",
+                            "kind",
+                            "links",
+                            "prompt",
+                            "question_id"
+                        ],
+                        "{v}"
+                    );
+                    for c in v["choices"].as_array().unwrap() {
+                        assert_eq!(keys(c), ["id", "text"], "{c}");
+                    }
+                }
             }
-            // Refusals carry no key either.
+            // Refusals carry no key either. A wrong mcq option lists every option id in stored
+            // order, the correct one no differently from the others.
+            let r = call_raw(
+                &fx.client,
+                "submit_answer",
+                json!({"question_id": "q-mcq", "answer": "zz"}),
+            )
+            .await;
+            assert_eq!(r.is_error, Some(true));
+            let v = structured(&r);
+            let msg = v["error"].as_str().unwrap();
+            assert!(msg.contains(&format!("(zq-wrong, {MCQ_KEY})")), "{msg}");
+            let others: Vec<String> = secrets.iter().filter(|s| *s != MCQ_KEY).cloned().collect();
+            scan(&v, &others);
             for (name, args) in [
-                (
-                    "submit_answer",
-                    json!({"question_id": "q-mcq", "answer": "zz"}),
-                ),
                 (
                     "submit_answer",
                     json!({"question_id": "q-num", "answer": "NaN"}),
@@ -745,11 +820,11 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
             ] {
                 let r = call_raw(&fx.client, name, args).await;
                 assert_eq!(r.is_error, Some(true), "{name}");
-                scan(&serde_json::to_value(&r).unwrap(), &secrets);
+                scan(&structured(&r), &secrets);
             }
         }
     };
-    read_everything(all_secrets()).await;
+    read_everything(with_mcq(all_secrets())).await;
 
     // Answering one question shows its key there and only there.
     let a = ok(
@@ -759,13 +834,323 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
     )
     .await;
     assert!(leaks(&a, &[&SECRET_NUM.to_string()]).is_some());
-    assert!(leaks(&a, &[SECRET_SHORT, SECRET_RUBRIC]).is_none());
-    read_everything(vec![
+    assert!(leaks(&a, &[SECRET_SHORT, SECRET_RUBRIC, MCQ_KEY]).is_none());
+    read_everything(with_mcq(vec![
         SECRET_SHORT.to_string(),
         SECRET_RUBRIC.to_string(),
-        "correct_choice".to_string(),
-    ])
+    ]))
     .await;
+    // And the mcq key, once answered, is in that answer's result.
+    let m = ok(
+        &fx,
+        "submit_answer",
+        json!({"question_id": "q-mcq", "answer": "zq-wrong"}),
+    )
+    .await;
+    assert_eq!(m["key"]["correct_choice"], MCQ_KEY);
+}
+
+// Parallel writes ---------------------------------------------------------------------------------
+
+/// Runs `n` calls of `name` at once on one student; every one must succeed.
+async fn parallel(
+    fx: &Fx,
+    n: usize,
+    name: &'static str,
+    args: impl Fn(usize) -> Json,
+) -> Vec<Json> {
+    let tasks: Vec<_> = (0..n)
+        .map(|i| {
+            let peer = fx.client.peer().clone();
+            let a = args(i);
+            tokio::spawn(async move { call_raw(&peer, name, a).await })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for t in tasks {
+        let r = t.await.unwrap();
+        let v = r.structured_content.clone().unwrap();
+        assert_eq!(r.is_error, Some(false), "{name}: {v}");
+        out.push(v);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn parallel_writes_on_one_student_all_succeed() {
+    // Before the per-student writer lock, about half of these failed with `conflict`. The
+    // background sync is on too, so its writes race the tools' (retried with backoff).
+    let hash = HashEmbedder::new(HASH_DIM);
+    let fx = fixture_with(Opts {
+        contract: hash.contract().clone(),
+        syncer: Some(EmbedderSource::Ready(Arc::new(hash))),
+        ..Opts::default()
+    })
+    .await;
+    seed(&fx).await;
+    seed_questions(&fx).await;
+    const N: usize = 30;
+    parallel(
+        &fx,
+        N,
+        "add_material",
+        |i| json!({"id": format!("m{i}"), "title": format!("M{i}")}),
+    )
+    .await;
+    parallel(&fx, N, "add_concepts", |i| {
+        json!({"concepts": [{"id": format!("c{i}"), "name": format!("C{i}"),
+            "prerequisites": ["fractions"], "materials": [format!("m{i}")]}]})
+    })
+    .await;
+    parallel(&fx, N, "add_questions", |i| {
+        json!({"questions": [{"kind": "numeric", "id": format!("n{i}"),
+            "concept_id": format!("c{i}"), "prompt": "p", "value": i}]})
+    })
+    .await;
+    let answers = parallel(&fx, N, "submit_answer", |i| {
+        if i % 2 == 0 {
+            json!({"question_id": format!("n{i}"), "answer": i.to_string()})
+        } else {
+            json!({"question_id": "q-ft", "answer": format!("answer {i}")})
+        }
+    })
+    .await;
+    let free: Vec<String> = answers
+        .iter()
+        .filter(|a| a["grader"] == "model")
+        .map(|a| a["answer_id"].as_str().unwrap().to_string())
+        .collect();
+    parallel(
+        &fx,
+        free.len(),
+        "grade_free_text",
+        |i| json!({"answer_id": free[i], "correct": i % 3 == 0}),
+    )
+    .await;
+    // A mixed batch of every kind of call, reads included.
+    let mixed: Vec<(&'static str, Json)> = (0..60)
+        .map(|i| match i % 6 {
+            0 => ("submit_answer", json!({"question_id": "q-mcq", "answer": "b"})),
+            1 => ("add_material", json!({"id": format!("x{i}"), "title": "X"})),
+            2 => (
+                "add_concepts",
+                json!({"concepts": [{"id": format!("x{i}"), "name": "X", "prerequisites": ["ratios"]}]}),
+            ),
+            3 => ("next_to_study", json!({})),
+            4 => ("due_for_review", json!({})),
+            _ => ("progress", json!({})),
+        })
+        .collect();
+    let tasks: Vec<_> = mixed
+        .into_iter()
+        .map(|(name, args)| {
+            let peer = fx.client.peer().clone();
+            tokio::spawn(async move { (name, call_raw(&peer, name, args).await) })
+        })
+        .collect();
+    for t in tasks {
+        let (name, r) = t.await.unwrap();
+        assert_eq!(
+            r.is_error,
+            Some(false),
+            "{name}: {:?}",
+            r.structured_content
+        );
+    }
+    let p = ok(&fx, "progress", json!({})).await;
+    assert_eq!(p["answers"]["total"], N + 10);
+    assert_eq!(p["answers"]["model_graded"]["ungraded"], 0);
+    assert_eq!(p["concepts"]["total"], 3 + N + 10);
+    fx.tools.syncer().wait_idle().await;
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn writers_queue_per_student_and_drain_waits_for_them() {
+    let fx = fixture().await;
+    // Holding ann's writer lock blocks her writes but not her reads, nor bob's writes.
+    let held = fx.tools.writers().lock("ann").await;
+    let peer = fx.client.peer().clone();
+    let write = tokio::spawn(async move {
+        call_raw(
+            &peer,
+            "add_material",
+            json!({"id": "m", "title": "Waiting"}),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!write.is_finished(), "the write did not wait for the lock");
+    ok(&fx, "progress", json!({})).await;
+    let bob = connect(&fx.tools, "bob").await;
+    let r = call_raw(&bob, "add_material", json!({"id": "m", "title": "Bob's"})).await;
+    assert_eq!(r.is_error, Some(false));
+    // A drain started now waits for the queued write, which then completes.
+    let tools = fx.tools.clone();
+    let drain = tokio::spawn(async move { tools.drain(Duration::from_secs(10)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!drain.is_finished());
+    drop(held);
+    let r = tokio::time::timeout(Duration::from_secs(10), write)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.is_error, Some(false), "{:?}", r.structured_content);
+    assert!(drain.await.unwrap(), "drain timed out");
+    assert_eq!(refused(&fx, "progress", json!({})).await.0, "shutting_down");
+}
+
+// Input hygiene -----------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn materials_and_prerequisites_report_what_is_stored() {
+    let fx = fixture().await;
+    let mut sub = fx.feed.subscribe();
+    let first = ok(
+        &fx,
+        "add_material",
+        json!({"id": "ch1", "title": "Chapter 1"}),
+    )
+    .await;
+    assert_eq!(
+        (first["title"].clone(), first["created"].clone()),
+        (json!("Chapter 1"), json!(true))
+    );
+    assert_eq!(sub.try_recv().unwrap().kind, ChangeKind::Graph);
+    // Again, with another title: nothing changes, the stored title comes back, nothing published.
+    let again = ok(
+        &fx,
+        "add_material",
+        json!({"id": "ch1", "title": "Renamed"}),
+    )
+    .await;
+    assert_eq!(again["title"], "Chapter 1");
+    assert_eq!(again["created"], false);
+    assert!(sub.try_recv().is_err(), "a no-op published a change");
+
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "a", "name": "A"}]}),
+    )
+    .await;
+    let _ = sub.try_recv();
+    let dup = ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "b", "name": "B", "prerequisites": ["a", "a"], "materials": ["ch1", "ch1"]}]}),
+    )
+    .await;
+    assert_eq!(
+        dup["new_requires"],
+        json!([{"concept": "b", "requires": "a"}])
+    );
+    assert_eq!(dup["existing_requires"], json!([]));
+    let _ = sub.try_recv();
+    // Re-adding the same concept changes nothing and publishes nothing.
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "b", "name": "B", "prerequisites": ["a"]}]}),
+    )
+    .await;
+    assert!(sub.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn control_and_bidi_characters_are_refused_in_one_line_text() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    let q = |prompt: &str, choice: &str| {
+        json!({"questions": [{"kind": "mcq", "concept_id": "fractions", "prompt": prompt,
+            "choices": [{"id": "a", "text": choice}, {"id": "b", "text": "B"}], "correct_choice": "a"}]})
+    };
+    for (name, args) in [
+        (
+            "add_concepts",
+            json!({"concepts": [{"id": "x", "name": "nul\u{0}name"}]}),
+        ),
+        (
+            "add_concepts",
+            json!({"concepts": [{"id": "x", "name": "two\nlines"}]}),
+        ),
+        (
+            "add_concepts",
+            json!({"concepts": [{"id": "x", "name": "rlo\u{202E}name"}]}),
+        ),
+        (
+            "add_concepts",
+            json!({"concepts": [{"id": "x", "name": "x", "description": "a\u{2066}b"}]}),
+        ),
+        (
+            "add_concepts",
+            json!({"concepts": [{"id": "x", "name": "x", "description": "bell\u{7}"}]}),
+        ),
+        ("add_material", json!({"id": "m", "title": "tab\there"})),
+        (
+            "add_material",
+            json!({"id": "m", "title": "t", "source": "nul\u{0}"}),
+        ),
+        ("add_questions", q("prompt\u{0}", "A")),
+        ("add_questions", q("prompt \u{2069}", "A")),
+        ("add_questions", q("prompt", "A\nB")),
+        ("add_questions", q("prompt", "\u{202A}A")),
+        (
+            "submit_answer",
+            json!({"question_id": "nope", "answer": "x\u{0}"}),
+        ),
+    ] {
+        let (code, msg) = refused(&fx, name, args.clone()).await;
+        assert_eq!(code, "invalid_input", "{name} {args}: {msg}");
+        assert!(msg.contains("control character"), "{msg}");
+    }
+    // Newlines and tabs are fine in multi-line text.
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "x", "name": "X", "description": "line one\n\tline two\r\n"}]}),
+    )
+    .await;
+    ok(&fx, "add_questions", q("Which one?\nPick a.", "A")).await;
+    ok(
+        &fx,
+        "add_material",
+        json!({"id": "m", "title": "T", "source": "p1\n\np2"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refusals_never_echo_a_huge_input() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    seed_questions(&fx).await;
+    let huge = "a".repeat(1_000_000);
+    for (name, args) in [
+        ("why", json!({"concept_id": huge})),
+        ("get_question", json!({"question_id": huge})),
+        ("add_material", json!({"id": huge, "title": "t"})),
+        (
+            "submit_answer",
+            json!({"question_id": "q-mcq", "answer": "z".repeat(3999)}),
+        ),
+        (
+            "submit_answer",
+            json!({"question_id": "q-num", "answer": "9".repeat(3000) + "x"}),
+        ),
+        (
+            "add_questions",
+            json!({"questions": [{"kind": huge, "concept_id": "c", "prompt": "p"}]}),
+        ),
+    ] {
+        let r = call_raw(&fx.client, name, args).await;
+        assert_eq!(r.is_error, Some(true), "{name}");
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert!(text.len() < 1000, "{name}: a {} byte error", text.len());
+    }
+    let (code, msg) = refused(&fx, "why", json!({"concept_id": huge})).await;
+    assert_eq!(code, "invalid_id");
+    assert!(msg.contains("(1000000 characters)"), "{msg}");
 }
 
 // Free text ---------------------------------------------------------------------------------------
@@ -1136,12 +1521,102 @@ fn mcp_source() -> Vec<(String, String)> {
     files
 }
 
-/// Code lines only (comments dropped), so a doc mention does not count.
+/// Rust source without comments (`//` and nested `/* */`), so a doc mention does not count.
+/// String-aware, like `Query::code` in src/queries.rs: string literals (with escapes), raw
+/// strings (`r#"..."#`) and char literals (`'"'`) are kept whole, a `//` inside them included.
 fn code(src: &str) -> String {
-    src.lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut start = 0; // start of the pending run of code to copy
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                out.push_str(&src[start..i]);
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                out.push_str(&src[start..i]);
+                let mut depth = 0;
+                while i < b.len() {
+                    if b[i..].starts_with(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i..].starts_with(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+                start = i;
+            }
+            b'r' if (b.get(i + 1) == Some(&b'"') || b.get(i + 1) == Some(&b'#'))
+                && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+            {
+                let mut j = i + 1;
+                while b.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if b.get(j) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                let hashes = j - i - 1;
+                let close: Vec<u8> = std::iter::once(b'"')
+                    .chain(std::iter::repeat_n(b'#', hashes))
+                    .collect();
+                i = j + 1;
+                while i < b.len() && !b[i..].starts_with(&close) {
+                    i += 1;
+                }
+                i = (i + close.len()).min(b.len());
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+            // A char literal ('"', '\'', '\\'), not a lifetime ('a).
+            b'\'' if b.get(i + 2) == Some(&b'\'') && b.get(i + 1) != Some(&b'\\') => i += 3,
+            b'\'' if b.get(i + 1) == Some(&b'\\') => {
+                i += 3;
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+                i = (i + 1).min(b.len());
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&src[start..]);
+    out
+}
+
+#[test]
+fn the_source_scan_reads_strings_and_comments_correctly() {
+    let src = r##"let a = "http://x"; // .connect() in a comment
+let b = '"'; let c = ".connect()"; /* .connect() /* nested */ still */ x.connect();
+let d = r#"a " // b"#; let e = '\''; fn f<'a>(s: &'a str) {} // .query(
+let g = "esc \" // not a comment"; y.query(
+"##;
+    let c = code(src);
+    assert!(c.contains(r#""http://x""#), "{c}");
+    assert!(c.contains(r##"r#"a " // b"#"##), "{c}");
+    assert!(c.contains(r#""esc \" // not a comment""#), "{c}");
+    assert!(!c.contains("in a comment") && !c.contains("nested") && !c.contains("still"));
+    // One .connect() in a string literal (kept: banned strings are matched too), one in code.
+    assert_eq!(c.matches(".connect()").count(), 2, "{c}");
+    assert_eq!(c.matches(".query(").count(), 1, "{c}");
 }
 
 #[test]
@@ -1175,7 +1650,7 @@ fn the_mcp_layer_uses_only_the_safe_entry_points() {
         }
         let connects = c.matches(".connect()").count();
         match name.as_str() {
-            "tools.rs" | "sync.rs" | "stdio.rs" => assert!(connects <= 1, "{name}: {connects}"),
+            "tools.rs" | "sync.rs" | "stdio.rs" => assert_eq!(connects, 1, "{name}"),
             _ => assert_eq!(connects, 0, "{name}"),
         }
         if name != "sync.rs" {

@@ -36,10 +36,16 @@ is still the dashboard alone, and a mistyped invocation never silently speaks JS
 * **Stdout is the MCP channel.** Every log line goes to stderr through the `tracing` subscriber the
   binary installs at startup (`RUST_LOG` filters it; default `info`). That subscriber is also where
   `StoreManager`'s failed-checkpoint warnings go.
+* **Logs never carry answer keys at the default level.** `rmcp` logs every whole request and
+  response at `debug`, so `RUST_LOG=debug` or `trace` would write answer keys (and the student's
+  answers) to stderr. The binary therefore caps the `rmcp` target at `info` unless `RUST_LOG` names
+  `rmcp` itself: `RUST_LOG=debug` debugs Keystone without the protocol dump, and
+  `RUST_LOG=debug,rmcp=debug` opts in to it, keys included. A test scans stderr at the default
+  level for distinctive key values.
 * **The dashboard** binds `--addr` (default `127.0.0.1:7878`, loopback only). If that port is taken
   (another student's server, say) it takes a free port on the same address and logs it; tool links
   carry the real port. `--no-dashboard` runs without it, and then tools return no links rather than
-  dead ones.
+  dead ones. `--no-dashboard` together with `--addr` is refused at startup.
 * **Writes publish to the feed after their commit**, so the dashboard's SSE stream sees them:
   `submit_answer` publishes `answer` (and `mastery` when the rung moved), `grade_free_text`
   publishes `answer`, `add_material` and `add_concepts` publish `graph`, and the review transitions
@@ -51,6 +57,11 @@ is still the dashboard alone, and a mistyped invocation never silently speaks JS
   `StoreManager::shutdown` checkpoints the store and releases the lock. Stdin is read through
   `rmcp`'s non-blocking pipe transport, and the runtime's shutdown is bounded, so a signal with
   stdin still open does not hang on a blocking read.
+* **Before the handshake.** The SIGTERM/Ctrl-C handlers are installed first thing, and the wait for
+  the client's `initialize` races them: a signal while waiting runs the same shutdown (exit 0, logs
+  `stopped before the MCP handshake`). Stdin closing before `initialize` (a client that started the
+  server and went away) is a clean exit 0 too, logged at `info` as `stdin closed before the MCP
+  handshake`; any other initialisation failure is an error and a non-zero exit.
 
 ### Connections
 
@@ -58,6 +69,19 @@ Each tool call runs its store work on a blocking thread (Relate is synchronous):
 from the `StoreManager`, opens **one `StoreConn`** and holds it until the work returns
 (`Tools::with_store`), so the cache cannot evict the store (and release its file lock) mid-request.
 Nothing in `src/mcp/` opens a database or a connection another way (a test scans the source).
+
+**One writer per student.** Relate refuses a write transaction that overlaps another
+(`Conflict`), so a client firing several write tools at once on one student used to see about half
+of them fail. `Tools` now serialises writes per student with an async lock (`mcp::WriterLocks`,
+`Tools::writers()`, keyed by student id so T3.2's HTTP routing shares it): `add_material`,
+`add_concepts`, `add_questions`, `submit_answer`, `grade_free_text`, and `next_to_study` /
+`due_for_review` (they apply due reviews) take it; `get_question`, `why`, `at_risk` and
+`progress` only read and stay concurrent. A call takes its in-flight permit before the lock, so
+`drain` at shutdown waits for queued writers and the lock holder never waits on `drain`. Students
+never wait on each other. The background embedding sync does not take the lock, so its writes can
+still overlap a tool's; every write path retries a conflict up to 5 times with a short jittered
+exponential backoff (`graph::conflict_backoff`: 2 ms doubling per retry, plus up to as much again
+in jitter).
 
 ### Time and ids
 
@@ -79,7 +103,9 @@ until a process with `bge` syncs them.
   is off for that process (logged).
 * `--embedder hash` (`HashEmbedder`, hashed words, 384 dims): no model, for tests and offline use.
   A store created with it is bound to it by its embedding contract; a BGE store refuses it and a
-  hash store refuses `bge`, at startup.
+  hash store refuses `bge`, at startup. Because that binding is permanent, starting with
+  `--embedder hash` on a student who has no store yet logs a warning that the new store is bound
+  to the test embedder.
 
 **Writes and syncs.** `add_concepts` commits the graph change (`graph::add_concepts`) and returns;
 it never runs a sync, because `sync_embeddings` has no cap and holds its connection while the model
@@ -100,6 +126,13 @@ message starts `failed to deserialize parameters`. Every id the client passes
 starting with a letter or digit (`^[a-z0-9][a-z0-9_-]{0,63}$`). The schema states every bound and
 the tool checks it again.
 
+Text is refused (`invalid_input`, naming the field and the code point) if it holds a control
+character (NUL included) or a bidi control (U+202A-U+202E, U+2066-U+2069), which could hide or
+reorder what the dashboard shows. One-line text (material titles, concept names, choice ids and
+texts, `correct_choice`, accepted answers) allows no control character at all; multi-line text
+(material `source`, concept `description`, question `prompt`, `rubric`, the student's `answer`)
+allows newline, carriage return and tab.
+
 Results are returned as `structuredContent` (and the same JSON as text). Most carry `links`
 (`page`: the dashboard page, `api`/`answers`: the JSON behind it) when the dashboard runs:
 
@@ -112,8 +145,8 @@ Results are returned as `structuredContent` (and the same JSON as text). Most ca
 
 | tool | input | output |
 |---|---|---|
-| `add_material` | `id`, `title` (1-200), `source` (≤ 20 000, optional) | `material_id`, `title`; an existing id keeps its stored fields |
-| `add_concepts` | `concepts`: 1-100 of `{id, name (1-200), description (≤ 4000), prerequisites (≤ 32 ids), materials (≤ 32 ids)}` | `new_concepts`, `existing_concepts` (each `{id, links}`), `new_requires`, `existing_requires` (`{concept, requires}`), `dependents_changed`, `embedding` (`queued` or `off`). All or nothing; prerequisites and materials may be earlier entries or stored ones |
+| `add_material` | `id`, `title` (1-200), `source` (≤ 20 000, optional) | `material_id`, `title` (the **stored** title), `created`. An existing id keeps its stored fields (`created: false`, the input title ignored) and publishes nothing |
+| `add_concepts` | `concepts`: 1-100 of `{id, name (1-200), description (≤ 4000), prerequisites (≤ 32 ids), materials (≤ 32 ids)}` | `new_concepts`, `existing_concepts` (each `{id, links}`), `new_requires`, `existing_requires` (`{concept, requires}`), `dependents_changed`, `embedding` (`queued` or `off`). All or nothing; prerequisites and materials may be earlier entries or stored ones; a prerequisite or material repeated within one concept counts once. Publishes `graph` only when a concept or edge is new |
 | `add_questions` | `questions`: 1-50, each `{kind, id?, concept_id, prompt (1-4000), ...}`: `mcq` + `choices` (2-10 of `{id, text}`) + `correct_choice`; `numeric` + `value` + `tolerance` (≥ 0, default 0); `short_exact` + `accepted` (1-20, each ≤ 200) + `case_sensitive` (default false); `free_text` + `rubric` (1-4000) | `questions`: `{id, concept_id, kind, links}`. **No key.** All or nothing; an existing question id is `already_exists` (keys are fixed once made) |
 | `get_question` | `question_id` | `question_id`, `concept_id`, `kind`, `prompt`, `choices`, `answer_with` (how to answer). **Never a key** |
 | `submit_answer` | `question_id`, `answer` (the student's words, ≤ 4000) | `answer_id`, `concept_id`, `kind`, `correct` (`null` for free text), `grader` (`keystone` / `model`), `counts_as_evidence`, `day`, `key` (now that it is answered), `mastery` (`status`, `changed`, `transition {from, to, at, reason, evidence, cooldown_until}`, `score`, `distinct_questions`, `distinct_days`, `slips`, `spread_met`, `gates_met`, `in_cooldown`, `cooldown_until`, `review_interval_days`, `due_at`; `null` for free text), `next_step` (free text) |
@@ -165,7 +198,18 @@ refused call.
 | `unknown_concept` / `unknown_material` / `unknown_question` | no such id in the store |
 | `not_applied` | `grade_free_text` for an answer that is unknown, not free text, or already graded |
 | `cycle` / `self_requires` | a prerequisite that would make the concept graph cyclic |
-| `conflict` | the change conflicted with concurrent changes (after retries); retry |
+| `conflict` | the change still overlapped another write after 5 backoff retries; nothing was applied, retry. Tool writes on one student are serialised, so this is rare: only a sustained race with the background embedding sync (or, later, another writer outside the tool layer) produces it |
 | `embedding_mismatch` | the store was embedded with another model |
 | `shutting_down` | the server is shutting down |
 | `internal` | anything else; the cause is in the server log, not the response |
+
+**Echoed input is bounded.** An error that quotes the caller's input (an id, an mcq answer that is
+not an option, a number that does not parse) shows at most its first 64 characters followed by its
+length, as in `aaaa... (1000000 characters)`, and every `error` message is capped at 500
+characters. A refused 1 MB argument gets a short reply.
+
+**What rmcp does before a tool runs.** Some malformed input never reaches Keystone, and `rmcp`
+(3.12) handles it its own way: a line on stdin that is not JSON-RPC is skipped (logged by `rmcp`,
+no response), and a request nested too deeply for its parser (about 500 levels of arrays) is
+dropped with no response at all, so a client sending one waits on its own timeout. The session
+carries on in both cases.

@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::ServiceExt;
-use tokio::sync::oneshot;
+use rmcp::service::ServerInitializeError;
+use tokio::sync::{oneshot, watch};
 
 use super::{EmbedderSource, Ids, Links, StudyServer, Syncer, Tools, wall_clock};
 use crate::dashboard::{self, ChangeFeed};
@@ -83,6 +84,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Runs until stdin closes, Ctrl-C or SIGTERM, then shuts down cleanly (module docs).
 pub async fn run(cfg: StdioConfig) -> Result<(), BoxError> {
+    let mut stop = install_stop();
     store::validate_student_id(&cfg.student)?;
     if let Some(addr) = cfg.dashboard
         && !addr.ip().is_loopback()
@@ -96,6 +98,15 @@ pub async fn run(cfg: StdioConfig) -> Result<(), BoxError> {
         ..StoreConfig::default()
     };
     let manager = Arc::new(StoreManager::new(&cfg.data, cfg.capacity, config)?);
+    if cfg.embedder == EmbedderChoice::Hash
+        && !store::is_regular_file(&manager.path_for(&cfg.student)?)
+    {
+        tracing::warn!(
+            student = %cfg.student,
+            "creating the store with --embedder hash: it is bound to the hashed-words test \
+             embedder for good and will refuse the bge model"
+        );
+    }
 
     // Open the student's store now: a lock held by another process, or a store embedded with
     // another model, fails here rather than on the first tool call.
@@ -166,24 +177,39 @@ pub async fn run(cfg: StdioConfig) -> Result<(), BoxError> {
         links,
         syncer.clone(),
     ));
-    let served = StudyServer::new(tools.clone(), &cfg.student)
-        .serve(rmcp::transport::io::stdio_pipes())
-        .await;
+    // A signal during startup or while waiting for `initialize` still runs the shutdown below.
+    tracing::info!("waiting for the MCP handshake on stdin");
+    let served = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => None,
+        served = StudyServer::new(tools.clone(), &cfg.student)
+            .serve(rmcp::transport::io::stdio_pipes()) => Some(served),
+    };
     let result: Result<(), BoxError> = match served {
-        Ok(running) => {
+        None => {
+            tracing::info!("stopped before the MCP handshake");
+            Ok(())
+        }
+        Some(Ok(running)) => {
             tracing::info!(student = %cfg.student, "MCP server ready on stdio");
             let cancel = running.cancellation_token();
+            let mut stopped = stop.clone();
             let signals = tokio::spawn(async move {
-                stop_signal().await;
-                tracing::info!("signal received, shutting down");
-                cancel.cancel();
+                if stopped.wait_for(|s| *s).await.is_ok() {
+                    cancel.cancel();
+                }
             });
             let reason = running.waiting().await;
             signals.abort();
             tracing::info!(?reason, "MCP session ended");
             Ok(())
         }
-        Err(e) => Err(format!("MCP initialisation failed: {e}").into()),
+        // Stdin closed before `initialize`: the client went away, nothing to report as failure.
+        Some(Err(ServerInitializeError::ConnectionClosed(why))) => {
+            tracing::info!(why, "stdin closed before the MCP handshake");
+            Ok(())
+        }
+        Some(Err(e)) => Err(format!("MCP initialisation failed: {e}").into()),
     };
 
     if !tools.drain(STAGE_TIMEOUT).await {
@@ -219,25 +245,38 @@ async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     }
 }
 
-/// Ctrl-C, or SIGTERM on Unix.
-async fn stop_signal() {
+/// Installs the Ctrl-C (SIGINT) and, on Unix, SIGTERM handlers now (registered before this
+/// returns, so no signal is missed later in startup); the receiver turns `true` on the first one.
+fn install_stop() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+        use tokio::signal::unix::{Signal, SignalKind, signal};
+        async fn recv(s: &mut Option<Signal>) {
+            match s {
+                Some(s) => {
+                    s.recv().await;
                 }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+                None => std::future::pending().await,
             }
         }
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut int = signal(SignalKind::interrupt()).ok();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = recv(&mut term) => {}
+                _ = recv(&mut int) => {}
+            }
+            tracing::info!("signal received, shutting down");
+            tx.send_replace(true);
+        });
     }
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tracing::info!("signal received, shutting down");
+            tx.send_replace(true);
+        }
+    });
+    rx
 }

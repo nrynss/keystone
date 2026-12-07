@@ -12,6 +12,9 @@ pub struct ToolError {
     pub message: String,
 }
 
+/// Longest error message, in characters.
+pub const MAX_MESSAGE: usize = 500;
+
 /// Every code a tool can return (documented in `docs/mcp.md`).
 pub const CODES: &[&str] = &[
     "invalid_id",
@@ -35,10 +38,16 @@ pub const CODES: &[&str] = &[
 impl ToolError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         debug_assert!(CODES.contains(&code), "{code}");
-        Self {
-            code,
-            message: message.into(),
+        let mut message: String = message.into();
+        // A refusal never echoes a huge input back: errors that quote input already shorten it
+        // (`grade::shown`); this is the backstop.
+        if message.chars().count() > MAX_MESSAGE {
+            message = format!(
+                "{}... (truncated)",
+                message.chars().take(MAX_MESSAGE).collect::<String>()
+            );
         }
+        Self { code, message }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

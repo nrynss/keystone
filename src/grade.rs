@@ -166,12 +166,27 @@ pub fn normalize_short(answer: &str, case_sensitive: bool) -> String {
     }
 }
 
+/// `v` for an error message: whole if it is at most 64 characters, else its first 64 characters
+/// and its length.
+pub fn shown(v: &str) -> String {
+    let n = v.chars().count();
+    if n <= 64 {
+        v.to_string()
+    } else {
+        format!(
+            "{}... ({n} characters)",
+            v.chars().take(64).collect::<String>()
+        )
+    }
+}
+
 /// Checks a question or answer id: 1 to 64 characters of `a-z`, `0-9`, `-`, `_`, starting with
-/// a letter or digit (the student-id charset). [`Error::BadId`] otherwise.
+/// a letter or digit (the student-id charset). [`Error::BadId`] otherwise, which echoes at most
+/// the first 64 characters of the id (and its length), never a huge input whole.
 pub fn check_id(what: &'static str, id: &str) -> Result<()> {
     let bad = |why| Error::BadId {
         what,
-        id: id.to_string(),
+        id: shown(id),
         why,
     };
     if id.is_empty() || id.len() > 64 {
@@ -398,7 +413,7 @@ pub fn submit_answer(
                 let ids: Vec<_> = q.choices.iter().map(|c| c.id.as_str()).collect();
                 return Err(bad(format!(
                     "`{}` is not one of the options ({})",
-                    verbatim.trim(),
+                    shown(verbatim.trim()),
                     ids.join(", ")
                 )));
             }
@@ -407,7 +422,7 @@ pub fn submit_answer(
         }
         Kind::Numeric => {
             let n = parse_numeric(verbatim)
-                .ok_or_else(|| bad(format!("`{}` is not a number", verbatim.trim())))?;
+                .ok_or_else(|| bad(format!("`{}` is not a number", shown(verbatim.trim()))))?;
             p.insert("number".into(), Value::Float(n));
             queries::SUBMIT_ANSWER
         }

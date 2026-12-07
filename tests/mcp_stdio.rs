@@ -17,6 +17,10 @@ use serde_json::{Value as Json, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+/// Distinctive answer keys, so a scan of the server's stderr can spot them.
+const MCQ_KEY: &str = "kx7-right";
+const NUM_KEY: f64 = 9876.54321;
+
 /// A child that hangs fails the test instead of the run.
 trait Bounded: Future + Sized {
     async fn bounded(self) -> Self::Output {
@@ -63,9 +67,13 @@ async fn spawn(data: &std::path::Path, extra: &[&str]) -> Server {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_keystone"));
     cmd.args(["serve", "--stdio", "--student", "ann", "--data"])
         .arg(data)
-        .args(["--addr", "127.0.0.1:0", "--embedder", "hash"])
+        .args(["--embedder", "hash"])
         .args(extra)
-        .env("RUST_LOG", "info");
+        // The default log level: what a user would see.
+        .env_remove("RUST_LOG");
+    if !extra.contains(&"--no-dashboard") {
+        cmd.args(["--addr", "127.0.0.1:0"]);
+    }
     let (transport, stderr) = TokioChildProcess::builder(cmd)
         .stderr(Stdio::piped())
         .spawn()
@@ -206,9 +214,9 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
         "add_questions",
         json!({"questions": [
             {"kind": "mcq", "id": "q1", "concept_id": "fractions", "prompt": "Which is a half?",
-             "choices": [{"id": "a", "text": "1/3"}, {"id": "b", "text": "2/4"}], "correct_choice": "b"},
-            {"kind": "numeric", "id": "q2", "concept_id": "fractions", "prompt": "1/4 as a decimal?",
-             "value": 0.25},
+             "choices": [{"id": "a", "text": "1/3"}, {"id": MCQ_KEY, "text": "2/4"}], "correct_choice": MCQ_KEY},
+            {"kind": "numeric", "id": "q2", "concept_id": "fractions", "prompt": "Type the number",
+             "value": NUM_KEY},
         ]}),
     )
     .await;
@@ -222,11 +230,11 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
     let right = call(
         c,
         "submit_answer",
-        json!({"question_id": "q1", "answer": "b"}),
+        json!({"question_id": "q1", "answer": MCQ_KEY}),
     )
     .await;
     assert_eq!(right["correct"], true);
-    assert_eq!(right["key"]["correct_choice"], "b");
+    assert_eq!(right["key"]["correct_choice"], MCQ_KEY);
     assert_eq!(right["mastery"]["transition"]["to"], "seen");
     let wrong = call(
         c,
@@ -276,6 +284,16 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
     assert!(log.contains("MCP session ended"), "{log}");
     // Logs went to stderr through tracing, never to stdout (the client would have choked).
     assert!(log.contains(" INFO "), "{log}");
+    // At the default level the log carries no answer key, though both keys went through the
+    // server (in add_questions and in the submit_answer results).
+    for key in [MCQ_KEY, &NUM_KEY.to_string()] {
+        assert!(!log.contains(key), "{key} in the log:\n{log}");
+    }
+    // A fresh store under --embedder hash is bound to the test embedder, and the log says so.
+    assert!(
+        log.contains("creating the store with --embedder hash"),
+        "{log}"
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut rest = [0u8; 1024];
         while sse.read(&mut rest).await.unwrap_or(0) > 0 {}
@@ -294,7 +312,7 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
             .clone()
     };
     assert_eq!(by_q("q1")["correct"], true);
-    assert_eq!(by_q("q1")["verbatim"], "b");
+    assert_eq!(by_q("q1")["verbatim"], MCQ_KEY);
     assert_eq!(by_q("q1")["grader"], "keystone");
     assert_eq!(by_q("q2")["correct"], false);
     assert_eq!(by_q("q1")["id"], right["answer_id"]);
@@ -368,6 +386,16 @@ async fn a_bad_student_id_or_a_held_store_fails_at_startup() {
             vec!["--student", "ann", "--addr", "0.0.0.0:0"],
             "not a loopback address",
         ),
+        (
+            vec![
+                "--student",
+                "ann",
+                "--no-dashboard",
+                "--addr",
+                "127.0.0.1:0",
+            ],
+            "--no-dashboard and --addr conflict",
+        ),
     ] {
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
             .args(["serve", "--stdio", "--data"])
@@ -440,4 +468,65 @@ async fn a_bad_student_id_or_a_held_store_fails_at_startup() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("embedding contract mismatch"), "{err}");
     assert!(!err.contains("loading the embedding model"), "{err}");
+}
+
+/// Starts the server with stdin piped and held open, but never sends `initialize`.
+async fn spawn_without_handshake(data: &std::path::Path) -> (tokio::process::Child, Stderr) {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
+        .args(["serve", "--stdio", "--student", "ann", "--no-dashboard"])
+        .args(["--embedder", "hash", "--data"])
+        .arg(data)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let log = Stderr::default();
+    let sink = log.clone();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut s = sink.0.lock().unwrap();
+            s.push_str(&line);
+            s.push('\n');
+        }
+    });
+    (child, log)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_before_the_handshake_shuts_down_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, log) = spawn_without_handshake(dir.path()).await;
+    log.wait_for("waiting for the MCP handshake").await;
+    // Stdin stays open (held in `child`): only the signal can end it.
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = child.wait().bounded().await.unwrap();
+    let log = log.wait_for("store checkpointed and closed").await;
+    assert!(exit.success(), "{exit:?}\n{log}");
+    assert!(log.contains("signal received"), "{log}");
+    assert!(log.contains("stopped before the MCP handshake"), "{log}");
+}
+
+#[tokio::test]
+async fn eof_before_initialize_is_a_clean_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, log) = spawn_without_handshake(dir.path()).await;
+    log.wait_for("waiting for the MCP handshake").await;
+    drop(child.stdin.take());
+    let exit = child.wait().bounded().await.unwrap();
+    let log = log.wait_for("store checkpointed and closed").await;
+    assert!(exit.success(), "{exit:?}\n{log}");
+    assert!(
+        log.contains("stdin closed before the MCP handshake"),
+        "{log}"
+    );
+    assert!(!log.contains("ERROR"), "{log}");
 }

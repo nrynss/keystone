@@ -63,9 +63,23 @@ fn main() -> ExitCode {
 }
 
 /// Logs to stderr, filtered by `RUST_LOG` (default `info`). Stdout stays clean for MCP.
+///
+/// rmcp logs whole requests and responses at `debug` (answer keys in `submit_answer` results
+/// included), so its target is capped at `info` unless `RUST_LOG` names `rmcp` explicitly:
+/// `RUST_LOG=debug` does not dump keys, `RUST_LOG=debug,rmcp=debug` does, on purpose.
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let env = std::env::var("RUST_LOG").unwrap_or_default();
+    let mut filter = tracing_subscriber::EnvFilter::try_new(if env.trim().is_empty() {
+        "info"
+    } else {
+        env.as_str()
+    })
+    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if !env.contains("rmcp")
+        && let Ok(cap) = "rmcp=info".parse()
+    {
+        filter = filter.add_directive(cap);
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -93,13 +107,17 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut stdio_mode = false;
     let mut student = None;
     let mut no_dashboard = false;
+    let mut addr_given = false;
     let mut embedder = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
         match flag.as_str() {
             "--data" => data = value()?.clone(),
-            "--addr" => addr = value()?.parse()?,
+            "--addr" => {
+                addr = value()?.parse()?;
+                addr_given = true;
+            }
             "--capacity" => capacity = value()?.parse()?,
             "--stdio" => stdio_mode = true,
             "--student" => student = Some(value()?.clone()),
@@ -110,6 +128,12 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     }
     if stdio_mode {
         let student = student.ok_or(format!("--stdio needs --student ID\n{USAGE}"))?;
+        if no_dashboard && addr_given {
+            return Err(format!(
+                "--no-dashboard and --addr conflict: --addr is where the dashboard listens\n{USAGE}"
+            )
+            .into());
+        }
         return stdio::run(StdioConfig {
             data: data.into(),
             student,

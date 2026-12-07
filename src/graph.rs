@@ -61,6 +61,18 @@ pub struct NewConcept {
     pub materials: Vec<String>,
 }
 
+/// Sleeps before retry number `retry` (1-based) of a write that hit `relate::Error::Conflict`:
+/// about 2 ms, doubling per retry (capped at 32 ms), plus random jitter of up to the same again,
+/// so writers that collided do not collide again in lockstep. Runs on the caller's (blocking)
+/// thread; every retrying write in Keystone is synchronous.
+pub fn conflict_backoff(retry: u32) {
+    use std::hash::{BuildHasher, RandomState};
+    let base_us: u64 = 2_000 << retry.saturating_sub(1).min(4);
+    // A fresh RandomState is randomly keyed per instance: enough jitter, no rand crate.
+    let jitter = RandomState::new().hash_one(std::time::Instant::now()) % base_us;
+    std::thread::sleep(std::time::Duration::from_micros(base_us + jitter));
+}
+
 /// A syllabus, chapter or notes that concepts are extracted from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewMaterial {
@@ -83,6 +95,18 @@ pub struct Added {
     pub existing_edges: Vec<(String, String)>,
     /// Concepts whose stored `dependents` changed.
     pub dependents_changed: usize,
+    /// The materials of the call, in the order given, as stored.
+    pub materials: Vec<AddedMaterial>,
+}
+
+/// A material of an [`add_concepts`] call as stored after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddedMaterial {
+    pub id: String,
+    /// The stored title: an existing material keeps its own, whatever this call passed.
+    pub title: String,
+    /// Whether this call created it.
+    pub created: bool,
 }
 
 /// Applies a concept-graph change and recomputes `dependents`, in one transaction (see the module
@@ -108,7 +132,10 @@ pub fn change<T>(
             }
         });
     }
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 1..=MAX_ATTEMPTS {
+        if attempt > 1 {
+            conflict_backoff(attempt - 1);
+        }
         conn.begin()?;
         let result = body(conn).and_then(|v| Ok(conn.commit().map(|_| v)?));
         match result {
@@ -143,7 +170,7 @@ pub fn add_concepts(
     let (mut added, n) = change(conn, |conn| {
         let mut added = Added::default();
         for m in materials {
-            queries::CREATE_MATERIAL.run_applied(
+            let r = queries::CREATE_MATERIAL.run_applied(
                 conn,
                 params([
                     ("id", s(&m.id)),
@@ -152,6 +179,28 @@ pub fn add_concepts(
                     ("now", s(now)),
                 ]),
             )?;
+            let title = match r.header.columns.iter().position(|c| c == "title") {
+                Some(i) => match r.rows.first().map(|row| &row[i]) {
+                    Some(Value::String(t)) => t.to_string(),
+                    other => {
+                        return Err(Error::BadValue {
+                            field: "title",
+                            value: format!("{other:?}"),
+                        });
+                    }
+                },
+                None => {
+                    return Err(Error::BadValue {
+                        field: "title",
+                        value: "missing".into(),
+                    });
+                }
+            };
+            added.materials.push(AddedMaterial {
+                id: m.id.clone(),
+                title,
+                created: flag(&r, "created")?,
+            });
         }
         for c in concepts {
             let r = queries::CREATE_CONCEPT.run_applied(

@@ -424,7 +424,10 @@ fn write_with_retry(conn: &mut Connection, p: queries::Params) -> Result<BTreeSe
         attempts += 1;
         match queries::VECTOR_SET_EMBEDDINGS.run(conn, p.clone()) {
             Err(Error::Relate(relate::Error::Conflict))
-                if !conn.in_transaction() && attempts < graph::MAX_ATTEMPTS => {}
+                if !conn.in_transaction() && attempts < graph::MAX_ATTEMPTS =>
+            {
+                graph::conflict_backoff(attempts);
+            }
             Err(Error::NotApplied { .. }) => return Ok(BTreeSet::new()),
             other => break other?,
         }

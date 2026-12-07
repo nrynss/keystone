@@ -397,6 +397,39 @@ pub struct Tools {
     links: Option<Links>,
     syncer: Syncer,
     gate: Gate,
+    writers: WriterLocks,
+}
+
+/// One writer at a time per student.
+///
+/// Relate refuses the later of two overlapping transactions that write the same node, and a tool
+/// call that writes runs in its own transaction on its own connection, so parallel writes for one
+/// student (an MCP client may send many requests at once) would mostly fail with `conflict`. A
+/// write takes its student's lock before its blocking store work and holds it until that work
+/// returns; reads take no lock. Students never wait on each other. The background embedding sync
+/// does not take it (it would hold it while the model runs); the conflicts it can still cause are
+/// retried with a jittered backoff (`graph::conflict_backoff`).
+#[derive(Debug, Default)]
+pub struct WriterLocks {
+    map: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl WriterLocks {
+    /// Waits for `student`'s writer lock. Hold the guard for the length of the write.
+    pub async fn lock(&self, student: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.len() > 1024 {
+                // Forget locks nobody holds or waits for.
+                map.retain(|_, l| Arc::strong_count(l) > 1);
+            }
+            map.entry(student.to_string()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
 }
 
 /// Result of a tool: its JSON, or a typed refusal.
@@ -420,6 +453,7 @@ impl Tools {
             links,
             syncer,
             gate: Gate::new(),
+            writers: WriterLocks::default(),
         }
     }
 
@@ -450,20 +484,54 @@ impl Tools {
         Ok(now)
     }
 
+    /// The per-student writer locks (shared by every transport that uses these tools).
+    pub fn writers(&self) -> &WriterLocks {
+        &self.writers
+    }
+
     /// Runs `f` on a blocking thread with one `StoreConn` to `student`'s store, obtained from the
     /// [`StoreManager`] and held until `f` returns (so the store cannot be evicted under it).
     /// The connection never crosses an `.await` and never has a transaction open when `f` starts.
+    /// For reads: any number run at once.
     pub async fn with_store<T: Send + 'static>(
         &self,
         student: &str,
         f: impl FnOnce(&mut StoreConn) -> Result<T, ToolError> + Send + 'static,
     ) -> Result<T, ToolError> {
+        self.run(student, false, f).await
+    }
+
+    /// [`Tools::with_store`] for work that writes: it first takes `student`'s writer lock
+    /// ([`WriterLocks`]) and holds it until `f` returns, so one student's writes never race each
+    /// other into Relate's write conflicts.
+    pub async fn with_writer<T: Send + 'static>(
+        &self,
+        student: &str,
+        f: impl FnOnce(&mut StoreConn) -> Result<T, ToolError> + Send + 'static,
+    ) -> Result<T, ToolError> {
+        self.run(student, true, f).await
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        student: &str,
+        write: bool,
+        f: impl FnOnce(&mut StoreConn) -> Result<T, ToolError> + Send + 'static,
+    ) -> Result<T, ToolError> {
         store::validate_student_id(student)?;
+        // The in-flight permit first, then the lock: a caller waiting for the lock is already
+        // counted, so `drain` waits for it, and the lock holder never waits on `drain`.
         let permit = self.gate.enter()?;
+        let guard = if write {
+            Some(self.writers.lock(student).await)
+        } else {
+            None
+        };
         let manager = self.manager.clone();
         let student = student.to_string();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _guard = guard;
             let store = manager.store(&student)?;
             let mut conn = store.connect()?;
             if conn.in_transaction() {
@@ -500,23 +568,32 @@ impl Tools {
     pub async fn add_material(&self, student: &str, input: AddMaterialInput) -> ToolResult {
         check_id("material", &input.id)?;
         check_text("title", &input.title, 1, MAX_NAME)?;
-        check_text("source", &input.source, 0, MAX_SOURCE)?;
+        check_block("source", &input.source, 0, MAX_SOURCE)?;
         let now = self.now()?;
         let material = NewMaterial {
             id: input.id.clone(),
-            title: input.title.clone(),
+            title: input.title,
             source: input.source,
         };
-        self.with_store(student, move |conn| {
-            Ok(graph::add_concepts(conn, &[material], &[], &now)?)
-        })
-        .await?;
-        self.feed.publish(student, ChangeKind::Graph);
+        let added = self
+            .with_writer(student, move |conn| {
+                Ok(graph::add_concepts(conn, &[material], &[], &now)?)
+            })
+            .await?;
+        let Some(stored) = added.materials.into_iter().next() else {
+            tracing::error!("add_concepts returned no material");
+            return Err(ToolError::internal());
+        };
+        if stored.created {
+            self.feed.publish(student, ChangeKind::Graph);
+        }
         Ok(self.with_links(
             json!({
-                "material_id": input.id,
-                "title": input.title,
-                "note": "adding an existing material id again keeps its stored title and source",
+                "material_id": stored.id,
+                "title": stored.title,
+                "created": stored.created,
+                "note": "adding an existing material id again changes nothing: the stored title \
+                         and source are kept",
             }),
             self.student_links(student),
         ))
@@ -537,7 +614,7 @@ impl Tools {
                 )));
             }
             check_text("name", &c.name, 1, MAX_NAME)?;
-            check_text("description", &c.description, 0, MAX_TEXT)?;
+            check_block("description", &c.description, 0, MAX_TEXT)?;
             check_count("prerequisites", c.prerequisites.len(), 0, MAX_LINKS)?;
             check_count("materials", c.materials.len(), 0, MAX_LINKS)?;
             for p in &c.prerequisites {
@@ -550,19 +627,22 @@ impl Tools {
                 id: c.id,
                 name: c.name,
                 description: c.description,
-                prerequisites: c.prerequisites,
-                materials: c.materials,
+                // A repeated id would be reported both as new and as existing: once is enough.
+                prerequisites: dedup(c.prerequisites),
+                materials: dedup(c.materials),
             });
         }
         let now = self.now()?;
         // The graph change only; vectors are written by the background sync, never here
         // (a sync has no cap and holds the connection while the model runs).
         let added = self
-            .with_store(student, move |conn| {
+            .with_writer(student, move |conn| {
                 Ok(graph::add_concepts(conn, &[], &concepts, &now)?)
             })
             .await?;
-        self.feed.publish(student, ChangeKind::Graph);
+        if !added.new_concepts.is_empty() || !added.new_edges.is_empty() {
+            self.feed.publish(student, ChangeKind::Graph);
+        }
         self.syncer.request(student);
         let concept =
             |id: &String| self.with_links(json!({ "id": id }), self.concept_links(student, id));
@@ -602,7 +682,7 @@ impl Tools {
             .iter()
             .map(|q| (q.id.clone(), q.concept_id.clone(), q.key.kind()))
             .collect();
-        self.with_store(student, move |conn| {
+        self.with_writer(student, move |conn| {
             // One transaction: all or nothing.
             conn.begin().map_err(crate::Error::from)?;
             let result = (|| -> Result<(), ToolError> {
@@ -703,14 +783,14 @@ impl Tools {
                 prompt,
                 rubric,
             } => {
-                check_text("rubric", &rubric, 1, MAX_TEXT)?;
+                check_block("rubric", &rubric, 1, MAX_TEXT)?;
                 (id, concept_id, prompt, vec![], Key::FreeText { rubric })
             }
         };
         let id = id.unwrap_or_else(|| self.ids.next("q"));
         check_id("question", &id)?;
         check_id("concept", &concept_id)?;
-        check_text("prompt", &prompt, 1, MAX_TEXT)?;
+        check_block("prompt", &prompt, 1, MAX_TEXT)?;
         Ok(NewQuestion {
             id,
             concept_id,
@@ -759,14 +839,14 @@ impl Tools {
 
     pub async fn submit_answer(&self, student: &str, input: SubmitAnswerInput) -> ToolResult {
         check_id("question", &input.question_id)?;
-        check_text("answer", &input.answer, 0, MAX_TEXT)?; // emptiness: grade::submit_answer (invalid_answer)
+        check_block("answer", &input.answer, 0, MAX_TEXT)?; // emptiness: grade::submit_answer (invalid_answer)
         let now = self.now()?;
         let answer_id = self.ids.next("ans");
         let change_id = self.ids.next("mc");
         let qid = input.question_id;
         let verbatim = input.answer;
         let (question, done) = self
-            .with_store(student, move |conn| {
+            .with_writer(student, move |conn| {
                 let question = grade::get_question(conn, &qid)?;
                 // Records the answer through grade::submit_answer and evaluates the ladder, in
                 // one transaction it commits itself (no transaction is open here).
@@ -826,7 +906,7 @@ impl Tools {
         let now = self.now()?;
         let id = input.answer_id.clone();
         let correct = input.correct;
-        self.with_store(student, move |conn| {
+        self.with_writer(student, move |conn| {
             match grade::grade_free_text(conn, &id, correct, &now) {
                 Ok(()) => Ok(()),
                 Err(crate::Error::NotApplied { .. }) => Err(ToolError::new(
@@ -860,7 +940,7 @@ impl Tools {
         let now = self.now()?;
         let ids = self.ids.clone();
         let (newly_due, items) = self
-            .with_store(student, move |conn| {
+            .with_writer(student, move |conn| {
                 let newly_due = apply_due(conn, &now, &ids)?;
                 let items = study::next_to_study(conn, &now, limit as usize)?;
                 Ok((newly_due, items))
@@ -1028,7 +1108,7 @@ impl Tools {
         let now = self.now()?;
         let ids = self.ids.clone();
         let (newly_due, due) = self
-            .with_store(student, move |conn| {
+            .with_writer(student, move |conn| {
                 // Mastered concepts whose interval has elapsed become `due` now (recorded as
                 // MasteryChanges), then every `due` concept is listed.
                 let newly_due = apply_due(conn, &now, &ids)?;
@@ -1225,7 +1305,55 @@ fn check_id(what: &'static str, id: &str) -> Result<(), ToolError> {
     Ok(grade::check_id(what, id)?)
 }
 
+/// Bidirectional embedding, override and isolate marks: they can make text display in another
+/// order than it is stored (a name that reads one way on the dashboard and another in the log).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// One-line text (names, titles, option texts, accepted answers): no control characters at all
+/// and no bidi controls.
 fn check_text(field: &str, v: &str, min: usize, max: usize) -> Result<(), ToolError> {
+    check_chars(field, v, false)?;
+    check_len(field, v, min, max)
+}
+
+/// Multi-line text (descriptions, sources, prompts, rubrics, answers): newlines, carriage
+/// returns and tabs are allowed; other control characters (NUL included) and bidi controls are
+/// not.
+fn check_block(field: &str, v: &str, min: usize, max: usize) -> Result<(), ToolError> {
+    check_chars(field, v, true)?;
+    check_len(field, v, min, max)
+}
+
+fn check_chars(field: &str, v: &str, multiline: bool) -> Result<(), ToolError> {
+    let bad = v.chars().find(|&c| {
+        (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t'))) || is_bidi_control(c)
+    });
+    match bad {
+        Some(c) => Err(ToolError::invalid(format!(
+            "`{field}` contains the control character U+{:04X}{}",
+            c as u32,
+            if multiline {
+                " (only newlines and tabs are allowed)"
+            } else {
+                ""
+            }
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `items` without repeats, first occurrence kept, order kept.
+fn dedup(items: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    items
+        .into_iter()
+        .filter(|i| seen.insert(i.clone()))
+        .collect()
+}
+
+fn check_len(field: &str, v: &str, min: usize, max: usize) -> Result<(), ToolError> {
     let n = v.chars().count();
     if n > max {
         return Err(ToolError::too_large(format!(
