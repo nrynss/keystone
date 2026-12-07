@@ -356,7 +356,9 @@ u->v while B adds v->u, both commit and a 2-cycle is stored. With the clock bump
 second commit fails with `relate::Error::Conflict`:
 
 - **Own transaction** (none open on the connection): the whole change is retried on a fresh
-  snapshot, up to `graph::MAX_ATTEMPTS` (5) attempts, then returned as `Error::GraphConflict`. On
+  snapshot, up to `graph::MAX_ATTEMPTS` (5) attempts with a short jittered exponential backoff
+  between them (`graph::conflict_backoff`, shared by every retrying write), then returned as
+  `Error::GraphConflict`. On
   the retry the second change sees the first one's edge: its count includes it, or its cycle check
   refuses it.
 - **Joined** (the caller already has a transaction open): the change runs inside it and the caller
@@ -369,7 +371,7 @@ would persist half a batch. So the call rolls the transaction back and returns
 
 | Call | Does |
 |---|---|
-| `add_concepts(conn, materials, concepts, now)` | Creates the materials, the concepts, their `FROM_MATERIAL` links and their `REQUIRES` edges (prerequisites may be in the same call or already stored), then recomputes. Idempotent: existing concepts, materials and edges are kept. The returned `Added` lists `new_concepts` and `existing_concepts`, `new_edges` and `existing_edges` (from `created` flags returned by `create_concept` and `create_requires`), so the caller can tell what changed. Stored edges a later extraction no longer names are not removed |
+| `add_concepts(conn, materials, concepts, now)` | Creates the materials, the concepts, their `FROM_MATERIAL` links and their `REQUIRES` edges (prerequisites may be in the same call or already stored), then recomputes. Idempotent: existing concepts, materials and edges are kept. The returned `Added` lists `new_concepts` and `existing_concepts`, `new_edges` and `existing_edges`, and `materials` (each `AddedMaterial { id, title, created }`, with the **stored** title) (from `created` flags returned by `create_concept`, `create_requires` and `create_material`), so the caller can tell what changed. Stored edges a later extraction no longer names are not removed |
 | `add_requires(conn, from, to)` | One edge, then recompute |
 | `remove_requires(conn, from, to)` | Deletes one edge, then recomputes; `false` (nothing changes) when both concepts exist but the edge does not, `Error::UnknownConcept` when either concept does not exist |
 | `change(conn, f)` | Any other concept-graph change `f`, then recompute, atomically; `f` may run once per attempt |
@@ -511,10 +513,14 @@ nothing.
 
 **Who triggers a sync.** `embed::add_concepts` and `embed::update_concept` (the `update_concept`
 query, then a sync) sync themselves. Anything that writes concepts another way
-(`graph::add_concepts` alone, the raw `update_concept` query) leaves them for the next sync: the
-MCP layer (T3.1) must call the `embed` wrappers, or `embed::sync_embeddings` after its own writes.
+(`graph::add_concepts` alone, the raw `update_concept` query) leaves them for the next sync.
 Until then a renamed concept keeps its old vector (still found by its new words through the
-keyword half).
+keyword half). The MCP server writes concepts with `graph::add_concepts` and queues a sync on a
+background task (`mcp::Syncer`), so no sync runs on a request (`docs/mcp.md`, "Embeddings").
+
+`embed::update_concept` returns `UpdatedConcept { updated, embedded }`: once `updated` is true the
+rename has committed, even if the sync after it failed (`embedded` is then the `Err`), so a caller
+never reports a committed rename as failed; the next sync repairs the vector.
 
 **Cost of a sync, and its bounds.** Every sync reads one row per concept (name, description,
 stored text; never the vectors) and embeds all that need it, 64 per batch and statement. There is

@@ -825,14 +825,17 @@ fn update_concept_re_embeds_the_new_text() {
         .unwrap()
         .embedded
         .unwrap();
-    assert!(
-        embed::update_concept(&mut c, &fake, "division", "Long division", "Step by step").unwrap()
-    );
+    let up =
+        embed::update_concept(&mut c, &fake, "division", "Long division", "Step by step").unwrap();
+    assert!(up.updated);
+    assert_eq!(up.embedded.unwrap().embedded, ["division"]);
     assert_eq!(
         embed::stored_embedding(&mut c, "division").unwrap(),
         Some(vector_of(&fake, "Long division", "Step by step"))
     );
-    assert!(!embed::update_concept(&mut c, &fake, "nope", "x", "y").unwrap());
+    let none = embed::update_concept(&mut c, &fake, "nope", "x", "y").unwrap();
+    assert!(!none.updated);
+    assert_eq!(none.embedded.unwrap(), embed::Synced::default());
     // Another model is refused before the rename is written.
     let e =
         embed::update_concept(&mut c, &HashEmbedder::new(32), "division", "X", "Y").unwrap_err();
@@ -841,6 +844,43 @@ fn update_concept_re_embeds_the_new_text() {
         .run(&mut c, params([("id", s("division"))]))
         .unwrap();
     assert!(format!("{:?}", r.rows).contains("Long division"));
+}
+
+/// T3.1 checklist: a model failure after `update_concept` has committed is reported in
+/// `embedded`, not as an `Err`, so a caller never tells the client a committed rename failed.
+#[test]
+fn update_concept_reports_a_model_failure_after_the_commit_as_committed() {
+    let fake = HashEmbedder::new(64);
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    schema::apply(&mut c, &config(&fake)).unwrap();
+    embed::add_concepts(&mut c, &fake, &material(), &maths(), NOW)
+        .unwrap()
+        .embedded
+        .unwrap();
+    let flaky = FailsOnce(HashEmbedder::new(64), AtomicBool::new(false));
+    let up = embed::update_concept(&mut c, &flaky, "division", "Long division", "Steps").unwrap();
+    assert!(up.updated, "the rename committed");
+    assert!(
+        matches!(&up.embedded, Err(Error::Embedding(m)) if m.contains("model crashed")),
+        "{:?}",
+        up.embedded
+    );
+    let r = queries::READ_CONCEPT
+        .run(&mut c, params([("id", s("division"))]))
+        .unwrap();
+    assert!(format!("{:?}", r.rows).contains("Long division"));
+    // The vector is stale until a sync, which repairs it (retrying is harmless).
+    assert_ne!(
+        embed::stored_embedding(&mut c, "division").unwrap(),
+        Some(vector_of(&fake, "Long division", "Steps"))
+    );
+    let synced = embed::sync_embeddings(&mut c, &flaky).unwrap();
+    assert_eq!(synced.embedded, ["division"]);
+    assert_eq!(
+        embed::stored_embedding(&mut c, "division").unwrap(),
+        Some(vector_of(&fake, "Long division", "Steps"))
+    );
 }
 
 #[test]

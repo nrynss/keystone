@@ -1,32 +1,53 @@
-//! `keystone` binary. `keystone serve` runs the dashboard; more commands arrive with later tasks
-//! (simulate, bench).
+//! `keystone` binary. `keystone serve` runs the dashboard; `keystone serve --stdio` runs the MCP
+//! server for one student on stdin/stdout with the dashboard beside it; `keystone simulate`
+//! replays a seeded study history.
+//!
+//! Logs go to stderr through a `tracing` subscriber (`RUST_LOG` filters them; default `info`),
+//! never to stdout, which is the MCP channel under `--stdio`.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keystone::dashboard::{self, ChangeFeed};
+use keystone::mcp::stdio::{self, EmbedderChoice, StdioConfig};
 use keystone::schema::StoreConfig;
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone [serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("--version") => {
             println!("keystone {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("serve") => match serve(&args[1..]).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("keystone serve: {e}");
-                ExitCode::FAILURE
+        Some("serve") => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("keystone serve: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let result = runtime.block_on(serve(&args[1..]));
+            // A blocking stdin read cannot be cancelled: do not wait on it forever at exit.
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("keystone serve: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Some("simulate") => match simulate(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -39,6 +60,31 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Logs to stderr, filtered by `RUST_LOG` (default `info`). Stdout stays clean for MCP.
+///
+/// rmcp logs whole requests and responses at `debug` (answer keys in `submit_answer` results
+/// included), so its target is capped at `info` unless `RUST_LOG` names `rmcp` explicitly:
+/// `RUST_LOG=debug` does not dump keys, `RUST_LOG=debug,rmcp=debug` does, on purpose.
+fn init_tracing() {
+    let env = std::env::var("RUST_LOG").unwrap_or_default();
+    let mut filter = tracing_subscriber::EnvFilter::try_new(if env.trim().is_empty() {
+        "info"
+    } else {
+        env.as_str()
+    })
+    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if !env.contains("rmcp")
+        && let Ok(cap) = "rmcp=info".parse()
+    {
+        filter = filter.add_directive(cap);
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
 }
 
 /// `keystone simulate`: replays a seeded study history into a new `.rl` file and prints a summary.
@@ -54,19 +100,54 @@ fn simulate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut data = "data".to_string();
     let mut addr: SocketAddr = "127.0.0.1:7878".parse()?;
     let mut capacity = 64usize;
+    let mut stdio_mode = false;
+    let mut student = None;
+    let mut no_dashboard = false;
+    let mut addr_given = false;
+    let mut embedder = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        let mut value = || it.next().ok_or(format!("{flag} needs a value"));
+        let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
         match flag.as_str() {
             "--data" => data = value()?.clone(),
-            "--addr" => addr = value()?.parse()?,
+            "--addr" => {
+                addr = value()?.parse()?;
+                addr_given = true;
+            }
             "--capacity" => capacity = value()?.parse()?,
+            "--stdio" => stdio_mode = true,
+            "--student" => student = Some(value()?.clone()),
+            "--no-dashboard" => no_dashboard = true,
+            "--embedder" => embedder = Some(value()?.parse::<EmbedderChoice>()?),
             _ => return Err(USAGE.into()),
         }
+    }
+    if stdio_mode {
+        let student = student.ok_or(format!("--stdio needs --student ID\n{USAGE}"))?;
+        if no_dashboard && addr_given {
+            return Err(format!(
+                "--no-dashboard and --addr conflict: --addr is where the dashboard listens\n{USAGE}"
+            )
+            .into());
+        }
+        return stdio::run(StdioConfig {
+            data: data.into(),
+            student,
+            capacity,
+            dashboard: (!no_dashboard).then_some(addr),
+            embedder: embedder.unwrap_or(EmbedderChoice::None),
+        })
+        .await;
+    }
+    if student.is_some() || no_dashboard || embedder.is_some() {
+        return Err(format!(
+            "--student, --no-dashboard and --embedder are for --stdio only\n{USAGE}"
+        )
+        .into());
     }
     if !addr.ip().is_loopback() {
         return Err(
@@ -76,7 +157,7 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let manager = Arc::new(StoreManager::new(&data, capacity, StoreConfig::default())?);
     let feed = ChangeFeed::new();
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!(
+    tracing::info!(
         "dashboard on http://{} (data: {data})",
         listener.local_addr()?
     );

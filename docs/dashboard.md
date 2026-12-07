@@ -9,6 +9,9 @@ binds to a loopback address only (`keystone serve` refuses anything else).
 keystone serve --data data --addr 127.0.0.1:7878   # then open http://127.0.0.1:7878/
 ```
 
+`keystone serve --stdio --student ID` runs the MCP server and this dashboard together in one
+process (`docs/mcp.md`); MCP tool results link to its pages.
+
 ## API
 
 All `GET` / `HEAD`, JSON, built from the named read queries (other methods receive JSON
@@ -50,8 +53,9 @@ edits):
 feed.publish(student_id, ChangeKind::Answer); // or ChangeKind::Mastery / ChangeKind::Graph
 ```
 
-`keystone serve` creates the feed and gives it to `dashboard::serve`; hand the same
-`ChangeFeed` (it is `Clone`) to the MCP server. Publishing never blocks or fails; with no
+`keystone serve` creates the feed and gives it to `dashboard::serve`; `keystone serve --stdio`
+hands the same `ChangeFeed` (it is `Clone`) to the MCP tools, which publish after each commit
+(`docs/mcp.md`, "Process model"). Publishing never blocks or fails; with no
 dashboard open it is dropped.
 
 The SSE stream for a student writes `: ready` first (so the response head is flushed once the

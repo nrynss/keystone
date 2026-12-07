@@ -424,7 +424,10 @@ fn write_with_retry(conn: &mut Connection, p: queries::Params) -> Result<BTreeSe
         attempts += 1;
         match queries::VECTOR_SET_EMBEDDINGS.run(conn, p.clone()) {
             Err(Error::Relate(relate::Error::Conflict))
-                if !conn.in_transaction() && attempts < graph::MAX_ATTEMPTS => {}
+                if !conn.in_transaction() && attempts < graph::MAX_ATTEMPTS =>
+            {
+                graph::conflict_backoff(attempts);
+            }
             Err(Error::NotApplied { .. }) => return Ok(BTreeSet::new()),
             other => break other?,
         }
@@ -438,18 +441,32 @@ fn write_with_retry(conn: &mut Connection, p: queries::Params) -> Result<BTreeSe
         .collect())
 }
 
+/// What [`update_concept`] did.
+#[derive(Debug)]
+pub struct UpdatedConcept {
+    /// Whether the concept existed and its new name and description were stored (committed).
+    pub updated: bool,
+    /// The re-embedding that ran after the update, or why it could not run. The update is
+    /// committed either way: an `Err` here does not mean the update failed, only that the vector
+    /// still describes the old text until the next [`sync_embeddings`] (retrying is harmless).
+    /// `Ok` with nothing embedded when `updated` is `false`.
+    pub embedded: Result<Synced>,
+}
+
 /// Corrects a concept's name and description (`update_concept`), then re-embeds it with
 /// [`sync_embeddings`], so its vector never describes the old text for longer than this call.
-/// Refused with [`Error::EmbeddingMismatch`] before anything is written. Returns `false` for an
-/// unknown id (nothing written). Code that runs the `update_concept` query directly must run
-/// [`sync_embeddings`] afterwards itself; the MCP layer (T3.1) should call this instead.
+/// Refused with [`Error::EmbeddingMismatch`] before anything is written. `updated: false` for an
+/// unknown id (nothing written). Once the update has committed this returns `Ok` even if the
+/// model then fails: that failure is in [`UpdatedConcept::embedded`] (like
+/// [`AddedConcepts::embedded`]), so a caller never reports a committed rename as failed. Code
+/// that runs the `update_concept` query directly must run [`sync_embeddings`] afterwards itself.
 pub fn update_concept<E: Embedder + ?Sized>(
     conn: &mut Connection,
     embedder: &E,
     id: &str,
     name: &str,
     description: &str,
-) -> Result<bool> {
+) -> Result<UpdatedConcept> {
     check_contract(conn, embedder)?;
     match queries::UPDATE_CONCEPT.run(
         conn,
@@ -460,11 +477,22 @@ pub fn update_concept<E: Embedder + ?Sized>(
         ]),
     ) {
         Ok(_) => {}
-        Err(Error::NotApplied { .. }) => return Ok(false),
+        Err(Error::NotApplied { .. }) => {
+            return Ok(UpdatedConcept {
+                updated: false,
+                embedded: Ok(Synced::default()),
+            });
+        }
         Err(e) => return Err(e),
     }
-    sync_embeddings(conn, embedder)?;
-    Ok(true)
+    let embedded = sync_embeddings(conn, embedder);
+    if let Err(e) = &embedded {
+        tracing::warn!(concept = id, error = %e, "concept updated but not re-embedded; the next sync retries");
+    }
+    Ok(UpdatedConcept {
+        updated: true,
+        embedded,
+    })
 }
 
 /// The stored vector of a concept, or `None` if it has none (or no such concept).

@@ -5,3 +5,5 @@ A study guide where mastery has to be earned. The student studies in the AI chat
 Work is tracked on the project board: one milestone per phase, one issue per task.
 
 The read-only dashboard (`keystone serve`, `web/`) is described in `docs/dashboard.md`.
+
+The MCP server (`keystone serve --stdio --student ID`, `src/mcp/`), its study tools and error codes are described in `docs/mcp.md`.
