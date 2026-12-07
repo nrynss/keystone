@@ -48,25 +48,32 @@ fn default_run() -> MutexGuard<'static, Run> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// The summaries of seeds 1 to SCAN_SEEDS, run in parallel, once.
+/// The summaries of seeds 1 to SCAN_SEEDS, at most SCAN_THREADS at a time, once.
 const SCAN_SEEDS: u64 = 30;
+const SCAN_THREADS: usize = 4;
 fn scan() -> &'static Vec<(u64, Summary)> {
     static SCAN: OnceLock<Vec<(u64, Summary)>> = OnceLock::new();
     SCAN.get_or_init(|| {
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = (1..=SCAN_SEEDS)
-                .map(|seed| {
-                    sc.spawn(move || {
-                        let r = run(&SimConfig {
-                            seed,
-                            ..SimConfig::default()
-                        });
-                        (seed, r.summary)
+        let seeds: Vec<u64> = (1..=SCAN_SEEDS).collect();
+        let mut out = Vec::new();
+        for chunk in seeds.chunks(SCAN_THREADS) {
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&seed| {
+                        sc.spawn(move || {
+                            let r = run(&SimConfig {
+                                seed,
+                                ..SimConfig::default()
+                            });
+                            (seed, r.summary)
+                        })
                     })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
+                    .collect();
+                out.extend(handles.into_iter().map(|h| h.join().unwrap()));
+            });
+        }
+        out
     })
 }
 
@@ -236,6 +243,7 @@ fn the_default_run_shows_every_rung_a_slip_and_a_due_review() {
 }
 
 #[test]
+#[ignore = "30 full simulations, several CPU-minutes; run with `cargo test --test simulate -- --ignored` after changing the ladder or the student"]
 fn seeds_reach_every_rung_and_some_seed_shows_all_of_them_at_once_with_a_warning() {
     let scan = scan();
     for (seed, sum) in scan {
@@ -260,7 +268,7 @@ fn the_default_seed_is_one_that_fills_every_rung() {
     let r = default_run();
     assert!(
         r.summary.every_rung_now() && r.summary.at_risk >= 1 && r.summary.load_bearing >= 1,
-        "seed {} no longer fills every rung with warnings ({}); pick one from the seed scan test \
+        "seed {} no longer fills every rung with warnings ({}); pick one from the seed scan test (`--ignored`) \
          and update GOLDEN",
         SimConfig::default().seed,
         r.summary

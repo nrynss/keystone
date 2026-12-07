@@ -608,5 +608,7 @@ the ladder numbers and to build the sample guide.
   explanation) is the other output; a test pins a digest of the dump plus the log.
 - **Default run** (seed 27, 56 days) has all six rungs occupied at the end, slips, due reviews
   waiting and passed, and an at-risk warning. `tests/simulate.rs` asserts that every rung is
-  reached, with a slip and a due review (for the default seed and for seeds 1 to 30), and scans
-  seeds 1 to 30 for one that ends with all six rungs occupied and one with an at-risk warning.
+  reached, with a slip and a due review, for the default seed on every `cargo test`. An ignored
+  test (`cargo test --test simulate -- --ignored`, four seeds at a time, several CPU-minutes) runs
+  seeds 1 to 30, checks each reaches every rung, and looks for one that ends with all six rungs
+  occupied and one with an at-risk warning; run it after changing the ladder or the student.
