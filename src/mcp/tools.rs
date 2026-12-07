@@ -1,0 +1,1281 @@
+//! The study tools, independent of any transport and of which student is asking.
+//!
+//! Every tool is a method on [`Tools`] that takes the student id first, so the stdio server
+//! (one student per process) and a later per-student HTTP router (T3.2) share this layer. Each
+//! returns the tool's JSON result or a [`ToolError`] with a stable code.
+//!
+//! **Connections.** A tool runs its store work on a blocking thread ([`Tools::with_store`]): it
+//! asks the [`StoreManager`] for the student's store, opens one `StoreConn` and keeps it until the
+//! work returns, so the store cannot be evicted (and its file lock released) mid-request. Nothing
+//! here opens a database or a connection any other way.
+//!
+//! **Writes, then the feed.** A tool that writes publishes to the [`ChangeFeed`] only after its
+//! transaction has committed: answers as `Answer` (plus `Mastery` when the rung moved), concepts
+//! and materials as `Graph`, review transitions as `Mastery`.
+//!
+//! **Answer keys.** Answers go through [`mastery::submit_and_evaluate`], which records the answer
+//! with [`grade::submit_answer`] and evaluates the ladder in one transaction that it commits
+//! itself (the connection never has a transaction open when a tool starts, checked below). The
+//! key is put in the result only after that returns `Ok`, so a refused or rolled-back answer
+//! never shows it. No other tool returns a key.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::error::ToolError;
+use super::links::Links;
+use super::sync::Syncer;
+use crate::dashboard::{ChangeFeed, ChangeKind, json as rows};
+use crate::grade::{self, Choice, Grader, Key, Kind, NewQuestion};
+use crate::graph::{self, NewConcept, NewMaterial};
+use crate::mastery::{self, Evaluation, Status, Transition};
+use crate::queries;
+use crate::store::{self, StoreConn, StoreManager};
+use crate::study;
+use crate::time;
+
+// Limits ------------------------------------------------------------------------------------------
+
+/// Pattern of every id a client passes (concept, material, question, answer): the
+/// [`grade::check_id`] rule.
+pub const ID_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,63}$";
+/// Longest concept name or material title, in characters.
+pub const MAX_NAME: usize = 200;
+/// Longest description, prompt, rubric or answer, in characters.
+pub const MAX_TEXT: usize = 4000;
+/// Longest material source, in characters.
+pub const MAX_SOURCE: usize = 20_000;
+/// Most concepts in one `add_concepts` call.
+pub const MAX_CONCEPTS: usize = 100;
+/// Most prerequisites, or materials, named by one concept.
+pub const MAX_LINKS: usize = 32;
+/// Most questions in one `add_questions` call.
+pub const MAX_QUESTIONS: usize = 50;
+/// Most options of a multiple-choice question (at least 2).
+pub const MAX_CHOICES: usize = 10;
+/// Longest option text, in characters.
+pub const MAX_CHOICE_TEXT: usize = 500;
+/// Most accepted answers of a short-exact question.
+pub const MAX_ACCEPTED: usize = 20;
+/// Longest accepted answer, in characters.
+pub const MAX_ACCEPTED_LEN: usize = 200;
+/// Largest `limit` of `next_to_study`.
+pub const MAX_NEXT: u32 = 50;
+/// Largest `limit` of `at_risk` and `due_for_review`.
+pub const MAX_LIST: u32 = 100;
+
+// Inputs ------------------------------------------------------------------------------------------
+
+/// `add_material`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddMaterialInput {
+    /// The material's id: 1 to 64 of a-z, 0-9, '-', '_', starting with a letter or digit.
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub id: String,
+    /// Its title, e.g. "Chapter 3: Fractions".
+    #[schemars(length(min = 1, max = 200))]
+    pub title: String,
+    /// Where it came from: a citation, a URL or an excerpt. Optional.
+    #[serde(default)]
+    #[schemars(length(max = 20000))]
+    pub source: String,
+}
+
+/// One concept of `add_concepts`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConceptInput {
+    /// The concept's id: 1 to 64 of a-z, 0-9, '-', '_', starting with a letter or digit.
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub id: String,
+    /// Its name, e.g. "Equivalent fractions".
+    #[schemars(length(min = 1, max = 200))]
+    pub name: String,
+    /// What it is, in a sentence or two. Optional.
+    #[serde(default)]
+    #[schemars(length(max = 4000))]
+    pub description: String,
+    /// Ids of the concepts this one requires (its prerequisites): other entries of this call or
+    /// concepts already added. A cycle is refused.
+    #[serde(default)]
+    #[schemars(
+        length(max = 32),
+        inner(length(min = 1, max = 64), pattern(ID_PATTERN))
+    )]
+    pub prerequisites: Vec<String>,
+    /// Ids of the materials it comes from (added with add_material first).
+    #[serde(default)]
+    #[schemars(
+        length(max = 32),
+        inner(length(min = 1, max = 64), pattern(ID_PATTERN))
+    )]
+    pub materials: Vec<String>,
+}
+
+/// `add_concepts`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddConceptsInput {
+    /// The concepts to add, 1 to 100. All or nothing: if one is refused, none is added.
+    #[schemars(length(min = 1, max = 100))]
+    pub concepts: Vec<ConceptInput>,
+}
+
+/// One option of a multiple-choice question.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceInput {
+    /// What the student answers with, e.g. "a": 1 to 32 of a-z, 0-9, '-', '_'.
+    #[schemars(length(min = 1, max = 32), pattern("^[a-z0-9_-]{1,32}$"))]
+    pub id: String,
+    /// The option's text.
+    #[schemars(length(min = 1, max = 500))]
+    pub text: String,
+}
+
+/// One question of `add_questions`, by kind. Keystone grades `mcq`, `numeric` and `short_exact`
+/// answers itself, and only those count as mastery evidence. `free_text` answers are graded by
+/// you (the model) against the rubric and never count as evidence.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuestionInput {
+    /// Multiple choice: one correct option.
+    Mcq {
+        /// The question's id (generated if omitted): 1 to 64 of a-z, 0-9, '-', '_'.
+        #[serde(default)]
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        id: Option<String>,
+        /// The concept the question tests.
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        concept_id: String,
+        /// The question as shown to the student.
+        #[schemars(length(min = 1, max = 4000))]
+        prompt: String,
+        /// The options, 2 to 10, in order.
+        #[schemars(length(min = 2, max = 10))]
+        choices: Vec<ChoiceInput>,
+        /// The id of the correct option. Stored as the key, never shown before an answer.
+        #[schemars(length(min = 1, max = 32))]
+        correct_choice: String,
+    },
+    /// A number, correct when |answer - value| <= tolerance.
+    Numeric {
+        /// The question's id (generated if omitted): 1 to 64 of a-z, 0-9, '-', '_'.
+        #[serde(default)]
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        id: Option<String>,
+        /// The concept the question tests.
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        concept_id: String,
+        /// The question as shown to the student.
+        #[schemars(length(min = 1, max = 4000))]
+        prompt: String,
+        /// The correct value (the key).
+        value: f64,
+        /// Allowed absolute difference, >= 0 (default 0: exact).
+        #[serde(default)]
+        #[schemars(range(min = 0.0))]
+        tolerance: f64,
+    },
+    /// A short answer matched exactly after normalising whitespace (and case, unless
+    /// case_sensitive).
+    ShortExact {
+        /// The question's id (generated if omitted): 1 to 64 of a-z, 0-9, '-', '_'.
+        #[serde(default)]
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        id: Option<String>,
+        /// The concept the question tests.
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        concept_id: String,
+        /// The question as shown to the student.
+        #[schemars(length(min = 1, max = 4000))]
+        prompt: String,
+        /// The accepted answers (the key), 1 to 20.
+        #[schemars(length(min = 1, max = 20), inner(length(min = 1, max = 200)))]
+        accepted: Vec<String>,
+        /// Whether case matters (default false).
+        #[serde(default)]
+        case_sensitive: bool,
+    },
+    /// An open answer, graded by you against the rubric with grade_free_text. Never evidence.
+    FreeText {
+        /// The question's id (generated if omitted): 1 to 64 of a-z, 0-9, '-', '_'.
+        #[serde(default)]
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        id: Option<String>,
+        /// The concept the question tests.
+        #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+        concept_id: String,
+        /// The question as shown to the student.
+        #[schemars(length(min = 1, max = 4000))]
+        prompt: String,
+        /// What a good answer contains (the key).
+        #[schemars(length(min = 1, max = 4000))]
+        rubric: String,
+    },
+}
+
+/// `add_questions`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddQuestionsInput {
+    /// The questions, 1 to 50. All or nothing.
+    #[schemars(length(min = 1, max = 50))]
+    pub questions: Vec<QuestionInput>,
+}
+
+/// `get_question`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetQuestionInput {
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub question_id: String,
+}
+
+/// `submit_answer`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitAnswerInput {
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub question_id: String,
+    /// The student's answer exactly as they gave it (an option id for mcq, a number for
+    /// numeric). Do not correct or rephrase it.
+    #[schemars(length(min = 1, max = 4000))]
+    pub answer: String,
+}
+
+/// `grade_free_text`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GradeFreeTextInput {
+    /// The answer id submit_answer returned for a free_text question.
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub answer_id: String,
+    /// Your grade against the rubric.
+    pub correct: bool,
+}
+
+/// `next_to_study`.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextToStudyInput {
+    /// How many suggestions, 1 to 50 (default 5).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+}
+
+/// `why`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WhyInput {
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub concept_id: String,
+}
+
+/// `at_risk` and `due_for_review`.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListInput {
+    /// Most entries to return, 1 to 100 (default 20); `total` says how many there are.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+}
+
+/// `progress` (no arguments).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressInput {}
+
+// Clock and ids ----------------------------------------------------------------------------------
+
+/// The time a tool uses as "now": UTC RFC 3339 with a `Z`. The server uses [`wall_clock`];
+/// tests inject a fixed or stepped one.
+pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// [`time::now_utc`].
+pub fn wall_clock() -> Clock {
+    Arc::new(time::now_utc)
+}
+
+/// Ids the server makes for answers, mastery changes and questions without one:
+/// `{kind}-{prefix}-{n}`. The prefix differs per process start ([`Ids::from_wall_clock`]), so ids
+/// never repeat across restarts; within a process the counter makes them unique.
+#[derive(Debug)]
+pub struct Ids {
+    prefix: String,
+    next: AtomicU64,
+}
+
+impl Ids {
+    /// A fixed prefix (tests). It must be 1 to 20 of a-z, 0-9.
+    pub fn new(prefix: &str) -> Self {
+        assert!(
+            (1..=20).contains(&prefix.len())
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "bad id prefix {prefix:?}"
+        );
+        Self {
+            prefix: prefix.to_string(),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    /// The prefix is the start time in nanoseconds, base 36.
+    pub fn from_wall_clock() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut n = nanos;
+        let mut digits = Vec::new();
+        loop {
+            digits.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize]);
+            n /= 36;
+            if n == 0 {
+                break;
+            }
+        }
+        digits.reverse();
+        Self::new(std::str::from_utf8(&digits).unwrap_or("0"))
+    }
+
+    /// The next id of `kind` (`ans`, `mc`, `q`).
+    pub fn next(&self, kind: &str) -> String {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        format!("{kind}-{}-{n}", self.prefix)
+    }
+}
+
+// In-flight requests -----------------------------------------------------------------------------
+
+const PERMITS: u32 = 1 << 16;
+
+/// Counts running store work so shutdown can wait for it before checkpointing.
+#[derive(Debug)]
+struct Gate {
+    sem: Arc<Semaphore>,
+    closing: AtomicBool,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(PERMITS as usize)),
+            closing: AtomicBool::new(false),
+        }
+    }
+
+    fn enter(&self) -> Result<OwnedSemaphorePermit, ToolError> {
+        let closed = || ToolError::new("shutting_down", "the server is shutting down");
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(closed());
+        }
+        self.sem.clone().try_acquire_owned().map_err(|_| closed())
+    }
+}
+
+// The tools ---------------------------------------------------------------------------------------
+
+/// The study tools over one [`StoreManager`]. Cheap to share behind an `Arc`.
+pub struct Tools {
+    manager: Arc<StoreManager>,
+    feed: ChangeFeed,
+    clock: Clock,
+    ids: Arc<Ids>,
+    links: Option<Links>,
+    syncer: Syncer,
+    gate: Gate,
+}
+
+/// Result of a tool: its JSON, or a typed refusal.
+pub type ToolResult = Result<Json, ToolError>;
+
+impl Tools {
+    /// `links: None` when the dashboard is not running (tools then omit links).
+    pub fn new(
+        manager: Arc<StoreManager>,
+        feed: ChangeFeed,
+        clock: Clock,
+        ids: Ids,
+        links: Option<Links>,
+        syncer: Syncer,
+    ) -> Self {
+        Self {
+            manager,
+            feed,
+            clock,
+            ids: Arc::new(ids),
+            links,
+            syncer,
+            gate: Gate::new(),
+        }
+    }
+
+    pub fn manager(&self) -> &Arc<StoreManager> {
+        &self.manager
+    }
+
+    pub fn links(&self) -> Option<&Links> {
+        self.links.as_ref()
+    }
+
+    pub fn syncer(&self) -> &Syncer {
+        &self.syncer
+    }
+
+    /// Refuses new tool calls (`shutting_down`) and waits up to `timeout` for running ones to
+    /// finish their store work. Returns whether they all did.
+    pub async fn drain(&self, timeout: Duration) -> bool {
+        self.gate.closing.store(true, Ordering::SeqCst);
+        tokio::time::timeout(timeout, self.gate.sem.acquire_many(PERMITS))
+            .await
+            .is_ok_and(|p| p.is_ok())
+    }
+
+    fn now(&self) -> Result<String, ToolError> {
+        let now = (self.clock)();
+        time::check_utc("now", Some(&queries::s(&now)))?;
+        Ok(now)
+    }
+
+    /// Runs `f` on a blocking thread with one `StoreConn` to `student`'s store, obtained from the
+    /// [`StoreManager`] and held until `f` returns (so the store cannot be evicted under it).
+    /// The connection never crosses an `.await` and never has a transaction open when `f` starts.
+    pub async fn with_store<T: Send + 'static>(
+        &self,
+        student: &str,
+        f: impl FnOnce(&mut StoreConn) -> Result<T, ToolError> + Send + 'static,
+    ) -> Result<T, ToolError> {
+        store::validate_student_id(student)?;
+        let permit = self.gate.enter()?;
+        let manager = self.manager.clone();
+        let student = student.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let store = manager.store(&student)?;
+            let mut conn = store.connect()?;
+            if conn.in_transaction() {
+                tracing::error!("a fresh connection had a transaction open");
+                return Err(ToolError::internal());
+            }
+            f(&mut conn)
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "tool task failed");
+            ToolError::internal()
+        })?
+    }
+
+    fn student_links(&self, student: &str) -> Option<Json> {
+        self.links.as_ref().map(|l| l.student(student))
+    }
+
+    fn concept_links(&self, student: &str, concept: &str) -> Option<Json> {
+        self.links.as_ref().map(|l| l.concept(student, concept))
+    }
+
+    /// Adds `links` to an object when the dashboard is running.
+    fn with_links(&self, mut v: Json, links: Option<Json>) -> Json {
+        if let (Some(obj), Some(links)) = (v.as_object_mut(), links) {
+            obj.insert("links".into(), links);
+        }
+        v
+    }
+
+    // add_material ------------------------------------------------------------------------------
+
+    pub async fn add_material(&self, student: &str, input: AddMaterialInput) -> ToolResult {
+        check_id("material", &input.id)?;
+        check_text("title", &input.title, 1, MAX_NAME)?;
+        check_text("source", &input.source, 0, MAX_SOURCE)?;
+        let now = self.now()?;
+        let material = NewMaterial {
+            id: input.id.clone(),
+            title: input.title.clone(),
+            source: input.source,
+        };
+        self.with_store(student, move |conn| {
+            Ok(graph::add_concepts(conn, &[material], &[], &now)?)
+        })
+        .await?;
+        self.feed.publish(student, ChangeKind::Graph);
+        Ok(self.with_links(
+            json!({
+                "material_id": input.id,
+                "title": input.title,
+                "note": "adding an existing material id again keeps its stored title and source",
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    // add_concepts ------------------------------------------------------------------------------
+
+    pub async fn add_concepts(&self, student: &str, input: AddConceptsInput) -> ToolResult {
+        check_count("concepts", input.concepts.len(), 1, MAX_CONCEPTS)?;
+        let mut seen = BTreeSet::new();
+        let mut concepts = Vec::with_capacity(input.concepts.len());
+        for c in input.concepts {
+            check_id("concept", &c.id)?;
+            if !seen.insert(c.id.clone()) {
+                return Err(ToolError::invalid(format!(
+                    "concept `{}` appears twice in this call",
+                    c.id
+                )));
+            }
+            check_text("name", &c.name, 1, MAX_NAME)?;
+            check_text("description", &c.description, 0, MAX_TEXT)?;
+            check_count("prerequisites", c.prerequisites.len(), 0, MAX_LINKS)?;
+            check_count("materials", c.materials.len(), 0, MAX_LINKS)?;
+            for p in &c.prerequisites {
+                check_id("concept", p)?;
+            }
+            for m in &c.materials {
+                check_id("material", m)?;
+            }
+            concepts.push(NewConcept {
+                id: c.id,
+                name: c.name,
+                description: c.description,
+                prerequisites: c.prerequisites,
+                materials: c.materials,
+            });
+        }
+        let now = self.now()?;
+        // The graph change only; vectors are written by the background sync, never here
+        // (a sync has no cap and holds the connection while the model runs).
+        let added = self
+            .with_store(student, move |conn| {
+                Ok(graph::add_concepts(conn, &[], &concepts, &now)?)
+            })
+            .await?;
+        self.feed.publish(student, ChangeKind::Graph);
+        self.syncer.request(student);
+        let concept =
+            |id: &String| self.with_links(json!({ "id": id }), self.concept_links(student, id));
+        let edge = |(from, to): &(String, String)| json!({ "concept": from, "requires": to });
+        Ok(self.with_links(
+            json!({
+                "new_concepts": added.new_concepts.iter().map(concept).collect::<Vec<_>>(),
+                "existing_concepts": added.existing_concepts.iter().map(concept).collect::<Vec<_>>(),
+                "new_requires": added.new_edges.iter().map(edge).collect::<Vec<_>>(),
+                "existing_requires": added.existing_edges.iter().map(edge).collect::<Vec<_>>(),
+                "dependents_changed": added.dependents_changed,
+                "embedding": if self.syncer.enabled() { "queued" } else { "off" },
+                "note": "existing concepts keep their stored name and description",
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    // add_questions -----------------------------------------------------------------------------
+
+    pub async fn add_questions(&self, student: &str, input: AddQuestionsInput) -> ToolResult {
+        check_count("questions", input.questions.len(), 1, MAX_QUESTIONS)?;
+        let mut seen = BTreeSet::new();
+        let mut questions = Vec::with_capacity(input.questions.len());
+        for q in input.questions {
+            let q = self.new_question(q)?;
+            if !seen.insert(q.id.clone()) {
+                return Err(ToolError::invalid(format!(
+                    "question `{}` appears twice in this call",
+                    q.id
+                )));
+            }
+            questions.push(q);
+        }
+        let now = self.now()?;
+        let summary: Vec<(String, String, Kind)> = questions
+            .iter()
+            .map(|q| (q.id.clone(), q.concept_id.clone(), q.key.kind()))
+            .collect();
+        self.with_store(student, move |conn| {
+            // One transaction: all or nothing.
+            conn.begin().map_err(crate::Error::from)?;
+            let result = (|| -> Result<(), ToolError> {
+                for q in &questions {
+                    match grade::get_question(conn, &q.id) {
+                        Ok(_) => {
+                            return Err(ToolError::new(
+                                "already_exists",
+                                format!("question `{}` already exists; questions are never replaced (their key is fixed)", q.id),
+                            ));
+                        }
+                        Err(crate::Error::UnknownQuestion(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    grade::create_question(conn, q, &now)?;
+                }
+                conn.commit().map_err(crate::Error::from)?;
+                Ok(())
+            })();
+            if result.is_err() && conn.in_transaction() {
+                let _ = conn.rollback();
+            }
+            result
+        })
+        .await?;
+        let list: Vec<Json> = summary
+            .iter()
+            .map(|(id, concept, kind)| {
+                self.with_links(
+                    json!({ "id": id, "concept_id": concept, "kind": kind.as_str() }),
+                    self.concept_links(student, concept),
+                )
+            })
+            .collect();
+        Ok(json!({ "questions": list }))
+    }
+
+    fn new_question(&self, q: QuestionInput) -> Result<NewQuestion, ToolError> {
+        let (id, concept_id, prompt, choices, key) = match q {
+            QuestionInput::Mcq {
+                id,
+                concept_id,
+                prompt,
+                choices,
+                correct_choice,
+            } => {
+                check_count("choices", choices.len(), 2, MAX_CHOICES)?;
+                for c in &choices {
+                    check_text("choice text", &c.text, 1, MAX_CHOICE_TEXT)?;
+                    check_text("choice id", &c.id, 1, 32)?;
+                }
+                check_text("correct_choice", &correct_choice, 1, 32)?;
+                let choices = choices
+                    .into_iter()
+                    .map(|c| Choice {
+                        id: c.id,
+                        text: c.text,
+                    })
+                    .collect();
+                let key = Key::Mcq {
+                    choice: correct_choice,
+                };
+                (id, concept_id, prompt, choices, key)
+            }
+            QuestionInput::Numeric {
+                id,
+                concept_id,
+                prompt,
+                value,
+                tolerance,
+            } => (
+                id,
+                concept_id,
+                prompt,
+                vec![],
+                Key::Numeric { value, tolerance },
+            ),
+            QuestionInput::ShortExact {
+                id,
+                concept_id,
+                prompt,
+                accepted,
+                case_sensitive,
+            } => {
+                check_count("accepted", accepted.len(), 1, MAX_ACCEPTED)?;
+                for a in &accepted {
+                    check_text("accepted answer", a, 1, MAX_ACCEPTED_LEN)?;
+                }
+                let key = Key::ShortExact {
+                    accepted,
+                    case_sensitive,
+                };
+                (id, concept_id, prompt, vec![], key)
+            }
+            QuestionInput::FreeText {
+                id,
+                concept_id,
+                prompt,
+                rubric,
+            } => {
+                check_text("rubric", &rubric, 1, MAX_TEXT)?;
+                (id, concept_id, prompt, vec![], Key::FreeText { rubric })
+            }
+        };
+        let id = id.unwrap_or_else(|| self.ids.next("q"));
+        check_id("question", &id)?;
+        check_id("concept", &concept_id)?;
+        check_text("prompt", &prompt, 1, MAX_TEXT)?;
+        Ok(NewQuestion {
+            id,
+            concept_id,
+            prompt,
+            choices,
+            key,
+        })
+    }
+
+    // get_question ------------------------------------------------------------------------------
+
+    pub async fn get_question(&self, student: &str, input: GetQuestionInput) -> ToolResult {
+        check_id("question", &input.question_id)?;
+        let id = input.question_id;
+        let q = self
+            .with_store(student, move |conn| Ok(grade::get_question(conn, &id)?))
+            .await?;
+        let answer_with = match q.kind {
+            Kind::Mcq => "the id of one option",
+            Kind::Numeric => "a plain number (e.g. 0.5, -3, 6.02e23), no units",
+            Kind::ShortExact => "a short text; whitespace and (usually) case are ignored",
+            Kind::FreeText => {
+                "free text; you grade it against the rubric with grade_free_text after \
+                 submit_answer, and it never counts as mastery evidence"
+            }
+        };
+        let choices: Vec<Json> = q
+            .choices
+            .iter()
+            .map(|c| json!({ "id": c.id, "text": c.text }))
+            .collect();
+        Ok(self.with_links(
+            json!({
+                "question_id": q.id,
+                "concept_id": q.concept_id,
+                "kind": q.kind.as_str(),
+                "prompt": q.prompt,
+                "choices": choices,
+                "answer_with": answer_with,
+            }),
+            self.concept_links(student, &q.concept_id),
+        ))
+    }
+
+    // submit_answer -----------------------------------------------------------------------------
+
+    pub async fn submit_answer(&self, student: &str, input: SubmitAnswerInput) -> ToolResult {
+        check_id("question", &input.question_id)?;
+        check_text("answer", &input.answer, 0, MAX_TEXT)?; // emptiness: grade::submit_answer (invalid_answer)
+        let now = self.now()?;
+        let answer_id = self.ids.next("ans");
+        let change_id = self.ids.next("mc");
+        let qid = input.question_id;
+        let verbatim = input.answer;
+        let (question, done) = self
+            .with_store(student, move |conn| {
+                let question = grade::get_question(conn, &qid)?;
+                // Records the answer through grade::submit_answer and evaluates the ladder, in
+                // one transaction it commits itself (no transaction is open here).
+                let done = mastery::submit_and_evaluate(
+                    conn, &qid, &answer_id, &verbatim, &now, &change_id,
+                )?;
+                if conn.in_transaction() {
+                    // Never reached: submit_and_evaluate commits. If it were, the key must not go out.
+                    let _ = conn.rollback();
+                    tracing::error!("submit_and_evaluate returned with a transaction open");
+                    return Err(ToolError::internal());
+                }
+                Ok((question, done))
+            })
+            .await?;
+        // Committed: only now may the key be shown.
+        self.feed.publish(student, ChangeKind::Answer);
+        if done
+            .evaluation
+            .as_ref()
+            .is_some_and(|e| e.transition.is_some())
+        {
+            self.feed.publish(student, ChangeKind::Mastery);
+        }
+        let s = &done.submitted;
+        let model = s.grader == Grader::Model;
+        let mut out = json!({
+            "answer_id": s.id,
+            "question_id": s.question_id,
+            "concept_id": question.concept_id,
+            "kind": s.kind.as_str(),
+            "correct": s.correct,
+            "grader": if model { "model" } else { "keystone" },
+            "counts_as_evidence": !model,
+            "day": s.day,
+            "key": key_json(&s.key),
+            "mastery": done.evaluation.as_ref().map(evaluation_json),
+        });
+        if model {
+            out["next_step"] = json!(
+                "Grade this answer against the rubric in `key` with grade_free_text. The grade is \
+                 recorded but never counts toward mastery."
+            );
+        }
+        let links = self.links.as_ref().map(|l| {
+            let mut v = l.concept(student, &question.concept_id);
+            v["answers"] = json!(l.answers_api(student));
+            v
+        });
+        Ok(self.with_links(out, links))
+    }
+
+    // grade_free_text ---------------------------------------------------------------------------
+
+    pub async fn grade_free_text(&self, student: &str, input: GradeFreeTextInput) -> ToolResult {
+        check_id("answer", &input.answer_id)?;
+        let now = self.now()?;
+        let id = input.answer_id.clone();
+        let correct = input.correct;
+        self.with_store(student, move |conn| {
+            match grade::grade_free_text(conn, &id, correct, &now) {
+                Ok(()) => Ok(()),
+                Err(crate::Error::NotApplied { .. }) => Err(ToolError::new(
+                    "not_applied",
+                    format!(
+                        "no ungraded free-text answer `{id}`: it is unknown, not a free-text \
+                         answer, or already graded"
+                    ),
+                )),
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await?;
+        self.feed.publish(student, ChangeKind::Answer);
+        Ok(self.with_links(
+            json!({
+                "answer_id": input.answer_id,
+                "correct": correct,
+                "grader": "model",
+                "counts_as_evidence": false,
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    // next_to_study -----------------------------------------------------------------------------
+
+    pub async fn next_to_study(&self, student: &str, input: NextToStudyInput) -> ToolResult {
+        let limit = input.limit.unwrap_or(5);
+        check_range("limit", limit, 1, MAX_NEXT)?;
+        let now = self.now()?;
+        let ids = self.ids.clone();
+        let (newly_due, items) = self
+            .with_store(student, move |conn| {
+                let newly_due = apply_due(conn, &now, &ids)?;
+                let items = study::next_to_study(conn, &now, limit as usize)?;
+                Ok((newly_due, items))
+            })
+            .await?;
+        if !newly_due.is_empty() {
+            self.feed.publish(student, ChangeKind::Mastery);
+        }
+        let items: Vec<Json> = items
+            .iter()
+            .map(|i| {
+                self.with_links(
+                    json!({
+                        "concept_id": i.id,
+                        "name": i.name,
+                        "status": i.status.as_str(),
+                        "dependents": i.dependents,
+                        "evidence_count": i.evidence_count,
+                        "last_practiced_at": i.last_practiced_at,
+                        "days_since_last_practice": i.days_since_last_practice,
+                        "rests_on_path": i.rests_on_path,
+                        "explanation": i.explanation,
+                    }),
+                    self.concept_links(student, &i.id),
+                )
+            })
+            .collect();
+        let mut out = json!({
+            "items": items,
+            "newly_due": self.transitions_json(student, &newly_due),
+        });
+        if out["items"].as_array().is_some_and(Vec::is_empty) {
+            out["note"] = json!(
+                "nothing to study: there are no concepts yet, or every concept is mastered and \
+                 none is due for review"
+            );
+        }
+        Ok(self.with_links(out, self.student_links(student)))
+    }
+
+    // why ---------------------------------------------------------------------------------------
+
+    pub async fn why(&self, student: &str, input: WhyInput) -> ToolResult {
+        check_id("concept", &input.concept_id)?;
+        let now = self.now()?;
+        let id = input.concept_id;
+        let r = self
+            .with_store(student, move |conn| Ok(study::why(conn, &id, &now)?))
+            .await?;
+        let g = &r.gates;
+        let node = |n: &study::PrerequisiteNode| {
+            json!({
+                "id": n.id, "name": n.name, "status": n.status.as_str(),
+                "depth": n.depth, "via": n.via,
+            })
+        };
+        let out = json!({
+            "concept_id": r.id,
+            "name": r.name,
+            "description": r.description,
+            "status": r.status.as_str(),
+            "dependents": r.dependents,
+            "review_interval_days": r.review_interval_days,
+            "last_correct_at": r.last_correct_at,
+            "mastered_at": r.mastered_at,
+            "slipped_at": r.slipped_at,
+            "due_at": r.due_at,
+            "last_practiced_at": r.last_practiced_at,
+            "evidence_count": r.evidence_count,
+            "direct_prerequisites": r.direct_prerequisites,
+            "required_by": r.required_by,
+            "gates": {
+                "distinct_days": { "current": g.distinct_days.current, "required": g.distinct_days.required, "met": g.distinct_days.met },
+                "distinct_questions": { "current": g.distinct_questions.current, "required": g.distinct_questions.required, "met": g.distinct_questions.met },
+                "spread": {
+                    "current_secs": g.spread.current_secs, "required_secs": g.spread.required_secs,
+                    "subject_secs": g.spread.subject_secs, "cap_days": g.spread.cap_days, "met": g.spread.met,
+                },
+                "score": {
+                    "current": g.score.current, "required_practising": g.score.required_practising,
+                    "required_mastered": g.score.required_mastered, "slips": g.score.slips,
+                    "practising_met": g.score.practising_met, "mastered_met": g.score.mastered_met,
+                },
+                "cooldown": {
+                    "in_cooldown": g.cooldown.in_cooldown, "cooldown_until": g.cooldown.cooldown_until,
+                    "last_slipped_at": g.cooldown.last_slipped_at, "required_hours": g.cooldown.required_hours,
+                },
+            },
+            "prerequisites": r.prerequisites.iter().map(node).collect::<Vec<_>>(),
+            "blocking": r.blocking.iter().map(node).collect::<Vec<_>>(),
+            "blocking_chains": r.blocking_chains,
+        });
+        Ok(self.with_links(out, self.concept_links(student, &r.id)))
+    }
+
+    // at_risk -----------------------------------------------------------------------------------
+
+    pub async fn at_risk(&self, student: &str, input: ListInput) -> ToolResult {
+        let limit = input.limit.unwrap_or(20);
+        check_range("limit", limit, 1, MAX_LIST)?;
+        let (risk, warnings) = self
+            .with_store(student, move |conn| {
+                Ok((study::at_risk(conn)?, study::load_bearing_warnings(conn)?))
+            })
+            .await?;
+        let total = risk.len();
+        let total_warnings = warnings.len();
+        let risk: Vec<Json> = risk
+            .iter()
+            .take(limit as usize)
+            .map(|c| {
+                let causes: Vec<Json> = c
+                    .slipped_prerequisites
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id, "name": s.name, "slipped_at": s.slipped_at,
+                            "depth": s.depth, "path": s.path,
+                        })
+                    })
+                    .collect();
+                self.with_links(
+                    json!({
+                        "concept_id": c.id,
+                        "name": c.name,
+                        "dependents": c.dependents,
+                        "slipped_prerequisites": causes,
+                    }),
+                    self.concept_links(student, &c.id),
+                )
+            })
+            .collect();
+        let warnings: Vec<Json> = warnings
+            .iter()
+            .take(limit as usize)
+            .map(|w| {
+                self.with_links(
+                    json!({
+                        "concept_id": w.id,
+                        "name": w.name,
+                        "status": w.status.as_str(),
+                        "dependents": w.dependents,
+                        "message": w.message,
+                    }),
+                    self.concept_links(student, &w.id),
+                )
+            })
+            .collect();
+        Ok(self.with_links(
+            json!({
+                "at_risk": risk,
+                "total": total,
+                "load_bearing": warnings,
+                "total_load_bearing": total_warnings,
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    // due_for_review ----------------------------------------------------------------------------
+
+    pub async fn due_for_review(&self, student: &str, input: ListInput) -> ToolResult {
+        let limit = input.limit.unwrap_or(20);
+        check_range("limit", limit, 1, MAX_LIST)?;
+        let now = self.now()?;
+        let ids = self.ids.clone();
+        let (newly_due, due) = self
+            .with_store(student, move |conn| {
+                // Mastered concepts whose interval has elapsed become `due` now (recorded as
+                // MasteryChanges), then every `due` concept is listed.
+                let newly_due = apply_due(conn, &now, &ids)?;
+                let all = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+                let mut due = Vec::new();
+                for c in all {
+                    if c["status"] != json!(Status::Due.as_str()) {
+                        continue;
+                    }
+                    let id = c["id"].as_str().unwrap_or_default().to_string();
+                    let report = mastery::evaluate_concept(conn, &id, &now)?;
+                    due.push((c, report));
+                }
+                due.sort_by(|(a, _), (b, _)| {
+                    b["dependents"]
+                        .as_i64()
+                        .cmp(&a["dependents"].as_i64())
+                        .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+                });
+                Ok((newly_due, due))
+            })
+            .await?;
+        if !newly_due.is_empty() {
+            self.feed.publish(student, ChangeKind::Mastery);
+        }
+        let total = due.len();
+        let list: Vec<Json> = due
+            .iter()
+            .take(limit as usize)
+            .map(|(c, r)| {
+                let id = c["id"].as_str().unwrap_or_default();
+                self.with_links(
+                    json!({
+                        "concept_id": id,
+                        "name": c["name"],
+                        "dependents": c["dependents"],
+                        "review_interval_days": r.review_interval_days,
+                        "due_at": r.due_at,
+                    }),
+                    self.concept_links(student, id),
+                )
+            })
+            .collect();
+        Ok(self.with_links(
+            json!({
+                "due": list,
+                "total": total,
+                "newly_due": self.transitions_json(student, &newly_due),
+                "note": "a due concept goes back to mastered after a correct Keystone-graded answer; a wrong one slips it",
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    // progress ----------------------------------------------------------------------------------
+
+    pub async fn progress(&self, student: &str, _input: ProgressInput) -> ToolResult {
+        let now = self.now()?;
+        let (concepts, answers, questions, pending) = self
+            .with_store(student, move |conn| {
+                let concepts = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+                let answers = rows::rows(&queries::LIST_ANSWERS.run(conn, Default::default())?);
+                let questions = queries::LIST_QUESTIONS
+                    .run(conn, Default::default())?
+                    .rows
+                    .len();
+                let pending = mastery::list_due_for_review(conn, &now)?.len();
+                Ok((concepts, answers, questions, pending))
+            })
+            .await?;
+        let mut by_status: BTreeMap<&str, usize> = [
+            Status::NotStarted,
+            Status::Seen,
+            Status::Practising,
+            Status::Mastered,
+            Status::Due,
+            Status::Slipped,
+        ]
+        .iter()
+        .map(|s| (s.as_str(), 0))
+        .collect();
+        for c in &concepts {
+            if let Some(n) = c["status"].as_str().and_then(|s| by_status.get_mut(s)) {
+                *n += 1;
+            }
+        }
+        let keystone: Vec<&Json> = answers
+            .iter()
+            .filter(|a| a["grader"] == json!("keystone"))
+            .collect();
+        let model: Vec<&Json> = answers
+            .iter()
+            .filter(|a| a["grader"] == json!("model"))
+            .collect();
+        let count = |list: &[&Json], v: Json| list.iter().filter(|a| a["correct"] == v).count();
+        let out = json!({
+            "concepts": {
+                "total": concepts.len(),
+                "by_status": by_status,
+            },
+            "questions": questions,
+            "answers": {
+                "total": answers.len(),
+                "keystone_graded": {
+                    "total": keystone.len(),
+                    "correct": count(&keystone, json!(true)),
+                    "wrong": count(&keystone, json!(false)),
+                },
+                "model_graded": {
+                    "total": model.len(),
+                    "correct": count(&model, json!(true)),
+                    "wrong": count(&model, json!(false)),
+                    "ungraded": count(&model, Json::Null),
+                },
+                "first_at": answers.last().map(|a| a["answered_at"].clone()),
+                "last_at": answers.first().map(|a| a["answered_at"].clone()),
+            },
+            "review": {
+                "due": by_status.get(Status::Due.as_str()).copied().unwrap_or(0),
+                "becoming_due": pending,
+            },
+            "note": "only Keystone-graded answers (mcq, numeric, short_exact) count toward mastery",
+        });
+        Ok(self.with_links(out, self.student_links(student)))
+    }
+
+    fn transitions_json(&self, student: &str, list: &[(String, Transition)]) -> Vec<Json> {
+        list.iter()
+            .map(|(concept, t)| {
+                self.with_links(
+                    json!({
+                        "concept_id": concept,
+                        "from": t.from.as_str(),
+                        "to": t.to.as_str(),
+                        "at": t.at,
+                        "reason": t.reason,
+                    }),
+                    self.concept_links(student, concept),
+                )
+            })
+            .collect()
+    }
+}
+
+// JSON views --------------------------------------------------------------------------------------
+
+/// The key of an answered question (only ever shown by `submit_answer`, after the commit).
+fn key_json(key: &Key) -> Json {
+    match key {
+        Key::Mcq { choice } => json!({ "kind": "mcq", "correct_choice": choice }),
+        Key::Numeric { value, tolerance } => {
+            json!({ "kind": "numeric", "value": value, "tolerance": tolerance })
+        }
+        Key::ShortExact {
+            accepted,
+            case_sensitive,
+        } => {
+            json!({ "kind": "short_exact", "accepted": accepted, "case_sensitive": case_sensitive })
+        }
+        Key::FreeText { rubric } => json!({ "kind": "free_text", "rubric": rubric }),
+    }
+}
+
+fn evaluation_json(e: &Evaluation) -> Json {
+    let r = &e.report;
+    json!({
+        "status": r.status.as_str(),
+        "changed": e.transition.is_some(),
+        "transition": e.transition.as_ref().map(|t| json!({
+            "from": t.from.as_str(),
+            "to": t.to.as_str(),
+            "at": t.at,
+            "reason": t.reason,
+            "evidence": t.evidence,
+            "cooldown_until": t.cooldown_until,
+        })),
+        "score": r.score,
+        "distinct_questions": r.distinct_questions,
+        "distinct_days": r.distinct_days,
+        "slips": r.slips,
+        "spread_met": r.spread_met,
+        "gates_met": r.gates_met,
+        "in_cooldown": r.in_cooldown,
+        "cooldown_until": r.cooldown_until,
+        "review_interval_days": r.review_interval_days,
+        "due_at": r.due_at,
+    })
+}
+
+// Validation --------------------------------------------------------------------------------------
+
+/// Concept and material ids follow the question/answer id rule ([`grade::check_id`]).
+fn check_id(what: &'static str, id: &str) -> Result<(), ToolError> {
+    Ok(grade::check_id(what, id)?)
+}
+
+fn check_text(field: &str, v: &str, min: usize, max: usize) -> Result<(), ToolError> {
+    let n = v.chars().count();
+    if n > max {
+        return Err(ToolError::too_large(format!(
+            "`{field}` is {n} characters; at most {max} are allowed"
+        )));
+    }
+    if n < min || (min > 0 && v.trim().is_empty()) {
+        return Err(ToolError::invalid(format!("`{field}` must not be empty")));
+    }
+    Ok(())
+}
+
+fn check_count(field: &str, n: usize, min: usize, max: usize) -> Result<(), ToolError> {
+    if n > max {
+        return Err(ToolError::too_large(format!(
+            "`{field}` has {n} entries; at most {max} are allowed"
+        )));
+    }
+    if n < min {
+        return Err(ToolError::invalid(format!(
+            "`{field}` needs at least {min} entries"
+        )));
+    }
+    Ok(())
+}
+
+fn check_range(field: &str, v: u32, min: u32, max: u32) -> Result<(), ToolError> {
+    if !(min..=max).contains(&v) {
+        return Err(ToolError::invalid(format!(
+            "`{field}` must be {min} to {max}, not {v}"
+        )));
+    }
+    Ok(())
+}
+
+/// [`mastery::apply_due_reviews`] with server-made change ids, each paired with its concept id
+/// (a `Transition`'s own `id` is the MasteryChange id).
+fn apply_due(
+    conn: &mut relate::Connection,
+    now: &str,
+    ids: &Ids,
+) -> crate::Result<Vec<(String, Transition)>> {
+    let mut concept_of = std::collections::HashMap::new();
+    let list = mastery::apply_due_reviews(conn, now, |concept| {
+        let id = ids.next("mc");
+        concept_of.insert(id.clone(), concept.to_string());
+        id
+    })?;
+    Ok(list
+        .into_iter()
+        .map(|t| (concept_of.get(&t.id).cloned().unwrap_or_default(), t))
+        .collect())
+}
