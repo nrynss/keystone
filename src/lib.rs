@@ -11,6 +11,7 @@ pub mod graph_walk;
 pub mod mastery;
 pub mod queries;
 pub mod schema;
+pub mod simulate;
 pub mod store;
 pub mod study;
 pub mod time;

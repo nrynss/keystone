@@ -577,3 +577,27 @@ before changing anything, if the store's version is not exactly this build's: a 
 mean things this build does not know, and there is no migration for an older one. `schema::open_read_only(path)`
 opens a store without applying anything (for the dashboard) and returns its Meta, with the same
 version check.
+
+## Simulation
+
+`keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]` (`src/simulate.rs`) writes a
+fresh `.rl` holding a seeded, simulated study history and prints a summary. It refuses to
+overwrite an existing path. It is used to tune the ladder numbers and to build the sample guide.
+
+- **Only public APIs.** The built-in curriculum (13 algebra concepts, six levels deep, mcq,
+  numeric, short-exact and free-text questions) goes in through `graph::add_concepts` and
+  `grade::create_question`; every answer through `mastery::submit_and_evaluate`; due reviews
+  through `mastery::apply_due_reviews`; the student picks concepts from `study::next_to_study`.
+- **Simulated time, one seed.** Event time starts at `2026-09-07T00:00:00Z` and is never read
+  from the clock. A SplitMix64 PRNG seeded by `--seed` makes every choice; ids are counters
+  (`a00001`, `m00001`). No hash-map order reaches a write.
+- **The student.** Per concept a skill (rises with every answer) and a memory stability in days
+  (multiplied by 1.9 for practice after a gap of half a day or more, 1.02 inside a day).
+  P(right) = guess + (0.96 - guess) * skill * exp(-gap / stability), guess 0.25 for mcq, 0.02
+  otherwise. Days are skipped with probability 0.45, plus one holiday of 5 to 9 days. A free-text
+  explanation is sometimes written and graded; it never counts.
+- **Same seed, same store.** `simulate::canonical_dump` renders the store through the named read
+  queries (never keys); two runs with the same seed, days and timezone are byte-identical.
+  `Meta.created_at` (the wall-clock time the file was created) is not in the dump.
+- **Default run** (seed 27, 56 days) has all six rungs occupied at the end, slips, due reviews
+  waiting and passed, and an at-risk warning; `tests/simulate.rs` asserts it.
