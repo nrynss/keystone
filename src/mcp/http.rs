@@ -27,21 +27,22 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
+use unicode_normalization::UnicodeNormalization;
+
+pub use sessions::BoundedSessions;
 
 use super::{StudyServer, Tools};
 use crate::dashboard::{host_allowed, is_loopback_host};
@@ -75,6 +76,9 @@ pub struct StudentRoute {
 /// (`store::validate_student_id`: 1 to 64 of `a-z 0-9 - _`, starting with a letter or digit, not
 /// a Windows device name). Deterministic:
 ///
+/// 0. The identity is NFC-normalised first, so the same visible name typed on systems that
+///    compose it differently (macOS file names are NFD) is one student. Case is kept: `Ann` and
+///    `ann` are two students.
 /// 1. The identity must be 1 to [`MAX_IDENTITY`] characters with no control character
 ///    (`Err` otherwise, naming why).
 /// 2. Its *slug*: ASCII letters lowercased, digits, `-` and `_` kept, every run of other
@@ -89,6 +93,8 @@ pub struct StudentRoute {
 /// `-` and 16 hex digits and ids from step 4 always do, step 3 is the identity itself, and two
 /// step-4 ids are equal only if their hashes are.
 pub fn store_id(identity: &str) -> Result<String, &'static str> {
+    let identity: String = identity.nfc().collect();
+    let identity = identity.as_str();
     let chars = identity.chars().count();
     if chars == 0 {
         return Err("empty");
@@ -148,8 +154,10 @@ fn looks_hashed(id: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
 }
 
-/// Checks a `?tz=` value: 1 to 64 bytes of `A-Z a-z 0-9 / _ + -`, a zone jiff knows (the store
-/// re-checks it against Relate's zone data when it is created).
+/// Checks a `?tz=` value: 1 to 64 bytes of `A-Z a-z 0-9 / _ + -`, and a zone a store can be
+/// created in (`schema::check_timezone`: exactly the check store creation makes, so exact case
+/// and Relate's zone set; `asia/kolkata`, `posixrules` and `Factory` are refused). Nothing
+/// touches the disk.
 pub fn check_timezone(tz: &str) -> Result<(), String> {
     if tz.is_empty() || tz.len() > MAX_TIMEZONE {
         return Err("`tz` must be 1 to 64 characters".into());
@@ -160,7 +168,47 @@ pub fn check_timezone(tz: &str) -> Result<(), String> {
     {
         return Err("`tz` must be an IANA zone name such as Asia/Kolkata".into());
     }
-    crate::time::check_timezone(tz).map_err(|_| format!("unknown time zone `{tz}`"))
+    crate::schema::check_timezone(tz).map_err(|_| {
+        format!("unknown time zone `{tz}` (IANA names are case-sensitive, e.g. Asia/Kolkata)")
+    })
+}
+
+/// The `tz` parameter of a raw query string. A literal `+` stays `+` (zone names such as
+/// `Etc/GMT+5` have one and none has a space); `%XX` is decoded. Any other parameter, a repeated
+/// `tz`, a bad escape or non-UTF-8 is an error.
+pub fn parse_query(query: Option<&str>) -> Result<Option<String>, &'static str> {
+    let mut tz = None;
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "tz" {
+            return Err("the only query parameter is `tz` (an IANA zone such as Asia/Kolkata)");
+        }
+        if tz.is_some() {
+            return Err("`tz` is given twice");
+        }
+        tz = Some(percent_decode(value).ok_or("`tz` is not valid percent-encoded UTF-8")?);
+    }
+    Ok(tz)
+}
+
+fn percent_decode(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 // The router --------------------------------------------------------------------------------------
@@ -168,7 +216,8 @@ pub fn check_timezone(tz: &str) -> Result<(), String> {
 /// Limits on `rmcp`'s sessions.
 #[derive(Debug, Clone, Copy)]
 pub struct HttpOptions {
-    /// Most live sessions; an `initialize` past it gets 503 `too_many_sessions`.
+    /// Most live sessions (at least 1); an `initialize` past it gets 503 `too_many_sessions`.
+    /// A hard cap ([`BoundedSessions`]).
     pub max_sessions: usize,
     /// A session with no traffic for this long is closed (the client then starts a new one).
     pub session_idle: Duration,
@@ -187,32 +236,33 @@ impl Default for HttpOptions {
 /// much higher).
 const RESPONSE_PERMITS: u32 = 1 << 16;
 
-type Mcp = StreamableHttpService<StudyServer, LocalSessionManager>;
+/// Largest POST body, as `rmcp`'s own default.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
+
+type Mcp = StreamableHttpService<StudyServer, BoundedSessions>;
 
 struct HttpState {
     service: Mcp,
-    sessions: Arc<LocalSessionManager>,
-    max_sessions: usize,
+    sessions: Arc<BoundedSessions>,
     port: u16,
     responses: Arc<Semaphore>,
     closing: AtomicBool,
+    cancel: CancellationToken,
 }
 
 /// The MCP HTTP endpoint over shared [`Tools`]. Cheap to clone.
 #[derive(Clone)]
 pub struct McpHttp {
     state: Arc<HttpState>,
-    cancel: CancellationToken,
 }
 
 impl McpHttp {
     /// The endpoint for a server listening on loopback port `port` (the `Origin` check needs
-    /// it).
+    /// it). Panics if `opts.max_sessions` is 0 (`serve::start` refuses it first).
     pub fn new(tools: Arc<Tools>, port: u16, opts: HttpOptions) -> Self {
+        assert!(opts.max_sessions > 0, "max_sessions must be at least 1");
         let cancel = CancellationToken::new();
-        let mut sessions = LocalSessionManager::default();
-        sessions.session_config.keep_alive = Some(opts.session_idle);
-        let sessions = Arc::new(sessions);
+        let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
         let config = StreamableHttpServerConfig::default()
             .with_cancellation_token(cancel.clone())
             .with_allowed_origins(own_origins(port));
@@ -225,12 +275,11 @@ impl McpHttp {
             state: Arc::new(HttpState {
                 service,
                 sessions,
-                max_sessions: opts.max_sessions.max(1),
                 port,
                 responses: Arc::new(Semaphore::new(RESPONSE_PERMITS as usize)),
                 closing: AtomicBool::new(false),
+                cancel,
             }),
-            cancel,
         }
     }
 
@@ -244,7 +293,7 @@ impl McpHttp {
 
     /// Live MCP sessions.
     pub async fn sessions(&self) -> usize {
-        self.state.sessions.sessions.read().await.len()
+        self.state.sessions.count()
     }
 
     /// Waits up to `timeout` for every POST response under way to be written (call after
@@ -259,7 +308,7 @@ impl McpHttp {
     /// Refuses new requests (503 `shutting_down`) and ends every session and its streams.
     pub fn close(&self) {
         self.state.closing.store(true, Ordering::SeqCst);
-        self.cancel.cancel();
+        self.state.cancel.cancel();
     }
 }
 
@@ -334,24 +383,14 @@ async fn guard(State(st): State<Arc<HttpState>>, req: Request, next: Next) -> Re
     res
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RouteQuery {
-    tz: Option<String>,
-}
-
 async fn handle(
     State(st): State<Arc<HttpState>>,
     identity: Result<Path<String>, PathRejection>,
-    query: Result<Query<RouteQuery>, QueryRejection>,
-    mut req: Request,
+    RawQuery(query): RawQuery,
+    req: Request,
 ) -> Response {
     if st.closing.load(Ordering::SeqCst) {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shutting_down",
-            "the server is shutting down",
-        );
+        return shutting_down();
     }
     let student = match identity
         .map_err(|_| "not valid UTF-8")
@@ -366,15 +405,9 @@ async fn handle(
             );
         }
     };
-    let timezone = match query {
-        Ok(Query(q)) => q.tz,
-        Err(_) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "bad_query",
-                "the only query parameter is `tz` (an IANA zone such as Asia/Kolkata)",
-            );
-        }
+    let timezone = match parse_query(query.as_deref()) {
+        Ok(tz) => tz,
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, "bad_query", why),
     };
     if let Some(tz) = &timezone
         && let Err(why) = check_timezone(tz)
@@ -382,30 +415,45 @@ async fn handle(
         return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
     }
     let post = req.method() == Method::POST;
-    if post
-        && !req.headers().contains_key("mcp-session-id")
-        && st.sessions.sessions.read().await.len() >= st.max_sessions
-    {
-        let mut res = refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_sessions",
-            "too many MCP sessions are open; retry later",
-        );
-        res.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
-        return res;
+    let opens_session = post && !req.headers().contains_key("mcp-session-id");
+    if opens_session && st.sessions.is_full() {
+        return too_many_sessions();
     }
+    // Read a POST's body first, racing shutdown, so a client that never finishes its upload holds
+    // no response permit and cannot delay shutdown.
+    let mut req = if post {
+        let (parts, body) = req.into_parts();
+        let declared = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+        if declared.is_some_and(|n| n > MAX_BODY) {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "the request body is over 4 MiB",
+            );
+        }
+        let bytes = tokio::select! {
+            read = axum::body::to_bytes(body, MAX_BODY) => match read {
+                Ok(bytes) => bytes,
+                Err(_) => return refuse(
+                    StatusCode::BAD_REQUEST,
+                    "bad_body",
+                    "the request body could not be read or is over 4 MiB",
+                ),
+            },
+            _ = st.cancel.cancelled() => return shutting_down(),
+        };
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        req
+    };
     // A POST's response carries its tool result: shutdown waits for it to be written.
     let permit = if post {
         match st.responses.clone().try_acquire_owned() {
             Ok(p) => Some(p),
-            Err(_) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "shutting_down",
-                    "the server is shutting down",
-                );
-            }
+            Err(_) => return shutting_down(),
         }
     } else {
         None
@@ -416,6 +464,11 @@ async fn handle(
         Ok(res) => res,
         Err(never) => match never {},
     };
+    // Lost the race for the last place (two `initialize`s passed the check above at once):
+    // `BoundedSessions` refused the session and `rmcp` answered 500.
+    if opens_session && res.status() == StatusCode::INTERNAL_SERVER_ERROR && st.sessions.is_full() {
+        return too_many_sessions();
+    }
     res.map(|body| {
         let body = Body::new(body);
         match permit {
@@ -426,6 +479,181 @@ async fn handle(
             None => body,
         }
     })
+}
+
+fn shutting_down() -> Response {
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "shutting_down",
+        "the server is shutting down",
+    )
+}
+
+fn too_many_sessions() -> Response {
+    let mut res = refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "too_many_sessions",
+        "too many MCP sessions are open; retry later",
+    );
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+    res
+}
+
+mod sessions {
+    //! `rmcp`'s in-memory session manager with a hard cap on live sessions.
+
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+    use rmcp::transport::streamable_http_server::session::local::{
+        LocalSessionManager, LocalSessionManagerError,
+    };
+    use rmcp::transport::streamable_http_server::session::{EventStore, ServerSseMessage};
+    use rmcp::transport::streamable_http_server::{SessionId, SessionManager};
+    use tokio_stream::Stream;
+
+    /// Why a session operation failed.
+    #[derive(Debug, thiserror::Error)]
+    pub enum SessionsError {
+        #[error("too many MCP sessions")]
+        Full,
+        #[error(transparent)]
+        Local(#[from] LocalSessionManagerError),
+    }
+
+    #[derive(Debug, Default)]
+    struct Slots {
+        /// Sessions being created right now.
+        reserved: usize,
+        /// Sessions created and not yet closed.
+        live: HashSet<SessionId>,
+    }
+
+    /// [`LocalSessionManager`] with at most `max` sessions. A place is reserved atomically
+    /// before a session is created and released when it closes: by `DELETE`, or when its worker
+    /// ends (idle expiry, a failed or missing `initialize`, shutdown), or when its creation fails
+    /// or is abandoned. `rmcp` calls [`SessionManager::close_session`] in every one of the
+    /// closing cases.
+    #[derive(Debug)]
+    pub struct BoundedSessions {
+        inner: LocalSessionManager,
+        max: usize,
+        slots: Mutex<Slots>,
+    }
+
+    /// Releases a reservation, also when the create future is dropped part-way.
+    struct Reservation<'a>(&'a Mutex<Slots>);
+
+    impl Drop for Reservation<'_> {
+        fn drop(&mut self) {
+            lock(self.0).reserved -= 1;
+        }
+    }
+
+    fn lock(m: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl BoundedSessions {
+        pub fn new(max: usize, idle: Duration) -> Self {
+            let mut inner = LocalSessionManager::default();
+            inner.session_config.keep_alive = Some(idle);
+            Self {
+                inner,
+                max,
+                slots: Mutex::default(),
+            }
+        }
+
+        /// Sessions live or being created.
+        pub fn count(&self) -> usize {
+            let s = lock(&self.slots);
+            s.reserved + s.live.len()
+        }
+
+        pub fn is_full(&self) -> bool {
+            self.count() >= self.max
+        }
+    }
+
+    impl SessionManager for BoundedSessions {
+        type Error = SessionsError;
+        type Transport = <LocalSessionManager as SessionManager>::Transport;
+
+        async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
+            let reservation = {
+                let mut s = lock(&self.slots);
+                if s.reserved + s.live.len() >= self.max {
+                    return Err(SessionsError::Full);
+                }
+                s.reserved += 1;
+                Reservation(&self.slots)
+            };
+            let (id, transport) = self.inner.create_session().await?;
+            lock(&self.slots).live.insert(id.clone());
+            drop(reservation);
+            Ok((id, transport))
+        }
+
+        async fn initialize_session(
+            &self,
+            id: &SessionId,
+            message: ClientJsonRpcMessage,
+        ) -> Result<ServerJsonRpcMessage, Self::Error> {
+            Ok(self.inner.initialize_session(id, message).await?)
+        }
+
+        async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+            Ok(self.inner.has_session(id).await?)
+        }
+
+        async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
+            let closed = self.inner.close_session(id).await;
+            lock(&self.slots).live.remove(id);
+            Ok(closed?)
+        }
+
+        async fn create_stream(
+            &self,
+            id: &SessionId,
+            message: ClientJsonRpcMessage,
+        ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
+        {
+            Ok(self.inner.create_stream(id, message).await?)
+        }
+
+        async fn accept_message(
+            &self,
+            id: &SessionId,
+            message: ClientJsonRpcMessage,
+        ) -> Result<(), Self::Error> {
+            Ok(self.inner.accept_message(id, message).await?)
+        }
+
+        async fn create_standalone_stream(
+            &self,
+            id: &SessionId,
+        ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
+        {
+            Ok(self.inner.create_standalone_stream(id).await?)
+        }
+
+        async fn resume(
+            &self,
+            id: &SessionId,
+            last_event_id: String,
+        ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
+        {
+            Ok(self.inner.resume(id, last_event_id).await?)
+        }
+
+        fn event_store(&self) -> Option<Arc<dyn EventStore>> {
+            self.inner.event_store()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -469,6 +697,82 @@ mod tests {
         let id = store_id(&long).unwrap();
         assert_eq!(id.len(), 64);
         assert_ne!(store_id(&"a".repeat(101)).unwrap(), id);
+    }
+
+    #[test]
+    fn many_distinct_identities_get_distinct_ids_and_nfc_nfd_agree() {
+        use std::collections::HashMap;
+        // Identities built to collide on their slugs: case, punctuation, accents, scripts,
+        // hash-shaped suffixes, reserved names, lengths around the cut.
+        let parts = [
+            "ann",
+            "Ann",
+            "ANN",
+            "a.nn",
+            "a nn",
+            "a-nn",
+            "a_nn",
+            "an-n",
+            "ånn",
+            "Zoë",
+            "日本",
+            "",
+            "con",
+            "-",
+            "_",
+            "x-0123456789abcdef",
+            "ann-0123456789abcdef",
+        ];
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut check = |identity: String| {
+            let Ok(id) = store_id(&identity) else { return };
+            assert!(validate_student_id(&id).is_ok(), "{identity:?} -> {id}");
+            let nfc: String = identity.nfc().collect();
+            if let Some(other) = seen.insert(id.clone(), nfc.clone()) {
+                assert_eq!(other, nfc, "{other:?} and {nfc:?} share {id}");
+            }
+        };
+        for a in parts {
+            for b in parts {
+                for sep in ["", "-", " ", ".", "@", "/"] {
+                    check(format!("{a}{sep}{b}"));
+                }
+            }
+        }
+        for n in 1..=130 {
+            check("a".repeat(n));
+            check(format!("{}!", "b".repeat(n)));
+        }
+        for i in 0..20_000 {
+            check(format!("student-{i}"));
+            check(format!("Student {i}"));
+        }
+        assert!(seen.len() > 40_000, "{}", seen.len());
+        // The same name composed (NFC) and decomposed (NFD) is one student.
+        let nfc = "Zo\u{e9}";
+        let nfd = "Zoe\u{301}";
+        assert_ne!(nfc, nfd);
+        assert_eq!(store_id(nfc).unwrap(), store_id(nfd).unwrap());
+    }
+
+    #[test]
+    fn the_query_keeps_a_literal_plus() {
+        assert_eq!(parse_query(None), Ok(None));
+        assert_eq!(parse_query(Some("")), Ok(None));
+        assert_eq!(
+            parse_query(Some("tz=Etc/GMT+5")),
+            Ok(Some("Etc/GMT+5".into()))
+        );
+        assert_eq!(
+            parse_query(Some("tz=Etc%2FGMT%2B5")),
+            Ok(Some("Etc/GMT+5".into()))
+        );
+        assert!(parse_query(Some("tz=a&tz=b")).is_err());
+        assert!(parse_query(Some("zone=UTC")).is_err());
+        assert!(parse_query(Some("tz=%G1")).is_err());
+        assert!(parse_query(Some("tz=%2")).is_err());
+        assert!(parse_query(Some("tz=%FF")).is_err());
+        assert!(check_timezone("Etc/GMT+5").is_ok());
     }
 
     #[test]

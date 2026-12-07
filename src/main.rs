@@ -183,11 +183,7 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
         )
         .into());
     }
-    if !addr.ip().is_loopback() {
-        return Err(
-            format!("{addr} is not a loopback address: the dashboard has no sign-in").into(),
-        );
-    }
+    dashboard::check_listen_addr(addr)?;
     let manager = Arc::new(StoreManager::new(&data, capacity, StoreConfig::default())?);
     let feed = ChangeFeed::new();
     let listener = tokio::net::TcpListener::bind(addr).await?;

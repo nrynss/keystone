@@ -286,6 +286,26 @@ async fn guard(req: Request, next: Next) -> Response {
     res
 }
 
+/// Checks an address to listen on: only `127.0.0.1` or `::1`. There is no sign-in, so nothing
+/// but loopback, and the `Host` allowlist ([`host_allowed`]) accepts only `localhost`,
+/// `127.0.0.1` and `[::1]`, so another loopback address such as `127.0.0.2` would refuse every
+/// request.
+pub fn check_listen_addr(addr: std::net::SocketAddr) -> std::result::Result<(), String> {
+    let ip = addr.ip();
+    if ip == std::net::Ipv4Addr::LOCALHOST || ip == std::net::Ipv6Addr::LOCALHOST {
+        return Ok(());
+    }
+    if ip.is_loopback() {
+        return Err(format!(
+            "{addr}: listen on 127.0.0.1 or [::1]; requests to other loopback addresses fail the \
+             Host check (localhost, 127.0.0.1 and [::1] only)"
+        ));
+    }
+    Err(format!(
+        "{addr} is not a loopback address: the MCP endpoint and the dashboard have no sign-in"
+    ))
+}
+
 /// The host allowlist (DNS rebinding): exactly one `Host` header (or, with none, the request
 /// target's authority) naming a loopback host ([`is_loopback_host`]). Shared with the MCP HTTP
 /// transport.

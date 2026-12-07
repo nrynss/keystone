@@ -27,7 +27,12 @@ mismatch). An existing store keeps its own timezone and embedding contract.
 
 `StoreManager::store_in_zone(id, Some(tz))` is `store` with the manager's config but the IANA zone
 `tz` for a store it creates (checked first: `Error::BadTimezone`, nothing created). The HTTP
-transport uses it so a new student's store gets the zone from their URL.
+transport uses it so a new student's store gets the zone from their URL. `schema::check_timezone`
+is the same check creation makes (jiff and Relate, exact case), run on a `:memory:` database.
+
+Creation is all or nothing: if `schema::open` fails on a path that did not exist before (a zone
+Relate refuses, say), the manager removes the file it began (and anything named after it) while
+it still holds the slot lock, so no half-made store is left for a later open to complete.
 
 Read-only callers (such as the dashboard) use `StoreManager::existing_store` instead of `store`:
 it returns `Ok(None)` without creating a file or evicting cached stores when no regular `.rl`

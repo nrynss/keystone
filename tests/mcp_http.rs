@@ -379,7 +379,13 @@ async fn a_bad_student_id_zone_or_query_is_refused_before_anything_is_created() 
         ("/students/ann/mcp?tz=Mars/Olympus_Mons", "bad_timezone"),
         ("/students/ann/mcp?tz=", "bad_timezone"),
         ("/students/ann/mcp?tz=Asia/Kolkata%0A", "bad_timezone"),
+        // jiff knows these (any case, its own aliases); Relate, and so store creation, does not.
+        ("/students/kol/mcp?tz=asia/kolkata", "bad_timezone"),
+        ("/students/kol/mcp?tz=posixrules", "bad_timezone"),
+        ("/students/kol/mcp?tz=Factory", "bad_timezone"),
         ("/students/ann/mcp?timezone=UTC", "bad_query"),
+        ("/students/ann/mcp?tz=UTC&tz=UTC", "bad_query"),
+        ("/students/ann/mcp?tz=%ZZ", "bad_query"),
     ] {
         let (status, text) = raw(port, "POST", path, &[], INIT).await;
         assert_eq!(status, 400, "{path}: {text}");
@@ -397,7 +403,67 @@ async fn a_bad_student_id_zone_or_query_is_refused_before_anything_is_created() 
     let (status, text) = raw(port, "POST", "/students/ann/mcp?tz=Asia/Kolkata", &[], INIT).await;
     assert_eq!(status, 200, "{text}");
     assert!(rl_files(dir.path()).is_empty());
+    // The dashboard lists nobody: no half-made store for it to complete in another zone.
+    let (status, text) = raw(port, "GET", "/api/students", &[], "").await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains(r#"{"students":[]}"#), "{text}");
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_literal_plus_in_the_zone_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let raw_plus = connect(&format!("{}?tz=Etc/GMT+5", server.mcp_url("ann"))).await;
+    ok(raw_plus.peer(), "progress", json!({})).await;
+    let encoded = connect(&format!("{}?tz=Etc/GMT%2B3", server.mcp_url("bob"))).await;
+    ok(encoded.peer(), "progress", json!({})).await;
+    raw_plus.cancel().await.unwrap();
+    encoded.cancel().await.unwrap();
+    server.shutdown().await.unwrap();
+    assert_eq!(read_store(&dir.path().join("ann.rl")).0, "Etc/GMT+5");
+    assert_eq!(read_store(&dir.path().join("bob.rl")).0, "Etc/GMT+3");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_calls_racing_with_different_zones_make_one_store_in_one_of_them() {
+    for round in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path()).await;
+        let zones = [
+            "Asia/Tokyo",
+            "Europe/Paris",
+            "America/Chicago",
+            "Asia/Kolkata",
+        ];
+        let mut clients = Vec::new();
+        for z in zones {
+            clients.push(connect(&format!("{}?tz={z}", server.mcp_url("ann"))).await);
+        }
+        let calls: Vec<_> = clients
+            .iter()
+            .map(|c| {
+                let peer = c.peer().clone();
+                tokio::spawn(async move {
+                    ok(&peer, "add_material", json!({"id": "m", "title": "M"})).await
+                })
+            })
+            .collect();
+        for c in calls {
+            c.await.unwrap();
+        }
+        for c in clients {
+            c.cancel().await.unwrap();
+        }
+        server.shutdown().await.unwrap();
+        assert_eq!(
+            rl_files(dir.path()),
+            vec!["ann.rl".to_string()],
+            "round {round}"
+        );
+        let (tz, _, _) = read_store(&dir.path().join("ann.rl"));
+        assert!(zones.contains(&tz.as_str()), "round {round}: {tz}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -505,7 +571,130 @@ async fn sessions_are_bounded() {
     server.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_session_cap_holds_under_concurrent_initializes_and_idle_sessions_expire() {
+    const MAX: usize = 10;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with(dir.path(), |c| {
+        c.http = HttpOptions {
+            max_sessions: MAX,
+            session_idle: Duration::from_millis(800),
+        }
+    })
+    .await;
+    let port = server.addr().port();
+    let tasks: Vec<_> = (0..120)
+        .map(|i| {
+            tokio::spawn(async move {
+                raw(port, "POST", &format!("/students/s{i}/mcp"), &[], INIT).await
+            })
+        })
+        .collect();
+    let (mut opened, mut refused) = (0, 0);
+    for t in tasks {
+        let (status, text) = t.await.unwrap();
+        match status {
+            200 => opened += 1,
+            503 => {
+                assert_eq!(code(&text), "too_many_sessions");
+                refused += 1;
+            }
+            other => panic!("{other}: {text}"),
+        }
+    }
+    assert!(
+        opened <= MAX,
+        "{opened} sessions opened past a cap of {MAX}"
+    );
+    assert_eq!(opened + refused, 120);
+    assert!(server.mcp().sessions().await <= MAX);
+    // Idle sessions expire and give their places back.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while server.mcp().sessions().await > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("idle sessions were not released");
+    let (status, text) = raw(port, "POST", "/students/late/mcp", &[], INIT).await;
+    assert_eq!(status, 200, "{text}");
+    server.shutdown().await.unwrap();
+}
+
 // Shutdown ----------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_event_stream_or_a_stuck_upload_does_not_delay_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let port = server.addr().port();
+    // A session with its standalone GET event stream open.
+    let (status, text) = raw(port, "POST", "/students/ann/mcp", &[], INIT).await;
+    assert_eq!(status, 200, "{text}");
+    let session = header(&text, "mcp-session-id").unwrap().to_string();
+    let (status, _) = raw(
+        port,
+        "POST",
+        "/students/ann/mcp",
+        &[("Mcp-Session-Id", session.as_str())],
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    assert_eq!(status, 202);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /students/ann/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Accept: text/event-stream\r\nMcp-Session-Id: {session}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&head[..n])
+    );
+    // A POST that promises 1000 bytes and sends 10.
+    let mut stuck = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stuck
+        .write_all(
+            format!(
+                "POST /students/bob/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+                 Content-Length: 1000\r\n\r\n{{\"jsonrpc\""
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), server.shutdown())
+        .await
+        .expect("shutdown hung")
+        .unwrap();
+    let took = began.elapsed();
+    eprintln!("shutdown with an open GET stream and a stuck POST took {took:?}");
+    assert!(took < Duration::from_secs(3), "shutdown took {took:?}");
+    // Both connections were ended by the server.
+    for tcp in [&mut stream, &mut stuck] {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut rest))
+            .await
+            .expect("a connection stayed open after shutdown")
+            .unwrap();
+    }
+    assert!(rl_files(dir.path()).is_empty());
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_lets_calls_in_flight_finish_and_their_answers_persist() {
@@ -715,7 +904,44 @@ fn the_binary_refuses_a_non_loopback_address_and_conflicting_flags() {
             &["--http", "--timezone", "Mars/Base", "--addr", "127.0.0.1:0"][..],
             "unknown time zone",
         ),
+        (
+            &[
+                "--http",
+                "--timezone",
+                "asia/kolkata",
+                "--addr",
+                "127.0.0.1:0",
+            ][..],
+            "unknown time zone",
+        ),
+        (
+            &[
+                "--http",
+                "--timezone",
+                "posixrules",
+                "--addr",
+                "127.0.0.1:0",
+            ][..],
+            "unknown time zone",
+        ),
         (&["--timezone", "UTC"][..], "for --http only"),
+        (
+            &["--http", "--max-sessions", "0", "--addr", "127.0.0.1:0"][..],
+            "--max-sessions must be at least 1",
+        ),
+        // Loopback, but not a name the Host allowlist accepts: every request would be refused.
+        (
+            &["--http", "--addr", "127.0.0.2:0"][..],
+            "listen on 127.0.0.1 or [::1]",
+        ),
+        (
+            &["--addr", "127.0.0.2:0"][..],
+            "listen on 127.0.0.1 or [::1]",
+        ),
+        (
+            &["--stdio", "--student", "ann", "--addr", "127.0.0.2:0"][..],
+            "listen on 127.0.0.1 or [::1]",
+        ),
     ] {
         let out = run(args);
         assert!(!out.status.success(), "{args:?}");

@@ -86,12 +86,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub async fn run(cfg: StdioConfig) -> Result<(), BoxError> {
     let mut stop = install_stop();
     store::validate_student_id(&cfg.student)?;
-    if let Some(addr) = cfg.dashboard
-        && !addr.ip().is_loopback()
-    {
-        return Err(
-            format!("{addr} is not a loopback address: the dashboard has no sign-in").into(),
-        );
+    if let Some(addr) = cfg.dashboard {
+        dashboard::check_listen_addr(addr)?;
     }
     let config = StoreConfig {
         embedding: cfg.embedder.contract(),

@@ -154,13 +154,24 @@ than a header because a Claude Desktop custom connector is configured with a URL
 set headers; a path also keeps the student visible in every client config and log line. Each
 session is pinned to the student of its first tool call: the same `Mcp-Session-Id` sent to
 another student's URL gets an `invalid_input` tool error (`this MCP session belongs to another
-student`), and nothing is created for that student.
+student`), and nothing is created for that student. The pin is set before the call runs, so a
+first call that fails (a bad argument, say) still pins the session to its student.
+
+**Every new student URL creates a store.** There is no sign-in: the first tool call through
+`/students/{anything}/mcp` creates that student's `.rl` file (about 40 KB empty; a probe of 2,500
+students wrote 107 MB). This is why the server is loopback-only; anything that exposes it must
+authenticate and decide who may create students.
 
 ### Identity to store id
 
 `{student}` is a percent-decoded identity, mapped deterministically to a store id
 (`mcp::http::store_id`):
 
+0. The identity is NFC-normalised first. A name with an accent can arrive composed (`Zoë` as
+   U+00EB) or decomposed (`e` plus U+0308, as macOS file names and some keyboards produce); they
+   look the same to the student, so they are one student. Nothing else is folded: identities are
+   **case-sensitive** (`Ann` and `ann` are two students, see step 4), and compatibility forms
+   (NFKC: full-width letters, ligatures) are not merged, since those are visibly different.
 1. The identity must be 1 to 128 characters with no control character, else HTTP 400
    `bad_student_id` (so is a segment that is not UTF-8).
 2. Its slug: ASCII letters lowercased; digits, `-`, `_` kept; each run of other characters one
@@ -171,7 +182,7 @@ student`), and nothing is created for that student.
    identity itself: `ann` is `ann.rl`, the same file `--stdio --student ann` uses.
 4. Otherwise (the slug changed it, or it is invalid, reserved or hash-shaped) the id is the slug
    cut to 47 characters, `-`, and the first 16 hex digits (64 bits) of the SHA-256 of the
-   identity: `Bob Smith` is `bob-smith-<hash>`, `Ann` is `ann-<hash>` (not `ann`), `con` is
+   (NFC) identity: `Bob Smith` is `bob-smith-<hash>`, `Ann` is `ann-<hash>` (not `ann`), `con` is
    `con-<hash>`, `日本` is `h-<hash>`.
 
 The raw identity never names a file unless it already is a safe id. Distinct identities never
@@ -185,18 +196,35 @@ through `--stdio`.)
 `StoreManager` creates stores with one `StoreConfig`; a store created through
 `StoreManager::store_in_zone` gets the zone it is given instead. Over HTTP the zone comes from the
 `tz` query parameter (a URL is all a connector takes), else the server's `--timezone` (default
-`UTC`, checked at startup). `tz` must be 1 to 64 characters of `A-Z a-z 0-9 / _ + -` and a zone
-jiff knows, else HTTP 400 `bad_timezone`; any other query parameter is 400 `bad_query`. Relate
-re-checks the zone when the store is created (`invalid_input` if it does not know it). The zone
-only matters **when it creates the store** (first contact): an existing store keeps its own zone,
-and a later URL naming another zone changes nothing. Nothing is created by the handshake; the
-first tool call creates the store.
+`UTC`). Both are checked with `schema::check_timezone`, **exactly the check store creation
+makes**: jiff must know the zone and so must Relate (its `datetime({timezone})`, run on a
+process-wide `:memory:` database, so nothing touches the disk). That means the exact case and
+Relate's zone set: `Asia/Kolkata` is fine, `asia/kolkata`, `posixrules` and `Factory` (which jiff
+alone accepts) are refused. A bad `tz` is HTTP 400 `bad_timezone` before anything is created; a
+bad `--timezone` stops startup.
+
+`tz` must be 1 to 64 characters of `A-Z a-z 0-9 / _ + -`. The query is parsed by hand: a literal
+`+` stays a plus (`?tz=Etc/GMT+5` works, as does `%2B`; no zone name has a space), `%XX` is
+decoded, and any other parameter, a repeated `tz` or a bad escape is 400 `bad_query`.
+
+The zone only matters **when it creates the store** (first contact): an existing store keeps its
+own zone, and a later URL naming another zone changes nothing. When several sessions' first calls
+race with different zones, one of them creates the store and its zone is the one stored (a test
+races four). Nothing is created by the handshake; the first tool call creates the store.
+
+**Creation is all or nothing.** If creating a store fails part-way (`schema::open` refuses
+something after Relate has begun the file), `StoreManager` removes the file (and anything named
+after it) before releasing the slot, so no half-made store is left for the dashboard or a later
+call to finish with other settings.
 
 ### Security
 
-* **Loopback only.** `--addr` must be a loopback address; anything else is refused at startup
-  (there is no sign-in and no flag to override it). Expose it to another machine only behind
-  something that authenticates; that is not part of T3.2.
+* **Loopback only.** `--addr` must be `127.0.0.1` or `[::1]` (any port); anything else is refused
+  at startup, with no flag to override it, as there is no sign-in. Other loopback addresses such
+  as `127.0.0.2` are refused too, because the `Host` allowlist below would then refuse every
+  request (the same check, `dashboard::check_listen_addr`, applies to `keystone serve` and to the
+  dashboard under `--stdio`). Expose it to another machine only behind something that
+  authenticates; that is not part of T3.2.
 * **`Host`**: the dashboard's allowlist (`dashboard::host_allowed`): exactly one `Host` naming
   `localhost`, `127.0.0.1` or `[::1]` with an optional valid port, else 403 `forbidden_host`
   (DNS rebinding).
@@ -212,12 +240,19 @@ first tool call creates the store.
 
 ### Sessions
 
-`rmcp`'s in-memory session manager, bounded two ways: at most `--max-sessions` (default 1024) live
-sessions, a new one past that gets 503 `too_many_sessions` with `Retry-After: 30` (stateless
-requests from 2026-07-28 clients, which carry no session, are refused too while it is full); and a
-session with no traffic for 30 minutes is closed (`rmcp`'s keep-alive; the client then starts a
-new one, as the spec requires on a 404). A client's `DELETE` ends its session at once. Sessions
-that never send `initialize` are dropped after 60 s (`rmcp`).
+`rmcp`'s in-memory session manager wrapped in `mcp::http::BoundedSessions`:
+
+* **A hard cap.** At most `--max-sessions` (default 1024, at least 1; `0` is refused) sessions. A
+  place is reserved atomically before `rmcp` creates a session and released when the session
+  closes: by the client's `DELETE`, or when its worker ends (idle expiry, a failed handshake,
+  shutdown), or when creating it fails. A new session past the cap gets 503 `too_many_sessions`
+  with `Retry-After: 30` (a test fires 120 `initialize`s at once against a cap of 10).
+* **Idle expiry.** A session with no traffic for 30 minutes is closed (`rmcp`'s keep-alive); the
+  client starts a new one, as the spec requires on a 404.
+* Only `initialize` creates a session. The stateless path that 2026-07-28 clients use (no
+  `initialize`, no `Mcp-Session-Id`) holds no session and is **not counted** against the cap;
+  while the cap is full those requests are refused with 503 too, because they cannot be told from
+  an `initialize` before the body is read. Each such request lives only as long as its call.
 
 ### Shutdown
 
@@ -227,6 +262,12 @@ written (so those results reach their clients), ends every MCP session and the d
 streams, stops the HTTP server, stops the background sync, and `StoreManager::shutdown`
 checkpoints every open store and releases its lock. Each stage waits at most 10 s. New HTTP
 requests during shutdown get 503 `shutting_down`.
+
+Only a POST whose body has been read counts as a response under way: the router reads the body
+(at most 4 MiB, else 413 `too_large`) before taking its place, and the read races shutdown, so a
+client that never finishes its upload gets 503 `shutting_down` at once and cannot hold shutdown
+up. Open GET event streams end when the sessions do. A test holds one of each open and shutdown
+takes well under 3 s.
 
 ### Client config
 
@@ -252,7 +293,8 @@ from the same machine. Where it is not, use the stdio config above (one student 
 ### HTTP errors
 
 Refusals before MCP are JSON `{"code", "error"}`: 400 `bad_student_id`, `bad_timezone`,
-`bad_query`; 403 `forbidden_host`, `forbidden_origin`; 503 `too_many_sessions`, `shutting_down`.
+`bad_query`, `bad_body`; 403 `forbidden_host`, `forbidden_origin`; 413 `too_large`; 503
+`too_many_sessions`, `shutting_down`.
 Everything after that is MCP, with the tool error codes below.
 
 ## Tools

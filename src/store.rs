@@ -83,6 +83,31 @@ pub fn validate_student_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes what a failed creation left at `path` (the `.rl` file and any sidecar named after it).
+fn discard_new_store(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let n = entry.file_name();
+        let Some(n) = n.to_str() else { continue };
+        if n == name || n.starts_with(&format!("{name}-")) || n.starts_with(&format!("{name}.")) {
+            let p = entry.path();
+            let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            if let Err(e) = removed {
+                tracing::warn!(path = %p.display(), error = %e, "could not remove a failed new store");
+            }
+        }
+    }
+}
+
 /// One open student store, shared by `Arc`. Dropping the last handle closes the database.
 pub struct Store {
     id: String,
@@ -232,7 +257,7 @@ impl StoreManager {
         let Some(tz) = timezone else {
             return self.store(student);
         };
-        crate::time::check_timezone(tz)?;
+        schema::check_timezone(tz)?;
         let config = StoreConfig {
             timezone: tz.to_string(),
             ..self.config.clone()
@@ -330,9 +355,17 @@ impl StoreManager {
             self.forget_if_idle(student, &slot); // do not leave an empty slot behind
             return Ok(None);
         }
+        let existed = std::fs::symlink_metadata(&path).is_ok();
         let (db, meta) = match schema::open(&path, config) {
             Ok(opened) => opened,
             Err(e) => {
+                // Creation is all or nothing: a store this call began (the file did not exist)
+                // and could not finish is removed, so no half-made store is left for a later
+                // open (the dashboard's, say) to complete with other settings. The `Database`
+                // was dropped inside `schema::open`, releasing the file; the slot lock is held.
+                if !existed {
+                    discard_new_store(&path);
+                }
                 drop(guard);
                 self.forget_if_idle(student, &slot); // do not leave an empty slot behind
                 return Err(e);

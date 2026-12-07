@@ -78,15 +78,18 @@ pub async fn run(cfg: HttpConfig) -> Result<(), BoxError> {
 
 /// Binds and starts serving; returns at once.
 pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
-    if !cfg.addr.ip().is_loopback() {
-        return Err(format!(
-            "{} is not a loopback address: the MCP endpoint and the dashboard have no sign-in",
-            cfg.addr
-        )
-        .into());
+    dashboard::check_listen_addr(cfg.addr)?;
+    if cfg.http.max_sessions == 0 {
+        return Err("--max-sessions must be at least 1".into());
     }
-    crate::time::check_timezone(&cfg.timezone)
-        .map_err(|_| format!("unknown time zone `{}`", cfg.timezone))?;
+    // The exact check store creation makes, so a zone that would fail every new store is
+    // refused here rather than on each student's first call.
+    crate::schema::check_timezone(&cfg.timezone).map_err(|_| {
+        format!(
+            "unknown time zone `{}` (IANA names are case-sensitive, e.g. Asia/Kolkata)",
+            cfg.timezone
+        )
+    })?;
     let config = StoreConfig {
         embedding: cfg.embedder.contract(),
         timezone: cfg.timezone.clone(),
