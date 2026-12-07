@@ -70,6 +70,8 @@ auth_queries! {
     AUTH_CLIENT_CREATE => "auth_client_create",
     AUTH_CLIENT_UPSERT => "auth_client_upsert",
     AUTH_CLIENT_READ => "auth_client_read",
+    AUTH_CLIENT_UNUSED_LIST => "auth_client_unused_list",
+    AUTH_CLIENT_DELETE_UNUSED => "auth_client_delete_unused",
     AUTH_CODE_CREATE => "auth_code_create",
     AUTH_CODE_READ => "auth_code_read",
     AUTH_CODE_CONSUME => "auth_code_consume",
@@ -79,6 +81,7 @@ auth_queries! {
     AUTH_ACCESS_READ => "auth_access_read",
     AUTH_REFRESH_READ => "auth_refresh_read",
     AUTH_REFRESH_CONSUME => "auth_refresh_consume",
+    AUTH_REFRESH_GRACE => "auth_refresh_grace",
     AUTH_GRANT_REVOKE_TOKENS => "auth_grant_revoke_tokens",
     AUTH_GRANT_DELETE => "auth_grant_delete",
     AUTH_TOKEN_GRANT => "auth_token_grant",
@@ -111,8 +114,8 @@ pub const AUTH_SCHEMA_VERSION: i64 = 1;
 /// Codes stay this long past their expiry, so a late second redemption is still seen as reuse.
 const CODE_KEEP_S: i64 = 3600;
 
-/// A registered client goes after this long if it holds no grant.
-const CLIENT_KEEP_S: i64 = 24 * 3600;
+/// How many times one rotated refresh token may rotate again inside its grace window.
+const MAX_GRACE: i64 = 3;
 
 /// Attempts for a write that hits a Relate conflict.
 const WRITE_ATTEMPTS: u32 = 5;
@@ -206,6 +209,8 @@ pub struct TokenTtl {
     pub refresh: i64,
     /// A family's absolute lifetime: no refresh token outlives it.
     pub grant: i64,
+    /// The refresh grace window ([`AuthStore::refresh`]); 0 turns it off.
+    pub grace: i64,
 }
 
 /// A refused code or refresh-token redemption (`invalid_grant`). The reason is for the log and
@@ -364,11 +369,22 @@ impl AuthStore {
         })
     }
 
-    /// Stores a client registered by DCR.
-    pub fn create_client(&self, client: &ClientInfo, now_s: i64) -> Result<()> {
+    /// Stores a client registered by DCR. At most `max_unused` registered clients hold no
+    /// grant: past that, the oldest of them are removed first. Returns how many were.
+    pub fn create_client(&self, client: &ClientInfo, now_s: i64, max_unused: usize) -> Result<i64> {
         self.write_plain(|conn| {
+            let unused = rows(&AUTH_CLIENT_UNUSED_LIST.run(conn, Params::new())?);
+            let mut evicted = 0;
+            if unused.len() >= max_unused.max(1) {
+                let extra = unused.len() + 1 - max_unused.max(1);
+                for row in unused.iter().take(extra) {
+                    let r =
+                        AUTH_CLIENT_DELETE_UNUSED.run(conn, p([("id", s(&text(row, "id")))]))?;
+                    evicted += first(&r).map_or(0, |row| num(&row, "deleted"));
+                }
+            }
             AUTH_CLIENT_CREATE.run(conn, client_params(client, now_s))?;
-            Ok(())
+            Ok(evicted)
         })
     }
 
@@ -504,7 +520,10 @@ impl AuthStore {
 
     /// Rotates a refresh token: in one transaction, consumes it and issues a new access and
     /// refresh token in the same family. Presenting a used refresh token revokes the family
-    /// (reuse means it was copied), as does nothing else short of revocation.
+    /// (reuse means it was copied), except inside its grace window: within `ttl.grace` seconds
+    /// of its rotation, by the same client, it rotates again (at most three times), so a lost
+    /// response or two refreshes at once do not sign the student out. Each such rotation starts
+    /// a branch of the same family; revoking the family ends them all.
     pub fn refresh(
         &self,
         refresh: &str,
@@ -524,22 +543,46 @@ impl AuthStore {
                     return Err(GrantError::Invalid("unknown refresh token"));
                 }
                 let grant = text(&row, "grant");
+                let live = num(&row, "expires_s") > now_s && num(&row, "grant_expires_s") > now_s;
+                let same_client = ct_eq(&text(&row, "client"), client);
                 if row["used"].as_bool() != Some(false) {
-                    revoke_grant(conn, &grant)?;
-                    return Ok(Err("refresh token reused; its token family is revoked"));
-                }
-                if num(&row, "expires_s") <= now_s || num(&row, "grant_expires_s") <= now_s {
-                    return Err(GrantError::Invalid("refresh token expired"));
-                }
-                if !ct_eq(&text(&row, "client"), client) {
-                    return Err(GrantError::Invalid(
-                        "the refresh token was issued to another client",
-                    ));
+                    // Zero rows from the guarded write (outside the window, or past the
+                    // count) is `NotApplied`: not graced.
+                    let graced = live
+                        && same_client
+                        && ttl.grace > 0
+                        && match AUTH_REFRESH_GRACE.run(
+                            conn,
+                            p([
+                                ("hash", s(&h)),
+                                ("cutoff_s", int(now_s - ttl.grace)),
+                                ("max_grace", int(MAX_GRACE)),
+                            ]),
+                        ) {
+                            Ok(rows) => first(&rows).is_some(),
+                            Err(Error::NotApplied { .. }) => false,
+                            Err(e) => return Err(e.into()),
+                        };
+                    if !graced {
+                        revoke_grant(conn, &grant)?;
+                        return Ok(Err("refresh token reused; its token family is revoked"));
+                    }
+                } else {
+                    if !live {
+                        return Err(GrantError::Invalid("refresh token expired"));
+                    }
+                    if !same_client {
+                        return Err(GrantError::Invalid(
+                            "the refresh token was issued to another client",
+                        ));
+                    }
                 }
                 if resource.is_some_and(|r| r != text(&row, "resource")) {
                     return Err(GrantError::Invalid("resource does not match the grant"));
                 }
-                AUTH_REFRESH_CONSUME.run(conn, p([("hash", s(&h)), ("now_s", int(now_s))]))?;
+                if row["used"].as_bool() == Some(false) {
+                    AUTH_REFRESH_CONSUME.run(conn, p([("hash", s(&h)), ("now_s", int(now_s))]))?;
+                }
                 let scope = text(&row, "scope");
                 let tokens = issue_tokens(
                     conn,
@@ -634,6 +677,14 @@ impl AuthStore {
         })
     }
 
+    /// Whether the session whose cookie hashes to `hash` is still live.
+    pub fn session_live_by_hash(&self, hash: &str, now_s: i64) -> Result<bool> {
+        self.read(|conn| {
+            let r = AUTH_SESSION_READ.run(conn, p([("hash", s(hash))]))?;
+            Ok(first(&r).is_some_and(|row| num(&row, "expires_s") > now_s))
+        })
+    }
+
     pub fn delete_session(&self, value: &str) -> Result<()> {
         let h = hash(value);
         self.write_plain(|conn| {
@@ -646,8 +697,8 @@ impl AuthStore {
 
     /// Removes what has expired: codes (an hour after expiry), access and refresh tokens, grants
     /// past their lifetime or with no refresh token left, sessions, and registered clients that
-    /// hold no grant a day after registration.
-    pub fn cleanup(&self, now_s: i64) -> Result<Cleaned> {
+    /// hold no grant `unused_client_s` after registration.
+    pub fn cleanup(&self, now_s: i64, unused_client_s: i64) -> Result<Cleaned> {
         self.write_plain(|conn| {
             let n = |conn: &mut Connection, q: &Query, params: Params| -> Result<i64> {
                 let r = q.run(conn, params)?;
@@ -673,7 +724,7 @@ impl AuthStore {
             c.clients = n(
                 conn,
                 &AUTH_CLEANUP_CLIENTS,
-                p([("cutoff_s", int(now_s - CLIENT_KEEP_S))]),
+                p([("cutoff_s", int(now_s - unused_client_s))]),
             )?;
             Ok(c)
         })

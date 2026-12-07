@@ -1532,7 +1532,7 @@ fn check_id(what: &'static str, id: &str) -> Result<(), ToolError> {
 
 /// Bidirectional embedding, override and isolate marks: they can make text display in another
 /// order than it is stored (a name that reads one way on the dashboard and another in the log).
-fn is_bidi_control(c: char) -> bool {
+pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 

@@ -8,6 +8,8 @@ axum = "0.8.9"
 base64 = "0.23.1"
 fastembed = { version = "7.8.0", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls", "fancy-regex"] }
 getrandom = "0.4.4"
+hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful", "service", "tokio"] }
 jiff = { version = "1.1.0", features = ["tzdb-bundle-always"] }
 mime_guess = "2.0.5"
 oauth2 = { version = "5.0.0", default-features = false }

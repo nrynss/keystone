@@ -116,10 +116,12 @@ impl StudyServer {
             .cloned()
             .ok_or_else(|| ToolError::invalid("no student in the request URL"))?;
         if pinned.get_or_init(|| route.student.clone()) != &route.student {
-            return Err(ToolError::invalid(
+            return Err(ToolError::invalid(if route.public {
+                "this MCP session belongs to another account: start a new session"
+            } else {
                 "this MCP session belongs to another student: start a new session at this \
-                 student's URL",
-            ));
+                 student's URL"
+            }));
         }
         if route.timezone.is_some() {
             self.tools

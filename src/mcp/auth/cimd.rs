@@ -3,11 +3,15 @@
 //! (name, redirect URIs) Keystone fetches from that URL.
 //!
 //! Fetching a URL a stranger names is a server-side request forgery risk, so Keystone fetches
-//! only from the origins the operator trusts (`--cimd-origin`, none by default; then CIMD is not
-//! advertised and clients fall back to Dynamic Client Registration). Each fetch: `https` (plain
-//! `http` only for a configured loopback origin, for tests), no redirects, 5 s, at most 64 KiB,
-//! and the document's `client_id` must equal the URL exactly. Documents are cached in memory
-//! for their `max-age` (capped at an hour, 5 minutes without one).
+//! only under the URL prefixes the operator trusts (`--cimd-origin https://claude.ai/oauth/`:
+//! an origin and a path ending in `/`; none by default, and then CIMD is not advertised and
+//! clients fall back to Dynamic Client Registration). Each fetch: `https` (plain `http` only for
+//! a configured loopback prefix, for tests), no redirects, 5 s, at most 64 KiB, a JSON content
+//! type, and the document's `client_id` must equal the requested `client_id` exactly (the same
+//! spelling that is then stored: nothing is normalised). Documents are cached in memory for
+//! their `max-age` (at least a minute, at most an hour, 5 minutes without one); a failed fetch
+//! is remembered for 30 s; and only one fetch runs at a time (single flight), so a burst of
+//! authorization requests for one client costs one fetch.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -22,14 +26,18 @@ use super::store::ClientInfo;
 const MAX_DOCUMENT: usize = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TTL_S: i64 = 300;
+const MIN_TTL_S: i64 = 60;
 const MAX_TTL_S: i64 = 3600;
+/// How long a failed fetch is remembered.
+const FAILED_TTL_S: i64 = 30;
 /// Most cached documents (the origins are trusted, so this is a guard, not a limit).
 const MAX_CACHED: usize = 256;
 
-/// Checks a configured trusted origin (`https://claude.ai`): a bare `https` origin, or `http`
-/// with a loopback host.
-pub fn parse_origin(origin: &str) -> Result<Url, String> {
-    let url = Url::parse(origin).map_err(|e| format!("bad --cimd-origin `{origin}`: {e}"))?;
+/// Checks a configured trusted prefix (`https://claude.ai/oauth/`): `https` (or `http` with a
+/// loopback host), no query, fragment or user info, and a path ending in `/` (a bare origin is
+/// the prefix `/`).
+pub fn parse_prefix(prefix: &str) -> Result<Url, String> {
+    let url = Url::parse(prefix).map_err(|e| format!("bad --cimd-origin `{prefix}`: {e}"))?;
     let loopback = matches!(
         url.host(),
         Some(url::Host::Ipv4(a)) if a.is_loopback()
@@ -38,15 +46,15 @@ pub fn parse_origin(origin: &str) -> Result<Url, String> {
     let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
     if !scheme_ok
         || url.host().is_none()
-        || url.path() != "/"
-        || url.query().is_some()
+        || !url.path().ends_with('/')
+        || Url::query(&url).is_some()
         || url.fragment().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
     {
         return Err(format!(
-            "--cimd-origin `{origin}` must be an origin such as https://claude.ai (https, or http \
-             on a loopback host)"
+            "--cimd-origin `{prefix}` must be an https URL prefix ending in `/`, such as \
+             https://claude.ai/oauth/ (or http on a loopback host)"
         ));
     }
     Ok(url)
@@ -67,19 +75,21 @@ struct Document {
 }
 
 struct Cached {
-    client: ClientInfo,
+    client: Result<ClientInfo, String>,
     until_s: i64,
 }
 
 /// The fetcher and its cache.
 pub struct Cimd {
-    origins: Vec<Url>,
+    prefixes: Vec<Url>,
     http: reqwest::Client,
     cache: Mutex<HashMap<String, Cached>>,
+    /// One fetch at a time.
+    flight: tokio::sync::Mutex<()>,
 }
 
 impl Cimd {
-    pub fn new(origins: Vec<Url>) -> Result<Self, String> {
+    pub fn new(prefixes: Vec<Url>) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(FETCH_TIMEOUT)
@@ -87,36 +97,58 @@ impl Cimd {
             .build()
             .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
         Ok(Self {
-            origins,
+            prefixes,
             http,
             cache: Mutex::default(),
+            flight: tokio::sync::Mutex::new(()),
         })
     }
 
     /// Whether metadata documents are accepted at all (advertised in the AS metadata).
     pub fn enabled(&self) -> bool {
-        !self.origins.is_empty()
+        !self.prefixes.is_empty()
     }
 
-    /// The client a metadata-document `client_id` names, fetched (or cached). `Err` says why it
-    /// is refused, for the error page.
-    pub async fn client(&self, client_id: &str, now_s: i64) -> Result<ClientInfo, String> {
+    fn cached(&self, client_id: &str, now_s: i64) -> Option<Result<ClientInfo, String>> {
+        self.lock()
+            .get(client_id)
+            .filter(|c| c.until_s > now_s)
+            .map(|c| c.client.clone())
+    }
+
+    /// The client a metadata-document `client_id` names, fetched (or cached), and whether it was
+    /// fetched just now. `Err` says why it is refused, for the error page.
+    pub async fn client(&self, client_id: &str, now_s: i64) -> Result<(ClientInfo, bool), String> {
         let url = Url::parse(client_id).map_err(|_| "client_id is not a valid URL".to_string())?;
+        if url.as_str() != client_id {
+            return Err("a URL client_id must be written in its normal form".into());
+        }
         if url.path() == "/" || url.fragment().is_some() || !url.username().is_empty() {
             return Err("a URL client_id needs a path and no fragment or user info".into());
         }
-        if !self.origins.iter().any(|o| o.origin() == url.origin()) {
+        let trusted = self
+            .prefixes
+            .iter()
+            .any(|p| p.origin() == url.origin() && url.path().starts_with(p.path()));
+        if !trusted {
             return Err(format!(
-                "client metadata documents are accepted only from trusted origins; {} is not one",
+                "client metadata documents are accepted only under trusted URL prefixes; {} is \
+                 not under one",
                 url.origin().ascii_serialization()
             ));
         }
-        if let Some(c) = self.lock().get(client_id)
-            && c.until_s > now_s
-        {
-            return Ok(c.client.clone());
+        if let Some(c) = self.cached(client_id, now_s) {
+            return c.map(|c| (c, false));
         }
-        let (client, ttl) = self.fetch(&url).await?;
+        let _flight = self.flight.lock().await;
+        // Another request may have fetched it while this one waited.
+        if let Some(c) = self.cached(client_id, now_s) {
+            return c.map(|c| (c, false));
+        }
+        let (result, ttl) = match self.fetch(&url, client_id).await {
+            Ok((client, ttl)) => (Ok(client), ttl),
+            Err(e) => (Err(e), FAILED_TTL_S),
+        };
         let mut cache = self.lock();
         if cache.len() >= MAX_CACHED {
             cache.retain(|_, c| c.until_s > now_s);
@@ -127,11 +159,11 @@ impl Cimd {
         cache.insert(
             client_id.to_string(),
             Cached {
-                client: client.clone(),
+                client: result.clone(),
                 until_s: now_s + ttl,
             },
         );
-        Ok(client)
+        result.map(|c| (c, true))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
@@ -140,7 +172,7 @@ impl Cimd {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn fetch(&self, url: &Url) -> Result<(ClientInfo, i64), String> {
+    async fn fetch(&self, url: &Url, client_id: &str) -> Result<(ClientInfo, i64), String> {
         let fail = |e: String| format!("cannot fetch the client metadata document: {e}");
         let mut res = self
             .http
@@ -152,13 +184,23 @@ impl Cimd {
         if !res.status().is_success() {
             return Err(fail(format!("HTTP {}", res.status())));
         }
+        let json = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(|m| m.trim().to_ascii_lowercase())
+            .is_some_and(|m| m == "application/json" || m.ends_with("+json"));
+        if !json {
+            return Err(fail("its content type is not JSON".into()));
+        }
         let ttl = res
             .headers()
             .get(reqwest::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .and_then(max_age)
             .unwrap_or(DEFAULT_TTL_S)
-            .clamp(0, MAX_TTL_S);
+            .clamp(MIN_TTL_S, MAX_TTL_S);
         let mut body = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(|e| fail(e.to_string()))? {
             if body.len() + chunk.len() > MAX_DOCUMENT {
@@ -168,7 +210,7 @@ impl Cimd {
         }
         let doc: Document =
             serde_json::from_slice(&body).map_err(|e| fail(format!("not valid metadata: {e}")))?;
-        if doc.client_id != url.as_str() {
+        if doc.client_id != client_id {
             return Err("the metadata document's client_id does not match its URL".into());
         }
         if doc
@@ -209,12 +251,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origins_must_be_https_or_loopback() {
-        assert!(parse_origin("https://claude.ai").is_ok());
-        assert!(parse_origin("http://127.0.0.1:9000").is_ok());
-        assert!(parse_origin("http://claude.ai").is_err());
-        assert!(parse_origin("https://claude.ai/x").is_err());
-        assert!(parse_origin("claude.ai").is_err());
+    fn prefixes_must_be_https_or_loopback_and_end_in_a_slash() {
+        assert!(parse_prefix("https://claude.ai").is_ok());
+        assert!(parse_prefix("https://claude.ai/oauth/").is_ok());
+        assert!(parse_prefix("http://127.0.0.1:9000/").is_ok());
+        assert!(parse_prefix("http://claude.ai/").is_err());
+        assert!(parse_prefix("https://claude.ai/x").is_err());
+        assert!(parse_prefix("https://claude.ai/x/?q=1").is_err());
+        assert!(parse_prefix("claude.ai").is_err());
     }
 
     #[test]

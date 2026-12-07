@@ -77,6 +77,7 @@
 pub mod feed;
 pub mod json;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -159,6 +160,8 @@ pub struct Viewer {
     pub student: String,
     /// A label for the account (the GitHub login), if known.
     pub login: Option<String>,
+    /// The hash of the viewer's session (event streams end with it).
+    pub session: Option<String>,
 }
 
 /// The sign-in the dashboard asks in public mode (`crate::mcp::auth::Auth` implements it).
@@ -172,6 +175,55 @@ pub trait SignIn: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Option<Viewer>> + Send + 'a>>;
     /// Where to send a browser to sign in and come back to `next` (a path).
     fn login_url(&self, next: &str) -> String;
+    /// Resolves when the viewer's session ends (signed out, expired, no longer allowed): their
+    /// open event streams end then.
+    fn session_ended(self: Arc<Self>, viewer: Viewer) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Most event streams one account may hold open.
+    fn streams_per_account(&self) -> usize;
+}
+
+/// Open event streams per student (public mode's cap).
+#[derive(Clone, Default)]
+struct StreamCounts(Arc<std::sync::Mutex<HashMap<String, usize>>>);
+
+/// One open stream; gives its place back when the stream is dropped.
+struct StreamSlot {
+    counts: StreamCounts,
+    student: String,
+}
+
+impl StreamCounts {
+    fn take(&self, student: &str, max: usize) -> Option<StreamSlot> {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = m.entry(student.to_string()).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(StreamSlot {
+            counts: self.clone(),
+            student: student.to_string(),
+        })
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut m = self
+            .counts
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.student) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.student);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -181,6 +233,7 @@ struct AppState {
     shutdown: Shutdown,
     /// `None`: local mode, everything visible. `Some`: public mode, own data only.
     sign_in: Option<Arc<dyn SignIn>>,
+    streams: StreamCounts,
 }
 
 impl AppState {
@@ -218,6 +271,7 @@ pub fn router_with_shutdown(
         feed,
         shutdown,
         sign_in: None,
+        streams: StreamCounts::default(),
     })
 }
 
@@ -234,6 +288,7 @@ pub fn public_router(
         feed,
         shutdown,
         sign_in: Some(sign_in),
+        streams: StreamCounts::default(),
     })
 }
 
@@ -361,9 +416,19 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     res
 }
 
+/// Whether `path` is one of the page's own routes (`web/src/routes`): `/` and
+/// `/students/{id}`. Only these send a signed-out browser to sign in; anything else is a 404, so
+/// a stray or probing URL starts no sign-in.
+fn is_page_route(path: &str) -> bool {
+    match path.strip_prefix("/students/") {
+        Some(id) => !id.is_empty() && !id.contains('/') && !id.contains('.'),
+        None => path == "/",
+    }
+}
+
 /// Public mode: attaches the signed-in [`Viewer`], or refuses (API: 401) or redirects to the
-/// sign-in (page routes). Static files (a path whose last segment has an extension) hold no
-/// student data and are served to anyone.
+/// sign-in (the page's own routes, on `GET`). Static files (a path whose last segment has an
+/// extension) hold no student data and are served to anyone; any other path is a 404.
 async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
     if let Some(viewer) = sign_in.viewer(req.headers()).await {
         req.extensions_mut().insert(viewer);
@@ -373,10 +438,14 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
         return ApiError::Unauthenticated.into_response();
     }
     let path = req.uri().path();
-    if path.rsplit('/').next().unwrap_or("").contains('.') {
+    if path.rsplit('/').next().unwrap_or("").contains('.') && !path.starts_with("/.well-known/") {
         return next.run(req).await;
     }
-    if req.method() != Method::GET && req.method() != Method::HEAD {
+    if !is_page_route(path) {
+        return ApiError::NotFound("no such page".into()).into_response();
+    }
+    if req.method() != Method::GET {
+        // HEAD included: only a real page load starts a sign-in.
         return ApiError::MethodNotAllowed.into_response();
     }
     let next_path = req
@@ -454,6 +523,7 @@ enum ApiError {
     Forbidden,
     Unauthenticated,
     MethodNotAllowed,
+    TooManyStreams,
     Closed,
     Internal,
 }
@@ -498,6 +568,11 @@ impl IntoResponse for ApiError {
                 )
                     .into_response();
             }
+            Self::TooManyStreams => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_streams",
+                "too many open event streams for this account; close a dashboard tab".into(),
+            ),
             Self::Closed => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
@@ -697,8 +772,24 @@ async fn events(
     }
     st.check_viewer(viewer.as_ref(), &id)?;
     require_student(&st.manager, &id)?;
-    // Subscribe before replying, so nothing published after the response head is missed.
-    let rx = st.feed.subscribe();
+    // Public mode: a few streams per account, each ending with its session.
+    let (slot, ended) = match (&st.sign_in, viewer) {
+        (Some(sign_in), Some(Extension(v))) => {
+            let Some(slot) = st.streams.take(&v.student, sign_in.streams_per_account()) else {
+                return Err(ApiError::TooManyStreams);
+            };
+            (Some(slot), Some(sign_in.clone().session_ended(v)))
+        }
+        _ => (None, None),
+    };
+    // Subscribe before replying, so nothing published after the response head is missed. In
+    // public mode, to this student's changes only: falling behind (`resync`) then says nothing
+    // about other students' activity.
+    let rx = if st.sign_in.is_some() {
+        st.feed.subscribe_student(&id)
+    } else {
+        st.feed.subscribe()
+    };
     let ready = tokio_stream::once(Ok::<_, Infallible>(Event::default().comment("ready")));
     let live = BroadcastStream::new(rx).filter_map(move |msg| {
         let event = match msg {
@@ -715,8 +806,19 @@ async fn events(
     });
     let stop = st.shutdown.clone();
     let stream = UntilShutdown {
-        stream: Box::pin(ready.chain(live)),
-        stop: Box::pin(async move { stop.triggered().await }),
+        stream: Box::pin(ready.chain(live).map(move |e| {
+            let _slot = &slot;
+            e
+        })),
+        stop: Box::pin(async move {
+            match ended {
+                Some(ended) => tokio::select! {
+                    _ = stop.triggered() => {}
+                    _ = ended => {}
+                },
+                None => stop.triggered().await,
+            }
+        }),
         done: false,
     };
     Ok(Sse::new(stream)

@@ -202,7 +202,7 @@ impl Github {
             .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_string()))
             .request_async(&send)
             .await
-            .map_err(|e| format!("GitHub refused the code: {e}"))?;
+            .map_err(|e| format!("GitHub refused the code: {}", describe(&e)))?;
         let res = self
             .http
             .get(&self.user_url)
@@ -215,14 +215,37 @@ impl Github {
         if !res.status().is_success() {
             return Err(format!("GitHub user request returned {}", res.status()));
         }
+        // serde's error names a position, never the body's content.
         let user: GithubUser = res
             .json()
             .await
-            .map_err(|e| format!("unexpected GitHub user response: {e}"))?;
+            .map_err(|e| format!("unexpected GitHub user response: {}", e.without_url()))?;
         if user.id == 0 || user.login.is_empty() || user.login.len() > 100 {
             return Err("unexpected GitHub user response".into());
         }
         Ok(user)
+    }
+}
+
+/// What went wrong with GitHub's token endpoint, without anything GitHub sent back: an error
+/// code is one of GitHub's documented values, and a body or description never reaches the log.
+fn describe(
+    e: &oauth2::RequestTokenError<UpstreamError, oauth2::basic::BasicErrorResponse>,
+) -> String {
+    match e {
+        oauth2::RequestTokenError::ServerResponse(r) => {
+            let code: String = r
+                .error()
+                .to_string()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(40)
+                .collect();
+            format!("error code {code}")
+        }
+        oauth2::RequestTokenError::Request(_) => "the request failed".into(),
+        oauth2::RequestTokenError::Parse(_, _) => "an unreadable response".into(),
+        oauth2::RequestTokenError::Other(_) => "an unexpected response".into(),
     }
 }
 

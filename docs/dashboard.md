@@ -18,9 +18,16 @@ same page and API on the public host, behind GitHub sign-in (`/auth/login`, a
 `__Host-keystone-session` cookie: `HttpOnly`, `Secure`, `SameSite=Lax`). A signed-in student sees
 **only their own store**: `/api/students` lists just them (once their store exists), any other
 student's API path is 404 (the same as a student who does not exist), an API request without a
-session is 401 `unauthenticated`, and a page request without one is redirected to sign in.
-Signing out is a POST with the CSRF token from `/auth/me`. The API stays read-only; nothing else
-writes.
+session is 401 `unauthenticated`, and only a GET of a real page (`/` or `/students/{id}`) without
+one is redirected to sign in; every other unknown path, `/.well-known/…` included, is a plain 404,
+so probing the server starts no sign-in. Signing out is a POST with the CSRF token from
+`/auth/me`. The API stays read-only; nothing else writes.
+
+Event streams in public mode: an account may hold **4 at once** (the fifth is 429
+`too_many_streams`); a stream carries only its own student's changes, and its `resync` comes
+from a per-student channel, so falling behind says nothing about other students' activity. A
+stream **ends when its session does**: at once on sign-out, and within 30 s when the session
+expires, is deleted, or the account leaves the allowlist.
 
 ## API
 

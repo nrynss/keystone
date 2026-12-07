@@ -19,7 +19,8 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use keystone::dashboard::json::rows;
 use keystone::mcp::auth::{
-    self, AuthClock, AuthStore, GithubConfig, GithubEndpoints, PublicConfig, Secret, s256,
+    self, Allowlist, AuthClock, AuthStore, GithubConfig, GithubEndpoints, PublicConfig, Rate,
+    Secret, s256,
 };
 use keystone::queries;
 use keystone::schema;
@@ -36,6 +37,8 @@ const HOST: &str = "keystone.test";
 const GH_CLIENT_ID: &str = "test-gh-client";
 const GH_SECRET: &str = "test-gh-secret";
 const CALLBACK: &str = "https://client.example/callback";
+/// The client-address header the test servers trust (production: `CF-Connecting-IP`).
+const IP_HEADER: &str = "x-test-client-ip";
 
 // The fake GitHub ---------------------------------------------------------------------------------
 
@@ -51,8 +54,10 @@ struct FakeGithub {
     /// GitHub access token -> user.
     tokens: Mutex<HashMap<String, (u64, String)>>,
     n: AtomicU64,
-    /// The client metadata document served at /client.json.
+    /// The client metadata document served under /meta/.
     cimd: Mutex<Option<Json>>,
+    /// Fetches of metadata documents.
+    cimd_hits: AtomicU64,
 }
 
 async fn gh_authorize(
@@ -112,10 +117,23 @@ async fn gh_user(State(gh): State<Arc<FakeGithub>>, headers: HeaderMap) -> Respo
     }
 }
 
-async fn gh_cimd(State(gh): State<Arc<FakeGithub>>) -> Response {
-    match gh.cimd.lock().unwrap().clone() {
-        Some(doc) => axum::Json(doc).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+async fn gh_cimd(
+    State(gh): State<Arc<FakeGithub>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    gh.cimd_hits.fetch_add(1, Ordering::SeqCst);
+    // Slow enough that concurrent authorization requests overlap the fetch.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let Some(mut doc) = gh.cimd.lock().unwrap().clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let id = doc["client_id"].as_str().unwrap().to_string();
+    let id = format!("{}{name}", &id[..id.rfind('/').unwrap() + 1]);
+    doc["client_id"] = json!(id);
+    if name.ends_with(".txt") {
+        ([("content-type", "text/plain")], doc.to_string()).into_response()
+    } else {
+        axum::Json(doc).into_response()
     }
 }
 
@@ -125,7 +143,8 @@ async fn start_github() -> (SocketAddr, Arc<FakeGithub>) {
         .route("/login/oauth/authorize", get(gh_authorize))
         .route("/login/oauth/access_token", post(gh_token))
         .route("/user", get(gh_user))
-        .route("/client.json", get(gh_cimd))
+        .route("/meta/{name}", get(gh_cimd))
+        .route("/{name}", get(gh_cimd))
         .with_state(gh.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -191,6 +210,13 @@ async fn start_with(dir: &Path, host: &str, f: impl FnOnce(&mut HttpConfig, Sock
     public.base_url = Some(base.clone());
     public.github = Some(github_config(gh_addr));
     public.clock = clock;
+    // Every test client is 127.0.0.1: the limits are generous unless a test sets its own, and a
+    // test may name its client with `x-test-client-ip`.
+    public.client_ip_header = Some(IP_HEADER.into());
+    public.limits.flows = Rate::new(10_000, Duration::from_millis(1));
+    public.limits.register = Rate::new(10_000, Duration::from_millis(1));
+    public.limits.calls = Rate::new(10_000, Duration::from_millis(1));
+    public.limits.flows_per_client = 1000;
     let mut cfg = HttpConfig::new(dir);
     cfg.addr = SocketAddr::from(([127, 0, 0, 1], port));
     cfg.public = Some(public);
@@ -222,6 +248,8 @@ struct Browser {
     http: reqwest::Client,
     host: String,
     jar: Mutex<HashMap<String, String>>,
+    /// The address this browser claims through the trusted client-address header.
+    ip: Option<String>,
 }
 
 impl Browser {
@@ -234,6 +262,23 @@ impl Browser {
                 .unwrap()
                 .to_string(),
             jar: Mutex::default(),
+            ip: None,
+        }
+    }
+
+    fn at(p: &Public, ip: &str) -> Self {
+        Self {
+            ip: Some(ip.into()),
+            ..Self::new(p)
+        }
+    }
+
+    fn with_ip(&self, req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+        match &self.ip {
+            Some(ip) if url::Url::parse(url).unwrap().host_str() == Some(self.host.as_str()) => {
+                req.header(IP_HEADER, ip)
+            }
+            _ => req,
         }
     }
 
@@ -270,7 +315,7 @@ impl Browser {
     }
 
     async fn get(&self, url: &str) -> reqwest::Response {
-        let mut req = self.http.get(url);
+        let mut req = self.with_ip(self.http.get(url), url);
         if let Some(c) = self.cookie_header(url) {
             req = req.header("cookie", c);
         }
@@ -285,7 +330,7 @@ impl Browser {
         form: &[(&str, &str)],
         origin: Option<&str>,
     ) -> reqwest::Response {
-        let mut req = self.http.post(url).form(form);
+        let mut req = self.with_ip(self.http.post(url).form(form), url);
         if let Some(c) = self.cookie_header(url) {
             req = req.header("cookie", c);
         }
@@ -1109,7 +1154,9 @@ async fn refresh_tokens_rotate_and_reuse_revokes_the_family() {
     let c2 = register(&p, CALLBACK).await;
     assert_eq!(refresh(&p, &c2, &t3.refresh).await.0, 400);
 
-    // t1's refresh token again: reuse. The family is revoked, the newest tokens included.
+    // t1's refresh token again, past its 10 s grace window: reuse. The family is revoked, the
+    // newest tokens included.
+    p.advance(11);
     let (s, body) = refresh(&p, &c, &t1.refresh).await;
     assert_eq!(s, 400);
     assert_eq!(body["error"], "invalid_grant");
@@ -1145,7 +1192,7 @@ async fn account_a_cannot_reach_account_bs_store_or_dashboard() {
     let why = call_raw(&b, "why", json!({"concept_id": "secret-of-a"})).await;
     assert_eq!(why.is_error, Some(true));
 
-    // A's MCP session with B's token: the session is pinned to A.
+    // A's MCP session with B's token: the session belongs to A, for every verb.
     let res = post_mcp(&p, &[("authorization", &format!("Bearer {}", ta.access))]).await;
     let session = res.headers()["mcp-session-id"]
         .to_str()
@@ -1178,8 +1225,47 @@ async fn account_a_cannot_reach_account_bs_store_or_dashboard() {
         .send()
         .await
         .unwrap();
-    let text = res.text().await.unwrap();
-    assert!(text.contains("belongs to another student"), "{text}");
+    assert_eq!(res.status(), 404);
+    let body: Json = res.json().await.unwrap();
+    assert_eq!(body["code"], "session_not_found");
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let res = p
+            .http
+            .request(method.clone(), format!("{}/mcp", p.base))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session)
+            .header("mcp-protocol-version", "2025-06-18")
+            .bearer_auth(&tb.access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404, "B's {method} on A's session");
+    }
+    // A's session is still alive for A, and A can end it.
+    let res = p
+        .http
+        .post(format!("{}/mcp", p.base))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session)
+        .header("mcp-protocol-version", "2025-06-18")
+        .bearer_auth(&ta.access)
+        .body(call)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains("\"result\""));
+    let res = p
+        .http
+        .delete(format!("{}/mcp", p.base))
+        .header("mcp-session-id", &session)
+        .header("mcp-protocol-version", "2025-06-18")
+        .bearer_auth(&ta.access)
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
 
     // The per-student URL does not exist in public mode, with any token.
     let res = p
@@ -1357,6 +1443,26 @@ async fn public_mode_without_auth_refuses_to_start() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+    for flags in [
+        ["--allow-github-id", "1"],
+        ["--allow-github-login", "alice"],
+        ["--allow-github-file", "/nonexistent"],
+        ["--client-ip-header", "cf-connecting-ip"],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
+            .args(["serve", "--http"])
+            .args(flags)
+            .arg("--data")
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("for --public-host only"),
+            "{flags:?}: {stderr}"
+        );
+    }
     let mut cfg = HttpConfig::new(dir.path());
     let mut public = PublicConfig::new("localhost");
     public.github = Some(github_config("127.0.0.1:9".parse().unwrap()));
@@ -1428,10 +1534,10 @@ async fn hosts_origins_and_healthz() {
 async fn a_client_id_metadata_document_client_signs_in() {
     let dir = tempfile::tempdir().unwrap();
     let p = start_with(dir.path(), HOST, |cfg, gh| {
-        cfg.public.as_mut().unwrap().cimd_origins = vec![format!("http://{gh}")];
+        cfg.public.as_mut().unwrap().cimd_origins = vec![format!("http://{gh}/meta/")];
     })
     .await;
-    let client_id = format!("http://{}/client.json", p.gh_addr);
+    let client_id = format!("http://{}/meta/client.json", p.gh_addr);
     *p.gh.cimd.lock().unwrap() = Some(json!({
         "client_id": client_id,
         "client_name": "Metadata client",
@@ -1473,20 +1579,72 @@ async fn a_client_id_metadata_document_client_signs_in() {
             .0,
         200
     );
-    // From an untrusted origin, or a document whose client_id differs: an error page.
-    let res = b
-        .get(&authorize_url(
-            &p,
-            &OAuthClient {
-                id: "https://untrusted.example/client.json".into(),
-                redirect: c.redirect.clone(),
-            },
-            &s256(&v),
-            "m",
-        ))
-        .await;
-    assert_eq!(res.status(), 400);
+    // From an untrusted origin, outside the trusted path prefix, or not served as JSON: an
+    // error page.
+    for (id, why) in [
+        (
+            "https://untrusted.example/client.json".to_string(),
+            "only under trusted",
+        ),
+        (
+            format!("http://{}/other.json", p.gh_addr),
+            "only under trusted",
+        ),
+        (format!("http://{}/meta/doc.txt", p.gh_addr), "not JSON"),
+    ] {
+        let res = b
+            .get(&authorize_url(
+                &p,
+                &OAuthClient {
+                    id: id.clone(),
+                    redirect: c.redirect.clone(),
+                },
+                &s256(&v),
+                "m",
+            ))
+            .await;
+        assert_eq!(res.status(), 400, "{id}");
+        assert!(res.text().await.unwrap().contains(why), "{id}");
+    }
+    // Single flight and a cache: a burst of authorization requests for a client not yet seen
+    // costs one fetch, and the next request none.
+    let burst = OAuthClient {
+        id: format!("http://{}/meta/burst.json", p.gh_addr),
+        redirect: c.redirect.clone(),
+    };
+    let before = p.gh.cimd_hits.load(Ordering::SeqCst);
+    let url = authorize_url(&p, &burst, &s256(&v), "m");
+    let results = futures_join(
+        (0..8)
+            .map(|_| {
+                let http = p.http.clone();
+                let url = url.clone();
+                async move { http.get(url).send().await.unwrap().status() }
+            })
+            .collect(),
+    )
+    .await;
+    assert!(
+        results.iter().all(|s| *s == StatusCode::FOUND),
+        "{results:?}"
+    );
+    assert_eq!(p.gh.cimd_hits.load(Ordering::SeqCst), before + 1);
+    assert_eq!(p.http.get(&url).send().await.unwrap().status(), 302);
+    assert_eq!(p.gh.cimd_hits.load(Ordering::SeqCst), before + 1);
     p.server.shutdown().await.unwrap();
+}
+
+/// Runs futures at once and collects their outputs, in order.
+async fn futures_join<F: std::future::Future + Send + 'static>(futures: Vec<F>) -> Vec<F::Output>
+where
+    F::Output: Send + 'static,
+{
+    let handles: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::new();
+    for h in handles {
+        out.push(h.await.unwrap());
+    }
+    out
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1523,6 +1681,22 @@ async fn registration_is_checked() {
         (
             json!({"redirect_uris": [CALLBACK], "client_name": "a\u{202e}b"}),
             "invalid_client_metadata",
+        ),
+        (
+            json!({"redirect_uris": [CALLBACK], "client_name": "Clau\u{200b}de"}),
+            "invalid_client_metadata",
+        ),
+        (
+            json!({"redirect_uris": [CALLBACK], "client_name": "x".repeat(65)}),
+            "invalid_client_metadata",
+        ),
+        (
+            json!({"redirect_uris": (0..6).map(|i| format!("{CALLBACK}{i}")).collect::<Vec<_>>()}),
+            "invalid_redirect_uri",
+        ),
+        (
+            json!({"redirect_uris": [format!("{CALLBACK}?{}", "a".repeat(1100))]}),
+            "invalid_redirect_uri",
         ),
     ] {
         let (s, v) = reg(body.clone()).await;
@@ -1576,7 +1750,9 @@ async fn expired_entries_are_cleaned_up() {
     let _unredeemed = code_for(&p, &c, (500, "clean"), "").await;
     let first = auth.cleanup().await.unwrap();
     assert_eq!(first, Default::default(), "nothing has expired yet");
-    // Two hours: the access token and the unredeemed code are gone; the refresh token stays.
+    // Two hours: the access token and the unredeemed code are gone, and so is the client that
+    // never got a grant (unused clients go after an hour); the refresh token and its client
+    // stay.
     p.advance(2 * 3600);
     let c1 = auth.cleanup().await.unwrap();
     assert_eq!(
@@ -1585,12 +1761,13 @@ async fn expired_entries_are_cleaned_up() {
     );
     assert!(c1.access >= 1, "{c1:?}");
     assert_eq!(c1.grants, 0, "{c1:?}");
+    assert_eq!(c1.clients, 1, "{c1:?}");
     let (s, body) = refresh(&p, &c, &t.refresh).await;
     assert_eq!(s, 200, "{body}");
-    // Two days: the unused client goes; the client holding a grant stays.
+    // Two days: the client holding a grant stays.
     p.advance(2 * 86_400);
     let c2 = auth.cleanup().await.unwrap();
-    assert_eq!(c2.clients, 1, "{c2:?}");
+    assert_eq!(c2.clients, 0, "{c2:?}");
     // Past the refresh lifetime: the family and its tokens go, and with them the client.
     p.advance(31 * 86_400);
     let c3 = auth.cleanup().await.unwrap();
@@ -1662,6 +1839,7 @@ fn the_auth_store_redeems_once() {
                 kind: "dcr".into(),
             },
             1000,
+            10,
         )
         .unwrap();
     assert_eq!(
@@ -1687,6 +1865,7 @@ fn the_auth_store_redeems_once() {
         access: 3600,
         refresh: 86_400,
         grant: 10 * 86_400,
+        grace: 0,
     };
     let check = Redeem {
         client: "kc_1",
@@ -1709,6 +1888,35 @@ fn the_auth_store_redeems_once() {
         store.access(&t.access, 1012).unwrap().is_none(),
         "revoked by the reuse"
     );
+    // The refresh grace window, on the store: the previous token rotates again within it, at
+    // most a few times, and reuse after it revokes the family.
+    let code = store
+        .create_code(
+            &CodeGrant {
+                client: "kc_1".into(),
+                redirect_uri: CALLBACK.into(),
+                challenge: s256(&v),
+                resource: "https://k.example/mcp".into(),
+                scope: "keystone".into(),
+                account: "gh-1".into(),
+                tz: None,
+            },
+            1060,
+        )
+        .unwrap();
+    let ttl = TokenTtl { grace: 10, ..ttl };
+    let t = store.redeem_code(&code, &check, ttl, 1020).unwrap();
+    let r1 = store.refresh(&t.refresh, "kc_1", None, ttl, 1021).unwrap();
+    let again = store.refresh(&t.refresh, "kc_1", None, ttl, 1025);
+    assert!(again.is_ok(), "{:?}", again.err());
+    assert!(store.access(&r1.access, 1026).unwrap().is_some());
+    let late = store.refresh(&t.refresh, "kc_1", None, ttl, 1040);
+    assert!(
+        matches!(late, Err(GrantError::Invalid(_))),
+        "{:?}",
+        late.err()
+    );
+    assert!(store.access(&r1.access, 1041).unwrap().is_none());
     assert!(store.session("kss_nothing", 1000).unwrap().is_none());
     let s = store.create_session("gh-1", 2000, 1000).unwrap();
     assert_eq!(store.session(&s, 1500).unwrap().unwrap().0, "gh-1");
@@ -1716,4 +1924,600 @@ fn the_auth_store_redeems_once() {
     store.delete_session(&s).unwrap();
     assert!(store.revoke("ksa_unknown", None).is_ok_and(|r| !r));
     store.checkpoint().unwrap();
+}
+
+// Round 1 of the security review: abuse limits, the allowlist, and the smaller claims. ----------
+
+/// A browser signs in to the dashboard as `user`; returns the session cookie's value.
+async fn dashboard_login(p: &Public, b: &Browser, user: (u64, &str)) -> String {
+    p.signs_in_next(user.0, user.1);
+    let to_github = location(&b.get(&format!("{}/auth/login", p.base)).await);
+    let back = location(&b.get(&to_github).await);
+    let res = b.get(&back).await;
+    assert_eq!(res.status(), StatusCode::FOUND, "{res:?}");
+    b.jar.lock().unwrap()[auth::SESSION_COOKIE].clone()
+}
+
+/// Reads a streaming body until it ends; panics if it does not end in time.
+async fn ends_within(res: &mut reqwest::Response, secs: u64, what: &str) {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        while res.chunk().await.ok().flatten().is_some() {}
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: the stream did not end"));
+}
+
+/// A flood of sign-in starts from one address is rate limited and keeps only a few flows in
+/// the table; it does not stop a sign-in from another address. Unknown paths are 404s, not
+/// sign-in redirects, and HEAD starts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_flood_from_one_address_does_not_block_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        let l = &mut cfg.public.as_mut().unwrap().limits;
+        l.flows = Rate::new(10, Duration::from_secs(60));
+        l.flows_per_client = 3;
+    })
+    .await;
+    let auth = p.server.auth().unwrap().clone();
+    let login = format!("{}/auth/login", p.base);
+    let from = |method: reqwest::Method, url: String, ip: &'static str| {
+        p.http.request(method, url).header(IP_HEADER, ip).send()
+    };
+
+    // Pages that do not exist, and the metadata namespace, are 404s that start nothing.
+    for path in ["/foo", "/.well-known/x", "/students/gh-1/extra"] {
+        let res = from(
+            reqwest::Method::GET,
+            format!("{}{path}", p.base),
+            "203.0.113.7",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), 404, "{path}");
+    }
+    // A real page redirects to sign-in (which is what then starts a flow).
+    let res = from(
+        reqwest::Method::GET,
+        format!("{}/students/gh-1", p.base),
+        "203.0.113.7",
+    )
+    .await
+    .unwrap();
+    assert!(location(&res).starts_with(&format!("{login}?next=")));
+    // HEAD and POST on the flow starts are refused and create nothing.
+    for (method, url) in [
+        (reqwest::Method::HEAD, login.clone()),
+        (reqwest::Method::POST, login.clone()),
+        (
+            reqwest::Method::HEAD,
+            format!("{}/oauth/authorize?client_id=x", p.base),
+        ),
+    ] {
+        let res = from(method.clone(), url.clone(), "203.0.113.7")
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 405, "{method} {url}");
+        assert_eq!(res.headers()["allow"], "GET");
+    }
+    assert_eq!(auth.flows_in_progress(), 0);
+
+    // The first flow of the flooding address, in a browser that will come back for it.
+    let victim = Browser::at(&p, "203.0.113.7");
+    p.signs_in_next(9, "flooded");
+    let victim_github = location(&victim.get(&login).await);
+    // The flood: ten starts pass the rate limit (the victim's included), the rest are refused;
+    // the table keeps the address's newest three flows.
+    let mut passed = 0;
+    for _ in 0..20 {
+        let res = from(reqwest::Method::GET, login.clone(), "203.0.113.7")
+            .await
+            .unwrap();
+        match res.status() {
+            StatusCode::FOUND => passed += 1,
+            StatusCode::TOO_MANY_REQUESTS => {
+                assert!(res.headers().contains_key("retry-after"));
+                let v: Json = res.json().await.unwrap();
+                assert_eq!(v["code"], "rate_limited");
+            }
+            s => panic!("{s}"),
+        }
+    }
+    assert_eq!(passed, 9);
+    assert_eq!(auth.flows_in_progress(), 3);
+    // The victim's flow was the address's oldest, so it was evicted.
+    let back = location(&victim.get(&victim_github).await);
+    assert_eq!(victim.get(&back).await.status(), 400);
+
+    // Another address signs in to the dashboard while the flood is limited.
+    let other = Browser::at(&p, "198.51.100.9");
+    dashboard_login(&p, &other, (7, "other")).await;
+    let me: Json = other
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["student"], "gh-7");
+    // An IPv6 neighbour in the same /64 shares a bucket; another /64 does not.
+    for _ in 0..10 {
+        from(reqwest::Method::GET, login.clone(), "2001:db8:1:2::1")
+            .await
+            .unwrap();
+    }
+    let same_64 = from(reqwest::Method::GET, login.clone(), "2001:db8:1:2::ffff")
+        .await
+        .unwrap();
+    assert_eq!(same_64.status(), 429);
+    let other_64 = from(reqwest::Method::GET, login.clone(), "2001:db8:1:3::1")
+        .await
+        .unwrap();
+    assert_eq!(other_64.status(), 302);
+
+    // A flow that has not come back from GitHub lasts five minutes, not ten.
+    let slow = Browser::at(&p, "192.0.2.50");
+    let to_github = location(&slow.get(&login).await);
+    p.advance(301);
+    let back = location(&slow.get(&to_github).await);
+    let res = slow.get(&back).await;
+    assert_eq!(res.status(), 400);
+    assert!(res.text().await.unwrap().contains("expired"));
+    p.server.shutdown().await.unwrap();
+}
+
+/// Without a configured client-address header, client-address headers are ignored: every
+/// request is keyed on the peer address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_address_header_is_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        let public = cfg.public.as_mut().unwrap();
+        public.client_ip_header = None;
+        public.limits.flows = Rate::new(2, Duration::from_secs(60));
+    })
+    .await;
+    let mut statuses = Vec::new();
+    for ip in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+        let res = p
+            .http
+            .get(format!("{}/auth/login", p.base))
+            .header(IP_HEADER, ip)
+            .header("cf-connecting-ip", ip)
+            .header("x-forwarded-for", ip)
+            .header("x-real-ip", ip)
+            .send()
+            .await
+            .unwrap();
+        statuses.push(res.status().as_u16());
+    }
+    assert_eq!(statuses, [302, 302, 429]);
+    p.server.shutdown().await.unwrap();
+}
+
+/// Registration is rate limited per address and bounded in size, and the number of clients
+/// that never got a grant is capped (the oldest goes).
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        let l = &mut cfg.public.as_mut().unwrap().limits;
+        l.register = Rate::new(3, Duration::from_secs(60));
+        l.max_unused_clients = 2;
+    })
+    .await;
+    let reg = |ip: &'static str, body: String| {
+        let http = p.http.clone();
+        let url = format!("{}/oauth/register", p.base);
+        async move {
+            let res = http
+                .post(url)
+                .header("content-type", "application/json")
+                .header(IP_HEADER, ip)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let s = res.status();
+            (s, res.json::<Json>().await.unwrap_or_default())
+        }
+    };
+    let ok_body = json!({"redirect_uris": [CALLBACK], "client_name": "Test client"}).to_string();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (s, v) = reg("203.0.113.7", ok_body.clone()).await;
+        assert_eq!(s, 201, "{v}");
+        ids.push(v["client_id"].as_str().unwrap().to_string());
+    }
+    let (s, v) = reg("203.0.113.7", ok_body.clone()).await;
+    assert_eq!(s, 429);
+    assert_eq!(v["error"], "slow_down");
+    // Another address still registers.
+    let (s, v) = reg("198.51.100.9", ok_body.clone()).await;
+    assert_eq!(s, 201, "{v}");
+    let newest = OAuthClient {
+        id: v["client_id"].as_str().unwrap().to_string(),
+        redirect: CALLBACK.into(),
+    };
+    // Over 4 KiB is refused.
+    let big =
+        json!({"redirect_uris": [CALLBACK], "client_name": "c", "logo_uri": "x".repeat(5000)});
+    let (s, _) = reg("192.0.2.1", big.to_string()).await;
+    assert_eq!(s, 413);
+
+    // Four registered, two kept: the oldest two are gone; the newest signs in.
+    for old in &ids[..2] {
+        let gone = OAuthClient {
+            id: old.clone(),
+            redirect: CALLBACK.into(),
+        };
+        let res = p
+            .http
+            .get(authorize_url(&p, &gone, &s256(&verifier()), "s"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{old}");
+        assert!(res.text().await.unwrap().contains("unknown client"));
+    }
+    sign_in(&p, &newest, (40, "newest")).await;
+    // A client holding a grant is never evicted.
+    for ip in ["192.0.2.2", "192.0.2.3", "192.0.2.4"] {
+        assert_eq!(reg(ip, ok_body.clone()).await.0, 201);
+    }
+    let t = sign_in(&p, &newest, (40, "newest")).await;
+    assert_eq!(status_with_token(&p, &t.access).await.0, 200);
+    p.server.shutdown().await.unwrap();
+}
+
+/// With an allowlist, only listed GitHub accounts get in; others see a refusal after GitHub,
+/// and nothing is created for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowlist_admits_listed_accounts_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        let mut allow = Allowlist::default();
+        allow.add_entries("100  # alice, by id\ncarol").unwrap();
+        cfg.public.as_mut().unwrap().allow = allow;
+    })
+    .await;
+    let c = register(&p, CALLBACK).await;
+    let ta = sign_in(&p, &c, (100, "alice")).await;
+    let tc = sign_in(&p, &c, (300, "Carol")).await;
+    for t in [&ta, &tc] {
+        let a = mcp(&p, &t.access).await;
+        ok(&a, "progress", json!({})).await;
+        a.cancel().await.unwrap();
+    }
+    // Bob is not listed: GitHub signs him in, Keystone refuses him.
+    let b = Browser::new(&p);
+    p.signs_in_next(200, "bob");
+    let to_github = location(&b.get(&authorize_url(&p, &c, &s256(&verifier()), "s")).await);
+    let back = location(&b.get(&to_github).await);
+    let res = b.get(&back).await;
+    assert_eq!(res.status(), 403);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("invitation-only"), "{html}");
+    assert!(html.contains("@bob"), "{html}");
+    assert!(
+        b.jar.lock().unwrap().is_empty(),
+        "the flow cookie is cleared"
+    );
+    // The dashboard refuses him the same way.
+    let to_github = location(&b.get(&format!("{}/auth/login", p.base)).await);
+    let back = location(&b.get(&to_github).await);
+    assert_eq!(b.get(&back).await.status(), 403);
+    assert!(!b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
+    p.server.shutdown().await.unwrap();
+    assert_eq!(rl_files(dir.path()), ["gh-100.rl", "gh-300.rl"]);
+}
+
+/// Refreshes racing with one refresh token all succeed within the grace window; reuse after it
+/// revokes every branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_refreshes_share_a_grace_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let t1 = sign_in(&p, &c, (60, "racer")).await;
+    let (a, b, d) = tokio::join!(
+        refresh(&p, &c, &t1.refresh),
+        refresh(&p, &c, &t1.refresh),
+        refresh(&p, &c, &t1.refresh),
+    );
+    let mut branches = Vec::new();
+    for (s, body) in [a, b, d] {
+        assert_eq!(s, 200, "{body}");
+        branches.push(tokens(&body));
+    }
+    for t in &branches {
+        assert_eq!(status_with_token(&p, &t.access).await.0, 200);
+    }
+    // Past the window, the old token again is reuse: every branch is revoked.
+    p.advance(11);
+    assert_eq!(refresh(&p, &c, &t1.refresh).await.0, 400);
+    for t in &branches {
+        assert_eq!(status_with_token(&p, &t.access).await.0, 401);
+        assert_eq!(refresh(&p, &c, &t.refresh).await.0, 400);
+    }
+    p.server.shutdown().await.unwrap();
+}
+
+/// A dashboard's event streams end when its session is signed out or expires, and an account
+/// may hold only a few at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_streams_end_with_their_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        let public = cfg.public.as_mut().unwrap();
+        public.limits.streams_per_account = 2;
+        public.session_recheck = Duration::from_millis(200);
+    })
+    .await;
+    let c = register(&p, CALLBACK).await;
+    let t = sign_in(&p, &c, (70, "watcher")).await;
+    let m = mcp(&p, &t.access).await;
+    ok(&m, "add_concepts", concept("watched")).await;
+    let events = format!("{}/api/students/gh-70/events", p.base);
+
+    let b = Browser::new(&p);
+    dashboard_login(&p, &b, (70, "watcher")).await;
+    let mut s1 = b.get(&events).await;
+    let mut s2 = b.get(&events).await;
+    assert_eq!((s1.status(), s2.status()), (StatusCode::OK, StatusCode::OK));
+    let third = b.get(&events).await;
+    assert_eq!(third.status(), 429);
+    let v: Json = third.json().await.unwrap();
+    assert_eq!(v["code"], "too_many_streams");
+    // Signing out ends both streams.
+    let me: Json = b
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let res = b
+        .post_form(
+            &format!("{}/auth/logout", p.base),
+            &[("csrf", me["csrf"].as_str().unwrap())],
+            Some(&p.base),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    ends_within(&mut s1, 5, "after logout").await;
+    ends_within(&mut s2, 5, "after logout").await;
+
+    // Their slots are free again; an expired session ends its stream at the next check.
+    let b = Browser::new(&p);
+    dashboard_login(&p, &b, (70, "watcher")).await;
+    let mut s3 = b.get(&events).await;
+    let s4 = b.get(&events).await;
+    assert_eq!((s3.status(), s4.status()), (StatusCode::OK, StatusCode::OK));
+    drop(s4);
+    p.advance(8 * 86_400);
+    ends_within(&mut s3, 5, "after expiry").await;
+    m.cancel().await.unwrap();
+    p.server.shutdown().await.unwrap();
+}
+
+/// The consent page labels a registered client's name as unverified and shows the full origin
+/// it answers to; a replayed GitHub callback shows the page again; consent is spent once; an
+/// IPv6 loopback answer goes through a continue page.
+#[tokio::test(flavor = "multi_thread")]
+async fn consent_is_explicit_and_single_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let b = Browser::new(&p);
+    p.signs_in_next(80, "consenter");
+    let to_github = location(&b.get(&authorize_url(&p, &c, &s256(&verifier()), "s")).await);
+    let back = location(&b.get(&to_github).await);
+    let html = b.get(&back).await.text().await.unwrap();
+    assert!(html.contains("unverified, self-declared"), "{html}");
+    assert!(html.contains("https://client.example:443"), "{html}");
+    // The callback again (a reload): the same consent page, not a failure.
+    let again = b.get(&back).await;
+    assert_eq!(again.status(), 200);
+    let html = again.text().await.unwrap();
+    let csrf = csrf_of(&html);
+    let cookie = b.cookie_header(&p.base).unwrap();
+    let consent = format!("{}/oauth/consent", p.base);
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("decision", "allow"),
+        ("tz", "UTC"),
+    ];
+    let first = b.post_form(&consent, &form, Some(&p.base)).await;
+    assert!(query_of(&location(&first)).contains_key("code"));
+    // The same form again, with the flow cookie kept by hand, issues nothing.
+    let second = p
+        .http
+        .post(&consent)
+        .header("cookie", &cookie)
+        .header("origin", &p.base)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert!(second.status().is_client_error(), "{}", second.status());
+
+    // An IPv6 loopback client: CSP cannot name the address, so a continue page carries it.
+    let res = p
+        .http
+        .post(format!("{}/oauth/register", p.base))
+        .json(&json!({"redirect_uris": ["http://[::1]/cb"], "client_name": "local"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let v: Json = res.json().await.unwrap();
+    let local = OAuthClient {
+        id: v["client_id"].as_str().unwrap().into(),
+        redirect: "http://[::1]:7777/cb".into(),
+    };
+    let b = Browser::new(&p);
+    let html = to_consent(
+        &p,
+        &b,
+        &authorize_url(&p, &local, &s256(&verifier()), "s6"),
+        (80, "consenter"),
+    )
+    .await;
+    assert!(html.contains("http://[::1]:7777"), "{html}");
+    let res = b
+        .post_form(
+            &consent,
+            &[
+                ("csrf", &csrf_of(&html)),
+                ("decision", "allow"),
+                ("tz", "UTC"),
+            ],
+            Some(&p.base),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    let refresh = res.headers()["refresh"].to_str().unwrap().to_string();
+    assert!(
+        refresh.starts_with("0;url=http://[::1]:7777/cb?"),
+        "{refresh}"
+    );
+    p.server.shutdown().await.unwrap();
+}
+
+/// Two consent POSTs for one flow, at once: one code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_doubled_consent_issues_one_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let b = Browser::new(&p);
+    let html = to_consent(
+        &p,
+        &b,
+        &authorize_url(&p, &c, &s256(&verifier()), "s"),
+        (81, "double"),
+    )
+    .await;
+    let cookie = b.cookie_header(&p.base).unwrap();
+    let csrf = csrf_of(&html);
+    let post = || {
+        p.http
+            .post(format!("{}/oauth/consent", p.base))
+            .header("cookie", &cookie)
+            .header("origin", &p.base)
+            .form(&[
+                ("csrf", csrf.as_str()),
+                ("decision", "allow"),
+                ("tz", "UTC"),
+            ])
+            .send()
+    };
+    let (r1, r2) = tokio::join!(post(), post());
+    let statuses = [r1.unwrap().status(), r2.unwrap().status()];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::FOUND).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(statuses.iter().any(|s| s.is_client_error()), "{statuses:?}");
+    p.server.shutdown().await.unwrap();
+}
+
+/// `state` and `resource` are required on the authorization request.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_and_resource_are_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let full = authorize_url(&p, &c, &s256(&verifier()), "st");
+    let without = |name: &str| {
+        let mut u = url::Url::parse(&full).unwrap();
+        let pairs: Vec<(String, String)> = u
+            .query_pairs()
+            .filter(|(k, _)| k != name)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        u.query_pairs_mut().clear().extend_pairs(pairs);
+        u.to_string()
+    };
+    let to = location(&p.http.get(without("state")).send().await.unwrap());
+    assert!(to.starts_with(CALLBACK), "{to}");
+    let q = query_of(&to);
+    assert_eq!(q["error"], "invalid_request");
+    assert!(!q.contains_key("state"));
+    let to = location(&p.http.get(without("resource")).send().await.unwrap());
+    let q = query_of(&to);
+    assert_eq!(q["error"], "invalid_target");
+    assert_eq!(q["state"], "st");
+    assert_eq!(p.server.auth().unwrap().flows_in_progress(), 0);
+    p.server.shutdown().await.unwrap();
+}
+
+/// The public host is taken from `Host` alone: forwarded headers change nothing, and a
+/// malformed port is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_headers_are_ignored_and_hosts_are_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let port = p.server.addr().port();
+    let res = p
+        .http
+        .get(format!("{}/.well-known/oauth-authorization-server", p.base))
+        .header("x-forwarded-host", "evil.example")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-port", "8443")
+        .header("forwarded", "host=evil.example;proto=https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let v: Json = res.json().await.unwrap();
+    assert_eq!(v["issuer"], p.base);
+    // Another host claiming ours through a forwarded header is still another host.
+    let evil = client_for(port, "evil.example");
+    let res = evil
+        .get(format!(
+            "http://evil.example:{port}/.well-known/oauth-authorization-server"
+        ))
+        .header("x-forwarded-host", format!("{HOST}:{port}"))
+        .header("forwarded", format!("host={HOST}:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    // A port that is not a number.
+    let res = p
+        .http
+        .get(format!("{}/healthz", p.base))
+        .header("host", format!("{HOST}:http"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    p.server.shutdown().await.unwrap();
+}
+
+/// A client that sends its request headers too slowly is disconnected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_client_is_disconnected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.public.as_mut().unwrap().limits.read_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let mut tcp = tokio::net::TcpStream::connect(p.server.addr())
+        .await
+        .unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: keystone.test\r\nX-Slow: ")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut buf)).await;
+    assert!(read.is_ok(), "the connection is still open after 5 s");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        text.is_empty() || text.starts_with("HTTP/1.1 408"),
+        "{text}"
+    );
+    p.server.shutdown().await.unwrap();
 }

@@ -75,6 +75,8 @@ pub struct StudentRoute {
     pub student: String,
     /// The IANA zone from `?tz=`, if any: used only when it creates the student's store.
     pub timezone: Option<String>,
+    /// Public mode: the student is a signed-in account, not a URL.
+    pub public: bool,
 }
 
 // Identity -> store id ----------------------------------------------------------------------------
@@ -245,6 +247,9 @@ const RESPONSE_PERMITS: u32 = 1 << 16;
 
 /// Largest POST body, as `rmcp`'s own default.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// The streamable-HTTP session header.
+const SESSION_HEADER: &str = "mcp-session-id";
 
 type Mcp = StreamableHttpService<StudyServer, BoundedSessions>;
 
@@ -468,7 +473,16 @@ async fn handle(
     {
         return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
     }
-    dispatch(&st, StudentRoute { student, timezone }, req).await
+    dispatch(
+        &st,
+        StudentRoute {
+            student,
+            timezone,
+            public: false,
+        },
+        req,
+    )
+    .await
 }
 
 /// Public mode's `/mcp`: the bearer token says who the student is (`gh-<GitHub user id>`). A
@@ -504,6 +518,7 @@ async fn handle_public(
         StudentRoute {
             student: token.account,
             timezone,
+            public: true,
         },
         req,
     )
@@ -522,10 +537,34 @@ async fn not_in_public_mode() -> Response {
 /// `rmcp`.
 async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response {
     let post = req.method() == Method::POST;
-    let opens_session = post && !req.headers().contains_key("mcp-session-id");
+    let session = req
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let opens_session = post && session.is_none();
     if opens_session && st.sessions.is_full() {
         return too_many_sessions();
     }
+    // Public mode: a session belongs to the account that opened it, for every verb (POST, the
+    // GET event stream, DELETE). Another account's request is told it does not exist.
+    if route.public
+        && let Some(id) = &session
+        && st
+            .sessions
+            .owner(id)
+            .is_none_or(|owner| owner != route.student)
+    {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "no such MCP session: start a new one",
+        );
+    }
+    let body_timeout = match &st.mode {
+        Mode::Public(auth) => Some(auth.limits().read_timeout),
+        Mode::Loopback { .. } => None,
+    };
     // Read a POST's body first, racing shutdown, so a client that never finishes its upload holds
     // no response permit and cannot delay shutdown.
     let mut req = if post {
@@ -541,13 +580,26 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
                 "the request body is over 4 MiB",
             );
         }
+        let read = async {
+            match body_timeout {
+                Some(t) => tokio::time::timeout(t, axum::body::to_bytes(body, MAX_BODY))
+                    .await
+                    .map_err(|_| ()),
+                None => Ok(axum::body::to_bytes(body, MAX_BODY).await),
+            }
+        };
         let bytes = tokio::select! {
-            read = axum::body::to_bytes(body, MAX_BODY) => match read {
-                Ok(bytes) => bytes,
-                Err(_) => return refuse(
+            read = read => match read {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => return refuse(
                     StatusCode::BAD_REQUEST,
                     "bad_body",
                     "the request body could not be read or is over 4 MiB",
+                ),
+                Err(()) => return refuse(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "body_timeout",
+                    "the request body took too long to arrive",
                 ),
             },
             _ = st.cancel.cancelled() => return shutting_down(),
@@ -565,11 +617,21 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
     } else {
         None
     };
+    let owner = route.public.then(|| route.student.clone());
     req.extensions_mut().insert(route);
     let res = match st.service.clone().oneshot(req).await {
         Ok(res) => res,
         Err(never) => match never {},
     };
+    if opens_session
+        && let Some(owner) = owner
+        && let Some(id) = res
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+    {
+        st.sessions.set_owner(id, owner);
+    }
     // Lost the race for the last place (two `initialize`s passed the check above at once):
     // `BoundedSessions` refused the session and `rmcp` answered 500.
     if opens_session && res.status() == StatusCode::INTERNAL_SERVER_ERROR && st.sessions.is_full() {
@@ -609,7 +671,7 @@ fn too_many_sessions() -> Response {
 mod sessions {
     //! `rmcp`'s in-memory session manager with a hard cap on live sessions.
 
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
@@ -648,6 +710,8 @@ mod sessions {
         inner: LocalSessionManager,
         max: usize,
         slots: Mutex<Slots>,
+        /// Public mode: the account that opened each session.
+        owners: Mutex<HashMap<SessionId, String>>,
     }
 
     /// Releases a reservation, also when the create future is dropped part-way.
@@ -671,6 +735,27 @@ mod sessions {
                 inner,
                 max,
                 slots: Mutex::default(),
+                owners: Mutex::default(),
+            }
+        }
+
+        /// The account that opened a session (public mode), if it is recorded.
+        pub fn owner(&self, id: &str) -> Option<String> {
+            self.owners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(id)
+                .cloned()
+        }
+
+        /// Records the account that opened a live session.
+        pub fn set_owner(&self, id: &str, account: String) {
+            let id: SessionId = id.into();
+            if lock(&self.slots).live.contains(&id) {
+                self.owners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id, account);
             }
         }
 
@@ -719,6 +804,10 @@ mod sessions {
         async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
             let closed = self.inner.close_session(id).await;
             lock(&self.slots).live.remove(id);
+            self.owners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(id);
             Ok(closed?)
         }
 

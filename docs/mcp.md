@@ -182,7 +182,8 @@ than a header because a Claude Desktop custom connector is configured with a URL
 set headers; a path also keeps the student visible in every client config and log line. Each
 session is pinned to the student of its first tool call: the same `Mcp-Session-Id` sent to
 another student's URL gets an `invalid_input` tool error (`this MCP session belongs to another
-student`), and nothing is created for that student. The pin is set before the call runs, so a
+student`), and nothing is created for that student. (In public mode a session is bound to its
+account at `initialize` instead, and every verb is checked; see *Hosted*.) The pin is set before the call runs, so a
 first call that fails (a bad argument, say) still pins the session to its student.
 
 **Every new student URL creates a store.** There is no sign-in: the first tool call through
@@ -348,17 +349,17 @@ crate over `reqwest`.
 | `/students/{identity}/mcp` | 404 `not_found` in public mode: the student is never chosen by the URL |
 | `GET /.well-known/oauth-protected-resource/mcp` | Protected Resource Metadata (RFC 9728) for `https://HOST/mcp`. Also at `/.well-known/oauth-protected-resource` (for the origin as the resource; a token asked for with either is bound to `/mcp`) |
 | `GET /.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414). Issuer `https://HOST` |
-| `POST /oauth/register` | Dynamic Client Registration (RFC 7591): public clients only (`token_endpoint_auth_method` `none`), ids `kc_…` |
-| `GET /oauth/authorize` | Authorization request: `response_type=code`, PKCE `S256` required, `state`, `scope` (`keystone`, `offline_access`), `resource` (RFC 8707) |
+| `POST /oauth/register` | Dynamic Client Registration (RFC 7591): public clients only (`token_endpoint_auth_method` `none`), ids `kc_…`. At most 4 KiB, 5 `redirect_uris` of at most 1024 bytes, a `client_name` of at most 64 characters with no control, zero-width or bidi characters |
+| `GET /oauth/authorize` | Authorization request: `response_type=code`, PKCE `S256`, `state` and `resource` (RFC 8707) all required, `scope` (`keystone`, `offline_access`). Other methods (HEAD included) are 405 and start nothing |
 | `GET /oauth/github/callback` | GitHub's redirect back (register this as the GitHub OAuth app's callback) |
 | `POST /oauth/consent` | The consent page's answer (CSRF token, `Origin` checked) |
 | `POST /oauth/token` | `authorization_code` (with `code_verifier`, `redirect_uri`, `resource`) and `refresh_token`. Form body only |
 | `POST /oauth/revoke` | Token revocation (RFC 7009): revokes the whole grant. Always 200 |
-| `GET /auth/login?next=/path` | Dashboard sign-in (same GitHub flow, no consent page) |
+| `GET /auth/login?next=/path` | Dashboard sign-in (same GitHub flow, no consent page). Other methods are 405 |
 | `GET /auth/me` | `{student, login, csrf}` for the dashboard session, else 401 |
 | `GET`/`POST /auth/logout` | Sign out (the POST needs the CSRF token and our `Origin`) |
 | `GET /healthz` | `{"status":"ok","commit":"<git sha>"}`; the commit is `KEYSTONE_COMMIT` at build time, else `git rev-parse HEAD`, else `unknown` |
-| `/`, `/students/…`, `/api/…` | The dashboard, for the signed-in student's own data only (`docs/dashboard.md`) |
+| `/`, `/students/{id}`, `/api/…` | The dashboard, for the signed-in student's own data only (`docs/dashboard.md`). Only a GET of a real page (`/` or `/students/{id}`) without a session is redirected to sign in; any other unknown path, `/.well-known/…` included, is a plain 404 |
 
 A request to `/mcp` without a token gets 401 with
 `WWW-Authenticate: Bearer resource_metadata="https://HOST/.well-known/oauth-protected-resource/mcp", scope="keystone"`;
@@ -371,24 +372,39 @@ the query string.
 1. The client gets the 401, reads the resource metadata, then the authorization server metadata.
 2. It registers (DCR), or uses a Client ID Metadata Document URL as its `client_id` (below).
 3. It sends the student's browser to `/oauth/authorize` with a PKCE `S256` challenge, `state` and
-   `resource=https://HOST/mcp`. Keystone checks the client and the **exact** `redirect_uri` (a
+   `resource=https://HOST/mcp`, all three **required** (claude.ai and `rmcp` send them; without
+   `state` the error goes back with no `state`, without `resource` it is `invalid_target`).
+   Keystone checks the client and the **exact** `redirect_uri` (a
    registered `http://localhost`/`127.0.0.1`/`[::1]` redirect matches on any port, as RFC 8252
    says for native apps; nothing else is relaxed: no prefix, trailing-slash or case folding).
    A bad client or redirect shows an error page and never redirects; other errors go back to the
    client with `error`, `state` and `iss`.
-4. Keystone keeps the request in a short-lived server-side flow (10 minutes) keyed by a random
+4. Keystone keeps the request in a short-lived server-side flow keyed by a random
    `__Host-keystone-flow` cookie, and sends the browser to GitHub with its own `state` and PKCE.
+   A flow that has not come back from GitHub lasts 5 minutes; once it has, the consent page has
+   10. The flow table is bounded (*Abuse limits* below).
 5. GitHub sends the browser back to `/oauth/github/callback`. Keystone checks the `state`
    against the flow cookie (constant time; a callback in another browser is refused, so nobody
    can sign a victim in as themselves), redeems GitHub's code, reads `GET /user` and drops the
-   GitHub token. No GitHub scope is requested: only the public profile is read.
-6. A **consent page** names the client, the host it will send the student back to (with a
-   warning for a loopback redirect), the GitHub login and the store id, and asks for a time zone
+   GitHub token. No GitHub scope is requested: only the public profile is read. With an
+   allowlist (below), an account not on it gets a 403 page saying the server is invitation-only,
+   and nothing (no account, no store, no session) is created. Reloading the callback after this
+   step (a replayed `code`) shows the same consent page again and never deletes the flow; a
+   second exchange running at once gets 409.
+6. A **consent page** names the client (a registered client's name is marked "unverified,
+   self-declared", since any app can register under any name; control, zero-width and bidi
+   characters are refused in names at registration), the full origin it will send the student
+   back to (scheme, host and port, default ports included, with a warning for a loopback
+   redirect), the GitHub login and the store id, and asks for a time zone
    (filled in from the browser). The spec requires consent here, because Keystone proxies one
    static GitHub app for many dynamically registered clients; without it a malicious client
    could ride an earlier GitHub approval.
 7. Allow: a code (60 s, single use) goes to the client's `redirect_uri` with `state` and `iss`
-   (RFC 9207). Deny: `access_denied`.
+   (RFC 9207). Deny: `access_denied`. The flow is taken out of the table atomically, so two
+   answers at once (a double click) issue one code; the other gets 409. The redirect is a 302,
+   except to an IPv6 loopback redirect (`http://[::1]:PORT/…`): a CSP `form-action` source
+   cannot name an IPv6 address, so that answer is a small page with a link and a
+   `Refresh: 0` header instead.
 8. The client redeems the code at `/oauth/token` with the PKCE verifier, the same `redirect_uri`
    and `client_id`, and `resource`. It gets an access token (1 hour) and a refresh token.
 
@@ -396,9 +412,14 @@ the query string.
 
 The identity is GitHub's **numeric user id**, which never changes (a login can be renamed and
 then claimed by someone else). The store id is `gh-<id>`, so the GitHub user `ann` with id 1001
-studies in `gh-1001.rl`. The login is shown on pages but never used to find a store. `gh-` ids
-are valid store ids and do not collide with loopback ids that went through hashing (those end in
-`-` and 16 hex digits).
+studies in `gh-1001.rl`. The login is shown on pages but never used to find a store.
+
+`gh-<digits>` is also a valid loopback identity, so a loopback student named `gh-1001` would
+study in the same file as GitHub user 1001. This is documented rather than refused: loopback mode
+has no sign-in and already gives whoever reaches it every store in the data directory, the two
+modes cannot have the same store open at once (a `.rl` is locked whole), and refusing the name
+in loopback mode would break nothing but would not protect anything either. An operator who
+moves a data directory between modes should not name loopback students `gh-<digits>`.
 
 A new store's time zone is the one chosen on the consent page, stored with the grant; a `?tz=` on
 `/mcp` wins over it; else the server's `--timezone`. Both go through the T3.2 zone check. As in
@@ -413,14 +434,19 @@ loopback mode the zone matters only when the store is created, on the first tool
 | Refresh token | 30 days, rotated on every use | `ksr_…`. Using an old one again revokes the whole family (every token of that grant) |
 | Grant (a sign-in) | 90 days at most | Refreshing cannot extend a family past this; then the student signs in again |
 | Dashboard session | 7 days | `__Host-keystone-session` cookie: `HttpOnly; Secure; SameSite=Lax; Path=/` |
-| Sign-in flow | 10 minutes | In memory only (lost on restart: the student starts again) |
-| Registered client | Kept while it holds a grant; one with no grant is removed a day after registering | claude.ai registers a new client per connection |
+| Sign-in flow | 5 minutes until GitHub's callback, then 10 for the consent page | In memory only (lost on restart: the student starts again) |
+| Registered client | Kept while it holds a grant; one with no grant is removed an hour after registering, or sooner when the unused-client cap evicts it | claude.ai registers a new client per connection |
 
 Tokens are 256 random bits. **Only SHA-256 hashes** of codes, tokens and session cookies are
 stored, so a copy of the auth store holds nothing usable; secrets are compared in constant time
-(`subtle`) after the lookup. Refresh reuse has **no grace window**: if a refresh response is lost
-in transit, the client's next refresh looks like reuse and the student signs in again. That is
-the cost of detecting a stolen refresh token at once.
+(`subtle`) after the lookup.
+
+**Refresh grace window.** A rotated refresh token presented again **within 10 s** of its
+rotation, by the same client, while its family is live, rotates once more instead of counting as
+reuse (at most 3 times). That covers a lost response and two refreshes racing from one client
+(a test fires three at once; all succeed). Each such rotation is a branch of the same family.
+After 10 s, or past 3, it is reuse and **revokes the whole family**, every branch included. The
+window is short so a thief who replays a stolen token later is still caught.
 
 The auth state lives in its own Relate store, `<data>/.auth/auth.rl` (`--auth-store PATH` to move
 it), outside the student list, with its own named queries in `auth_queries/` (the same
@@ -436,11 +462,28 @@ GitHub id, the latest login, first and last sign-in) are kept.
   is a loopback `Host` for `GET /healthz`, for the container's health check; every other path on
   a loopback or foreign `Host` is 403 `forbidden_host`.
 * **`Origin`**, when present, must be `https://HOST` exactly, else 403 (`/mcp`, consent, logout).
-* **`X-Forwarded-*` is ignored entirely.** The external URL is configuration
+* **`Host`** must name a numeric port if it names one (`HOST:http` is 403).
+* **`X-Forwarded-*` and `Forwarded` are ignored entirely.** The external URL is configuration
   (`https://` + `--public-host`), not something a request can claim, so a spoofed
-  `X-Forwarded-Host` or `-Proto` cannot change issuer, audience, redirect or cookie decisions.
-  Cookies are always `Secure` (the proxy terminates TLS; the browser only ever sees https). The
-  client address is not used for anything, so there is no need to trust a forwarded one.
+  `X-Forwarded-Host` or `-Proto` cannot change issuer, audience, redirect or cookie decisions
+  (a test sends them and checks the issuer and the host check). Cookies are always `Secure`
+  (the proxy terminates TLS; the browser only ever sees https).
+* **Client address**, for the rate limits only: the TCP peer, unless `--client-ip-header NAME`
+  names a header to take it from. Behind Cloudflare and Traefik the peer is always the proxy, so
+  set `--client-ip-header CF-Connecting-IP` there (Cloudflare sets it and overwrites any value a
+  client sends). **Only name a header that the proxy in front always sets and overwrites**, and
+  only when nothing can reach Keystone except through that proxy; otherwise a client can claim
+  any address. One valid IP address in that header is used; anything else (missing, repeated,
+  not an address) falls back to the peer. `Host`, `Authorization` and `Cookie` are refused as
+  the header. An IPv6 address is keyed by its /64, and an IPv4-mapped one as IPv4.
+* **Slow clients.** Public mode runs its own `hyper` accept loop with a **20 s header read
+  timeout** (a connection that has not sent its request head by then is closed: slowloris), and
+  POST bodies on the OAuth endpoints and `/mcp` must arrive within 20 s too (408). Loopback mode
+  keeps `axum::serve`.
+* **No CORS.** No endpoint sends `Access-Control-Allow-*`, so a web page cannot read Keystone's
+  responses cross-origin. claude.ai runs registration, the token exchange and MCP from its
+  servers, and Claude Code is not a browser, so nothing needs CORS; MCP clients that run in a
+  browser are not supported.
 * Pages carry a CSP with script and style hashes, `frame-ancestors 'none'` and a per-page
   `form-action`; every response is `no-store`, `nosniff`, `no-referrer`, `X-Frame-Options: DENY`.
 
@@ -452,11 +495,13 @@ GitHub id, the latest login, first and last sign-in) are kept.
 | GitHub OAuth app client id | `KEYSTONE_GITHUB_CLIENT_ID` |
 | GitHub OAuth app secret | `KEYSTONE_GITHUB_CLIENT_SECRET`, or a file: `KEYSTONE_GITHUB_CLIENT_SECRET_FILE` or `--github-client-secret-file PATH` (for container secrets) |
 | Auth store | `--auth-store PATH` (default `<data>/.auth/auth.rl`) |
-| CIMD origins | `--cimd-origin https://claude.ai` (repeatable; default none) |
+| CIMD prefixes | `--cimd-origin https://claude.ai/oauth/` (repeatable; a URL prefix ending in `/`, or a bare origin; default none) |
+| Allowlist | `--allow-github-id ID`, `--allow-github-login LOGIN` (both repeatable), `--allow-github-file PATH` (one entry per line, `#` comments), or `KEYSTONE_ALLOW_GITHUB` (comma separated) and `KEYSTONE_ALLOW_GITHUB_FILE`. A number is an id; anything else a login. Default: none, which means **open sign-up** |
+| Client address header | `--client-ip-header CF-Connecting-IP` (default none: the TCP peer) |
 | Commit in `/healthz` | `KEYSTONE_COMMIT` at **build** time (a container build has no `.git`) |
 
 Public mode **refuses to start** unless both GitHub values are set; half a configuration is an
-error too. The secret is never logged. Nothing about the app is in the repository.
+error too, and so is any public-mode flag without `--public-host`. The secret is never logged. Nothing about the app is in the repository.
 
 The GitHub OAuth app (created by the operator, not by Keystone) needs the callback URL
 `https://keystone.nryn.dev/oauth/github/callback`.
@@ -465,6 +510,47 @@ The GitHub OAuth app (created by the operator, not by Keystone) needs the callba
 KEYSTONE_GITHUB_CLIENT_ID=... KEYSTONE_GITHUB_CLIENT_SECRET_FILE=/run/secrets/github \
   keystone serve --http --public-host keystone.nryn.dev --addr 0.0.0.0:7878 --data /data
 ```
+
+### Who may sign in
+
+**Without an allowlist, sign-up is open:** anyone with a GitHub account can sign in and get a
+store, and the server logs a warning at startup saying so. With one, only the listed accounts
+get in; everyone else sees the invitation-only page after GitHub, and nothing is created for
+them. Prefer ids (`gh api users/LOGIN --jq .id`): a login can be renamed and then claimed by
+someone else, an id never changes. Removing an entry locks that account out at once: its tokens
+and sessions are refused (401 / sign-in again) and its dashboard streams end within the session
+recheck (30 s). Per-store and global size caps are T7.2 (#30); until then an open server can be
+filled by sign-ups.
+
+### Abuse limits
+
+Everything an anonymous client can make Keystone hold is bounded, per client address (above)
+where it can be:
+
+| What | Limit (default) |
+|---|---|
+| Sign-in starts (`/oauth/authorize`, `/auth/login`) | 10 at once, then 1 every 6 s, per address (429 `rate_limited` with `Retry-After`) |
+| Flows in progress | 5 per address: a sixth evicts **that address's** oldest flow, so a flood from one address never refuses another; 10 000 in all (the oldest goes) |
+| Registration (`/oauth/register`) | 20 at once, then 1 every 6 s, per address (429 `slow_down`) |
+| Clients that hold no grant | 500; a new registration past that evicts the oldest (logged); each is removed an hour after registering. A client with a grant is never evicted |
+| Token, revoke, callback and consent calls | 60 at once, then 1 a second, per address (429; `slow_down` on the OAuth endpoints) |
+| OAuth request bodies | 16 KiB (413); a registration 4 KiB |
+| CIMD fetches | One at a time per server (single flight), cached per `max-age` between 60 s and an hour; a failed fetch is cached for 30 s |
+| Dashboard event streams | 4 per account (429 `too_many_streams`) |
+| Request head, request body | 20 s each |
+
+claude.ai makes its registration and token calls from Anthropic's servers, so all claude.ai users
+share a few addresses for those two limits: the registration and token limits are sized for
+that, and a sign-in start comes from the student's own browser. The rate limiter keeps at most
+100 000 addresses and drops full buckets first.
+
+### MCP sessions in public mode
+
+An MCP session is **bound to its account** when `initialize` creates it. A POST, GET or DELETE
+with that `Mcp-Session-Id` and another account's token is 404 `session_not_found` (the same as
+an unknown session, so a session id says nothing about who owns it), and the owner's session
+is untouched. Inside the tools the loopback pin still applies, with the message `this MCP
+session belongs to another account: start a new session`.
 
 ### Connecting claude.ai
 
@@ -483,16 +569,24 @@ then `/mcp` in Claude Code to sign in. The dashboard is `https://keystone.nryn.d
 * **Registration.** The spec prefers Client ID Metadata Documents, with DCR as the fallback. DCR
   is on; CIMD is implemented but **off unless `--cimd-origin` lists trusted origins**: fetching
   arbitrary client URLs from the server is server-side request forgery waiting to happen, and
-  claude.ai falls back to DCR when the metadata says CIMD is unsupported. A CIMD fetch follows no
-  redirects, times out after 5 s, reads at most 64 KiB, requires `client_id` to equal the URL and
-  public-client auth, and is cached per `max-age` (at most an hour).
+  claude.ai falls back to DCR when the metadata says CIMD is unsupported. A `client_id` is
+  fetched only if it starts with a configured **prefix** (origin and path, so
+  `https://claude.ai/oauth/` does not trust every page on claude.ai) and is already in its
+  canonical spelling (the parsed URL must equal the string, so the stored and requested ids are
+  the same). The fetch follows no redirects, times out after 5 s, reads at most 64 KiB,
+  requires a JSON `Content-Type` (`application/json` or `+json`), `client_id` equal to the URL
+  and public-client auth, and is single-flight and cached as above.
 * **Scopes.** One scope, `keystone`. `offline_access` is accepted and advertised by the
   authorization server but refresh tokens are issued regardless (MCP clients rely on them).
 * **No JWTs.** Tokens are opaque and looked up; the resource and the authorization server are one
   process, so there is nothing to gain from self-contained tokens and revocation is immediate.
 * **Two resource metadata documents.** Clients that strip the path find the origin's; the token
   is bound to `/mcp` either way.
-* **Refresh reuse is strict** (no grace window), as above.
+* **Refresh reuse has a 10 s grace window**, as above, for lost responses and racing
+  refreshes.
+* **Upstream URLs are not configurable** from the command line. The tests point
+  `GithubConfig.endpoints` at a fake GitHub through `serve::start`; the binary always uses
+  github.com, so a stray flag cannot send students' sign-ins elsewhere.
 
 ## Tools
 

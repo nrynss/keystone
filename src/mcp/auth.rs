@@ -22,6 +22,7 @@
 
 pub mod cimd;
 pub mod github;
+pub mod limits;
 pub mod oauth;
 mod pages;
 pub mod session;
@@ -29,13 +30,14 @@ pub mod store;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -48,6 +50,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub use github::{GithubConfig, GithubEndpoints, GithubUser, Secret};
+pub use limits::{ClientIp, ClientKey, Limiter, Rate};
 pub use store::{AuthStore, TokenInfo};
 
 use crate::dashboard::is_loopback_host;
@@ -120,8 +123,13 @@ pub struct Lifetimes {
     pub grant: i64,
     /// A dashboard session.
     pub session: i64,
-    /// A sign-in in progress (GitHub and the consent page).
+    /// A sign-in that has not come back from GitHub yet.
+    pub flow_pending: i64,
+    /// A sign-in back from GitHub, waiting on the consent page.
     pub flow: i64,
+    /// How long the immediately previous refresh token still rotates (a lost response, or two
+    /// refreshes at once from one client) instead of counting as reuse.
+    pub refresh_grace: i64,
 }
 
 impl Default for Lifetimes {
@@ -132,8 +140,114 @@ impl Default for Lifetimes {
             refresh: 30 * 86_400,
             grant: 90 * 86_400,
             session: 7 * 86_400,
+            flow_pending: 300,
             flow: 600,
+            refresh_grace: 10,
         }
+    }
+}
+
+/// Abuse limits on what anyone can reach without signing in (`docs/mcp.md`, "Limits").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// New sign-ins (`/oauth/authorize`, `/auth/login`) per client address.
+    pub flows: Rate,
+    /// Client registrations per client address.
+    pub register: Rate,
+    /// Other sign-in calls (callback, consent, token, revoke) per client address.
+    pub calls: Rate,
+    /// Sign-ins in progress per client address; a new one evicts that address's oldest.
+    pub flows_per_client: usize,
+    /// Sign-ins in progress in all; a new one evicts the oldest.
+    pub max_flows: usize,
+    /// Registered clients that hold no grant yet; a new registration evicts the oldest.
+    pub max_unused_clients: usize,
+    /// A registered client with no grant is removed this long after registering (seconds).
+    pub unused_client_s: i64,
+    /// Open dashboard event streams per account.
+    pub streams_per_account: usize,
+    /// How long a request's headers, and an auth or MCP request's body, may take to arrive.
+    pub read_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            flows: Rate::new(10, Duration::from_secs(6)),
+            // claude.ai registers from a few shared server addresses: 10 a minute after a burst
+            // of 20. The unused-client cap, not this rate, bounds what registration can store.
+            register: Rate::new(20, Duration::from_secs(6)),
+            calls: Rate::new(60, Duration::from_secs(1)),
+            flows_per_client: 5,
+            max_flows: 10_000,
+            max_unused_clients: 500,
+            unused_client_s: 3600,
+            streams_per_account: 4,
+            read_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// Who may sign in. Empty: anyone with a GitHub account (open sign-up).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Allowlist {
+    /// GitHub numeric user ids (stable).
+    pub ids: Vec<u64>,
+    /// GitHub logins, compared without case. A login can be renamed and then claimed by someone
+    /// else, so ids are the safer entry.
+    pub logins: Vec<String>,
+}
+
+impl Allowlist {
+    /// Parses entries (a number is an id, anything else a login), from flags, a comma-separated
+    /// environment variable or a file (one per line, `#` starts a comment).
+    pub fn add_entries(&mut self, text: &str) -> Result<(), String> {
+        for entry in text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .flat_map(|l| l.split(','))
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            self.add(entry)?;
+        }
+        Ok(())
+    }
+
+    pub fn add(&mut self, entry: &str) -> Result<(), String> {
+        let entry = entry.trim().trim_start_matches('@');
+        if let Ok(id) = entry.parse::<u64>() {
+            if id == 0 {
+                return Err("a GitHub user id is never 0".into());
+            }
+            self.ids.push(id);
+            return Ok(());
+        }
+        // GitHub logins: 1 to 39 of letters, digits and single hyphens, not at either end.
+        let ok = !entry.is_empty()
+            && entry.len() <= 39
+            && !entry.starts_with('-')
+            && !entry.ends_with('-')
+            && !entry.contains("--")
+            && entry
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !ok {
+            return Err(format!("`{entry}` is neither a GitHub user id nor a login"));
+        }
+        self.logins.push(entry.to_ascii_lowercase());
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.logins.is_empty()
+    }
+
+    /// Whether this account may sign in (always, when the list is empty).
+    pub fn allows(&self, id: u64, login: Option<&str>) -> bool {
+        self.is_empty()
+            || self.ids.contains(&id)
+            || login.is_some_and(|l| self.logins.iter().any(|a| a.eq_ignore_ascii_case(l)))
     }
 }
 
@@ -151,12 +265,22 @@ pub struct PublicConfig {
     /// The auth store. Default `{data}/.auth/auth.rl` (a hidden directory, so it is never
     /// listed as a student).
     pub auth_store: Option<PathBuf>,
-    /// Origins whose Client ID Metadata Documents are fetched (none: CIMD off, DCR only).
+    /// URL prefixes (an origin and a path ending in `/`, e.g. `https://claude.ai/oauth/`) under
+    /// which Client ID Metadata Documents are fetched (none: CIMD off, DCR only).
     pub cimd_origins: Vec<String>,
+    /// Who may sign in (empty: anyone with a GitHub account).
+    pub allow: Allowlist,
+    /// The header a trusted proxy puts the client's address in (`CF-Connecting-IP`); `None`:
+    /// the TCP peer ([`limits`]).
+    pub client_ip_header: Option<String>,
+    pub limits: Limits,
     pub lifetimes: Lifetimes,
     pub clock: AuthClock,
     /// How often expired codes, tokens, sessions and unused clients are removed.
     pub cleanup_every: Duration,
+    /// How often an open dashboard event stream checks that its session is still live (a
+    /// sign-out ends it at once).
+    pub session_recheck: Duration,
 }
 
 impl PublicConfig {
@@ -167,9 +291,13 @@ impl PublicConfig {
             github: None,
             auth_store: None,
             cimd_origins: Vec::new(),
+            allow: Allowlist::default(),
+            client_ip_header: None,
+            limits: Limits::default(),
             lifetimes: Lifetimes::default(),
             clock: AuthClock::system(),
             cleanup_every: Duration::from_secs(600),
+            session_recheck: Duration::from_secs(30),
         }
     }
 }
@@ -292,10 +420,14 @@ fn request_host<B>(req: &axum::http::Request<B>) -> Option<String> {
     }
 }
 
-/// The lowercase host name of a `Host` value (port dropped); `None` if it does not parse.
+/// The lowercase host name of a `Host` value (port dropped); `None` if it does not parse, has
+/// user info, or has a port that is not a number.
 fn hostname(host: &str) -> Option<String> {
     let a: axum::http::uri::Authority = host.parse().ok()?;
     if a.as_str().contains('@') {
+        return None;
+    }
+    if a.as_str().len() > a.host().len() && a.port_u16().is_none() {
         return None;
     }
     Some(a.host().trim_end_matches('.').to_ascii_lowercase())
@@ -349,56 +481,122 @@ struct Flow {
     expires_s: i64,
     /// Set once GitHub has said who it is.
     user: Option<GithubUser>,
+    /// GitHub's code is being exchanged right now (a second callback must not exchange again).
+    exchanging: bool,
     /// The consent form's CSRF token.
     csrf: String,
+    /// Who started it (the per-client cap).
+    client: ClientKey,
+    /// Insertion order (eviction takes the oldest).
+    seq: u64,
 }
 
-/// Most sign-ins in progress at once (each lives 10 minutes).
-const MAX_FLOWS: usize = 10_000;
+/// What a GitHub callback finds.
+enum Callback {
+    /// Go ahead and exchange GitHub's code (the flow is now marked as exchanging).
+    Exchange(Flow),
+    /// Already back from GitHub (a reload of the callback): show the consent page again.
+    Done(Flow),
+    /// Another callback for this flow is exchanging the code right now.
+    Busy,
+    /// No such live flow.
+    Gone,
+}
+
+#[derive(Default)]
+struct FlowTable {
+    map: HashMap<String, Flow>,
+    seq: u64,
+}
 
 /// Sign-ins in progress, keyed by the hash of their cookie value. In memory: a restart only
-/// makes a sign-in under way start again.
+/// makes a sign-in under way start again. Bounded per client address and in all, by evicting
+/// the oldest, so a flood can push out its own flows but never refuses anyone a new one.
 #[derive(Default)]
-struct Flows(Mutex<HashMap<String, Flow>>);
+struct Flows(Mutex<FlowTable>);
 
 impl Flows {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Flow>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FlowTable> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stores a flow; returns its cookie value, or `None` when too many are in progress.
-    fn insert(&self, flow: Flow, now_s: i64) -> Option<String> {
-        let mut m = self.lock();
-        if m.len() >= MAX_FLOWS {
-            m.retain(|_, f| f.expires_s > now_s);
-            if m.len() >= MAX_FLOWS {
-                return None;
+    /// Stores a flow; returns its cookie value.
+    fn insert(&self, mut flow: Flow, now_s: i64, limits: &Limits) -> String {
+        let mut t = self.lock();
+        t.seq += 1;
+        flow.seq = t.seq;
+        let mut mine: Vec<(u64, String)> = t
+            .map
+            .iter()
+            .filter(|(_, f)| f.client == flow.client)
+            .map(|(k, f)| (f.seq, k.clone()))
+            .collect();
+        if mine.len() >= limits.flows_per_client.max(1) {
+            mine.sort();
+            let extra = mine.len() + 1 - limits.flows_per_client.max(1);
+            for (_, k) in mine.into_iter().take(extra) {
+                t.map.remove(&k);
+            }
+        }
+        if t.map.len() >= limits.max_flows.max(1) {
+            t.map.retain(|_, f| f.expires_s > now_s);
+            while t.map.len() >= limits.max_flows.max(1) {
+                let oldest = t
+                    .map
+                    .iter()
+                    .min_by_key(|(_, f)| f.seq)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => t.map.remove(&k),
+                    None => break,
+                };
             }
         }
         let id = random_token("ksf_");
-        m.insert(hash(&id), flow);
-        Some(id)
+        t.map.insert(hash(&id), flow);
+        id
     }
 
     fn get(&self, id: &str, now_s: i64) -> Option<Flow> {
         self.lock()
+            .map
             .get(&hash(id))
             .filter(|f| f.expires_s > now_s)
             .cloned()
     }
 
+    /// Claims a flow for its GitHub callback.
+    fn begin_callback(&self, id: &str, now_s: i64) -> Callback {
+        let mut t = self.lock();
+        let Some(f) = t.map.get_mut(&hash(id)).filter(|f| f.expires_s > now_s) else {
+            return Callback::Gone;
+        };
+        if f.user.is_some() {
+            return Callback::Done(f.clone());
+        }
+        if f.exchanging {
+            return Callback::Busy;
+        }
+        f.exchanging = true;
+        Callback::Exchange(f.clone())
+    }
+
     fn update(&self, id: &str, f: impl FnOnce(&mut Flow)) {
-        if let Some(flow) = self.lock().get_mut(&hash(id)) {
+        if let Some(flow) = self.lock().map.get_mut(&hash(id)) {
             f(flow);
         }
     }
 
     fn remove(&self, id: &str) -> Option<Flow> {
-        self.lock().remove(&hash(id))
+        self.lock().map.remove(&hash(id))
     }
 
     fn purge(&self, now_s: i64) {
-        self.lock().retain(|_, f| f.expires_s > now_s);
+        self.lock().map.retain(|_, f| f.expires_s > now_s);
+    }
+
+    fn len(&self) -> usize {
+        self.lock().map.len()
     }
 }
 
@@ -414,6 +612,15 @@ pub struct Auth {
     clock: AuthClock,
     /// The server default zone (for the consent page's zone field).
     default_tz: String,
+    allow: Allowlist,
+    limits: Limits,
+    client_ip: ClientIp,
+    flow_limit: Limiter,
+    register_limit: Limiter,
+    call_limit: Limiter,
+    /// Hashes of dashboard sessions just signed out (open event streams end on them).
+    logouts: tokio::sync::broadcast::Sender<String>,
+    session_recheck: Duration,
     stop: CancellationToken,
     cleaner: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -443,8 +650,15 @@ impl Auth {
         let origins = cfg
             .cimd_origins
             .iter()
-            .map(|o| cimd::parse_origin(o))
+            .map(|o| cimd::parse_prefix(o))
             .collect::<Result<Vec<_>, _>>()?;
+        let client_ip = ClientIp::new(cfg.client_ip_header.as_deref())?;
+        if cfg.allow.is_empty() {
+            tracing::warn!(
+                "public mode with open sign-up: any GitHub account can sign in and create a \
+                 study record (set --allow-github-id or --allow-github-login to restrict it)"
+            );
+        }
         let github = github::Github::new(gh, &format!("{}/oauth/github/callback", settings.base))?;
         let path = cfg
             .auth_store
@@ -460,6 +674,14 @@ impl Auth {
             flows: Flows::default(),
             clock: cfg.clock.clone(),
             default_tz: default_tz.to_string(),
+            allow: cfg.allow.clone(),
+            limits: cfg.limits,
+            client_ip,
+            flow_limit: Limiter::new(cfg.limits.flows),
+            register_limit: Limiter::new(cfg.limits.register),
+            call_limit: Limiter::new(cfg.limits.calls),
+            logouts: tokio::sync::broadcast::channel(1024).0,
+            session_recheck: cfg.session_recheck,
             stop: CancellationToken::new(),
             cleaner: Mutex::new(None),
         });
@@ -480,12 +702,39 @@ impl Auth {
         self.clock.now()
     }
 
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// Sign-ins in progress (for tests and the log).
+    pub fn flows_in_progress(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Whether a GitHub account may sign in (the allowlist; everyone when it is empty).
+    pub fn allows(&self, user: &GithubUser) -> bool {
+        self.allow.allows(user.id, Some(&user.login))
+    }
+
+    /// Whether an account (`gh-<id>`) that signed in earlier is still allowed: an allowlist
+    /// changed by a restart applies to tokens and sessions issued before it.
+    fn account_allowed(&self, account: &str, login: Option<&str>) -> bool {
+        if self.allow.is_empty() {
+            return true;
+        }
+        account
+            .strip_prefix("gh-")
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_some_and(|id| self.allow.allows(id, login))
+    }
+
     /// Runs one cleanup now (the task runs it every `cleanup_every`).
     pub async fn cleanup(&self) -> Result<store::Cleaned, String> {
         let now = self.now();
         self.flows.purge(now);
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.cleanup(now))
+        let keep = self.limits.unused_client_s;
+        tokio::task::spawn_blocking(move || store.cleanup(now, keep))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
@@ -610,6 +859,13 @@ impl Auth {
                 "the access token was not issued for this resource",
             ));
         }
+        if !self.account_allowed(&info.account, info.login.as_deref()) {
+            return Err(self.challenge(
+                StatusCode::UNAUTHORIZED,
+                Some("invalid_token"),
+                "this account may no longer sign in to this server",
+            ));
+        }
         if !info.scope.split(' ').any(|s| s == SCOPE) {
             return Err(self.challenge(
                 StatusCode::FORBIDDEN,
@@ -676,10 +932,14 @@ async fn cleanup_loop(auth: Arc<Auth>, every: Duration) {
     }
 }
 
-/// `Host` check and security headers for the auth routes.
+/// Largest body of an auth request (registration, token, revocation and the forms).
+const MAX_AUTH_BODY: usize = 16 * 1024;
+
+/// `Host` check, the client's address and its rate limits, a bounded and timed body read, then
+/// security headers, for the auth routes.
 async fn guard(State(auth): State<Arc<Auth>>, req: Request, next: Next) -> Response {
     let mut res = if auth.host_ok(&req) {
-        next.run(req).await
+        limited(&auth, req, next).await
     } else {
         (
             StatusCode::FORBIDDEN,
@@ -707,6 +967,67 @@ async fn guard(State(auth): State<Arc<Auth>>, req: Request, next: Next) -> Respo
         );
     }
     res
+}
+
+async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
+    let key = auth.client_ip.key(
+        req.headers(),
+        req.extensions().get::<ConnectInfo<SocketAddr>>(),
+    );
+    req.extensions_mut().insert(key);
+    let path = req.uri().path();
+    let method = req.method().clone();
+    let starts_flow = matches!(path, "/oauth/authorize" | "/auth/login");
+    if starts_flow && method != Method::GET {
+        // HEAD (which axum routes to GET handlers) and the rest start nothing.
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, HeaderValue::from_static("GET"))],
+        )
+            .into_response();
+    }
+    let limiter = match path {
+        _ if starts_flow => Some((&auth.flow_limit, false)),
+        "/oauth/register" => Some((&auth.register_limit, true)),
+        "/oauth/token" | "/oauth/revoke" => Some((&auth.call_limit, true)),
+        "/oauth/github/callback" | "/oauth/consent" => Some((&auth.call_limit, false)),
+        _ => None,
+    };
+    if let Some((limiter, oauth)) = limiter
+        && let Err(wait) = limiter.check(key)
+    {
+        tracing::debug!(client = %key.ip(), path, "rate limited");
+        return limits::too_many(wait, oauth);
+    }
+    if method == Method::POST {
+        let (parts, body) = req.into_parts();
+        let read = tokio::time::timeout(
+            auth.limits.read_timeout,
+            axum::body::to_bytes(body, MAX_AUTH_BODY),
+        )
+        .await;
+        let bytes = match read {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    axum::Json(json!({ "error": "invalid_request",
+                                       "error_description": "the body is over 16 KiB" })),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    axum::Json(json!({ "error": "invalid_request",
+                                       "error_description": "the body took too long" })),
+                )
+                    .into_response();
+            }
+        };
+        req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    next.run(req).await
 }
 
 /// `GET /healthz`: `{"status": "ok", "version", "commit"}`.
@@ -845,6 +1166,29 @@ mod tests {
         assert!(!s.host_allowed(&req("keystone.example.evil.example")));
         assert!(!s.host_allowed(&req("127.0.0.1:7878")));
         assert!(!s.host_allowed(&req("user@keystone.example")));
+        assert!(!s.host_allowed(&req("keystone.example:http")));
+        assert!(!s.host_allowed(&req("keystone.example:")));
+        assert!(!s.host_allowed(&req("keystone.example:99999")));
+        assert_eq!(
+            hostname("keystone.example:8443").as_deref(),
+            Some("keystone.example")
+        );
+    }
+
+    #[test]
+    fn allowlists() {
+        let mut a = Allowlist::default();
+        assert!(a.is_empty());
+        a.add_entries("12345, @Alice\n# a comment line\nbob-smith  # trailing\n\n")
+            .unwrap();
+        assert_eq!(a.ids, [12345]);
+        assert_eq!(a.logins, ["alice", "bob-smith"]);
+        assert!(a.allows(12345, None));
+        assert!(a.allows(1, Some("ALICE")));
+        assert!(!a.allows(2, Some("carol")));
+        for bad in ["0", "-x", "x-", "a--b", "a b", "a_b", &"x".repeat(40), "é"] {
+            assert!(Allowlist::default().add(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

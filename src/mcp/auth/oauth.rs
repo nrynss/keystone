@@ -14,25 +14,27 @@
 
 use std::sync::Arc;
 
-use axum::Form;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Form};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use url::Url;
 
 use super::store::{ClientInfo, CodeGrant, GrantError, Redeem, TokenTtl, Tokens};
 use super::{
-    Auth, FLOW_COOKIE, Flow, FlowKind, SCOPE, SCOPES_ACCEPTED, cimd, cookie, ct_eq, pages,
-    random_token, set_cookie,
+    Auth, Callback, ClientKey, FLOW_COOKIE, Flow, FlowKind, SCOPE, SCOPES_ACCEPTED, cimd, cookie,
+    ct_eq, pages, random_token, set_cookie,
 };
 
 /// Most redirect URIs per client, and the longest one.
-const MAX_REDIRECT_URIS: usize = 10;
-const MAX_URI: usize = 2000;
+const MAX_REDIRECT_URIS: usize = 5;
+const MAX_URI: usize = 1024;
 /// Longest client name, in characters.
-const MAX_CLIENT_NAME: usize = 200;
+const MAX_CLIENT_NAME: usize = 64;
+/// Largest registration request.
+const MAX_REGISTRATION: usize = 4 * 1024;
 /// Longest `state`, in bytes.
 const MAX_STATE: usize = 1024;
 
@@ -42,7 +44,7 @@ pub struct AuthzRequest {
     pub client: ClientInfo,
     /// The redirect URI exactly as the request gave it (or the only registered one).
     pub redirect_uri: String,
-    pub state: Option<String>,
+    pub state: String,
     pub challenge: String,
     pub scope: String,
 }
@@ -133,16 +135,20 @@ async fn blocking<T: Send + 'static>(
 
 // Registration ------------------------------------------------------------------------------------
 
-/// Checks redirect URIs (registration and metadata documents): 1 to 10, each at most 2000
+/// Checks redirect URIs (registration and metadata documents): 1 to 5, each at most 1024
 /// bytes, absolute, no fragment or user info, and `https`, or `http` on a loopback host (the MCP
 /// spec: "either localhost or HTTPS").
 pub fn check_redirect_uris(uris: &[String]) -> Result<Vec<String>, String> {
     if uris.is_empty() || uris.len() > MAX_REDIRECT_URIS {
-        return Err("redirect_uris must list 1 to 10 URIs".into());
+        return Err(format!(
+            "redirect_uris must list 1 to {MAX_REDIRECT_URIS} URIs"
+        ));
     }
     for u in uris {
         if u.len() > MAX_URI {
-            return Err("a redirect URI is longer than 2000 characters".into());
+            return Err(format!(
+                "a redirect URI is longer than {MAX_URI} characters"
+            ));
         }
         let url = Url::parse(u).map_err(|_| format!("`{}` is not an absolute URI", short(u)))?;
         if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
@@ -163,22 +169,45 @@ pub fn check_redirect_uris(uris: &[String]) -> Result<Vec<String>, String> {
     Ok(uris.to_vec())
 }
 
-/// Checks a client name: at most 200 characters, no control or bidi-control characters.
+/// Checks a client name: at most 64 characters, one line, and nothing that changes how text
+/// around it displays or hides characters: control characters, bidi controls (the tools' own
+/// check, `crate::mcp::tools::is_bidi_control`, plus the bidi marks) and zero-width characters.
 pub fn check_client_name(name: Option<&str>) -> Result<String, String> {
     let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok("an unnamed client".into());
     };
     if name.chars().count() > MAX_CLIENT_NAME {
-        return Err("client_name is longer than 200 characters".into());
+        return Err(format!(
+            "client_name is longer than {MAX_CLIENT_NAME} characters"
+        ));
     }
-    if name.chars().any(|c| {
-        c.is_control()
-            || ('\u{202a}'..='\u{202e}').contains(&c)
-            || ('\u{2066}'..='\u{2069}').contains(&c)
-    }) {
-        return Err("client_name has a control character".into());
+    if let Some(c) = name.chars().find(|&c| is_deceptive(c)) {
+        return Err(format!(
+            "client_name contains the invisible or control character U+{:04X}",
+            c as u32
+        ));
     }
     Ok(name.to_string())
+}
+
+/// Characters a displayed name must not carry: controls, bidi controls and marks, and
+/// zero-width or invisible formatting characters.
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || crate::mcp::tools::is_bidi_control(c)
+        || matches!(
+            c,
+            '\u{061C}'                  // Arabic letter mark
+            | '\u{115F}' | '\u{1160}'   // Hangul fillers
+            | '\u{180E}'                // Mongolian vowel separator
+            | '\u{200B}'..='\u{200F}'   // zero-width space, joiners, LRM, RLM
+            | '\u{2028}' | '\u{2029}'   // line and paragraph separators
+            | '\u{2060}'..='\u{2064}'   // word joiner, invisible operators
+            | '\u{3164}'                // Hangul filler
+            | '\u{FE00}'..='\u{FE0F}'   // variation selectors
+            | '\u{FEFF}'                // zero-width no-break space
+            | '\u{FFA0}'                // halfwidth Hangul filler
+        )
 }
 
 fn short(s: &str) -> String {
@@ -233,11 +262,11 @@ pub struct Registration {
 /// `POST /oauth/register` (RFC 7591). Public clients only: `token_endpoint_auth_method` must be
 /// `none` (or absent), so there is no secret. Other metadata is ignored.
 pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) -> Response {
-    if body.len() > 16 * 1024 {
+    if body.len() > MAX_REGISTRATION {
         return oauth_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid_client_metadata",
-            "the registration is over 16 KiB",
+            "the registration is over 4 KiB",
         );
     }
     let reg: Registration = match serde_json::from_slice(&body) {
@@ -314,10 +343,17 @@ pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) ->
     let now = auth.now();
     let store = auth.store.clone();
     let saved = client.clone();
-    match blocking(move || store.create_client(&saved, now)).await {
-        Ok(Ok(())) => {}
+    let cap = auth.limits.max_unused_clients;
+    let evicted = match blocking(move || store.create_client(&saved, now, cap)).await {
+        Ok(Ok(n)) => n,
         Ok(Err(e)) => return internal(e),
         Err(res) => return res,
+    };
+    if evicted > 0 {
+        tracing::warn!(
+            evicted,
+            "unused client registrations at their cap: the oldest were removed"
+        );
     }
     tracing::info!(client = %client.id, name = %client.name, "client registered");
     let mut res = (
@@ -366,14 +402,18 @@ async fn find_client(auth: &Auth, client_id: &str) -> Result<ClientInfo, String>
         if !auth.cimd.enabled() {
             return Err("this server does not accept URL client ids; register the client".into());
         }
-        let client = auth.cimd.client(client_id, auth.now()).await?;
-        let store = auth.store.clone();
-        let saved = client.clone();
-        let now = auth.now();
-        tokio::task::spawn_blocking(move || store.upsert_client(&saved, now))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        let (client, fetched) = auth.cimd.client(client_id, auth.now()).await?;
+        // Written only when the document was fetched (at most once per cache lifetime), not on
+        // every authorization request.
+        if fetched {
+            let store = auth.store.clone();
+            let saved = client.clone();
+            let now = auth.now();
+            tokio::task::spawn_blocking(move || store.upsert_client(&saved, now))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        }
         return Ok(client);
     }
     if client_id.len() > 128 {
@@ -411,8 +451,8 @@ fn found(location: &str) -> Response {
 /// `iss` (RFC 9207).
 fn error_redirect(auth: &Auth, req: &AuthzRequest, error: &str, description: &str) -> Response {
     let mut p = vec![("error", error), ("error_description", description)];
-    if let Some(s) = &req.state {
-        p.push(("state", s));
+    if !req.state.is_empty() {
+        p.push(("state", &req.state));
     }
     p.push(("iss", &auth.settings.base));
     found(&redirect_with(&req.redirect_uri, &p))
@@ -421,7 +461,11 @@ fn error_redirect(auth: &Auth, req: &AuthzRequest, error: &str, description: &st
 /// `GET /oauth/authorize`: checks the client and its redirect URI (failures are shown to the
 /// user, never redirected), then the rest (failures are redirected to the client), then sends the
 /// browser to GitHub with a flow cookie binding the callback to this browser.
-pub async fn authorize(State(auth): State<Arc<Auth>>, RawQuery(q): RawQuery) -> Response {
+pub async fn authorize(
+    State(auth): State<Arc<Auth>>,
+    Extension(client_key): Extension<ClientKey>,
+    RawQuery(q): RawQuery,
+) -> Response {
     let p = match params(q.as_deref().unwrap_or("")) {
         Ok(p) => p,
         Err(why) => return pages::error(StatusCode::BAD_REQUEST, &why),
@@ -460,18 +504,25 @@ pub async fn authorize(State(auth): State<Arc<Auth>>, RawQuery(q): RawQuery) -> 
     let mut req = AuthzRequest {
         client,
         redirect_uri,
-        state,
+        state: state.clone().unwrap_or_default(),
         challenge: String::new(),
         scope: SCOPE.into(),
     };
-    if req.state.as_ref().is_some_and(|s| s.len() > MAX_STATE) {
-        req.state = None;
-        return error_redirect(
-            &auth,
-            &req,
-            "invalid_request",
-            "state is longer than 1024 bytes",
-        );
+    // `state` is required: it is the client's CSRF protection, and claude.ai and rmcp send it.
+    match state {
+        None => {
+            return error_redirect(&auth, &req, "invalid_request", "state is required");
+        }
+        Some(s) if s.len() > MAX_STATE => {
+            req.state = String::new();
+            return error_redirect(
+                &auth,
+                &req,
+                "invalid_request",
+                "state is longer than 1024 bytes",
+            );
+        }
+        Some(_) => {}
     }
     if get(&p, "response_type") != Some("code") {
         return error_redirect(
@@ -512,38 +563,48 @@ pub async fn authorize(State(auth): State<Arc<Auth>>, RawQuery(q): RawQuery) -> 
             req.scope = format!("{SCOPE} offline_access");
         }
     }
-    if let Some(resource) = get(&p, "resource")
-        && !auth.settings.is_own_resource(resource)
-    {
-        return error_redirect(
-            &auth,
-            &req,
-            "invalid_target",
-            "resource must be this server's MCP endpoint",
-        );
+    // `resource` is required (RFC 8707; the MCP spec says clients MUST send it).
+    match get(&p, "resource") {
+        None => {
+            return error_redirect(
+                &auth,
+                &req,
+                "invalid_target",
+                "resource is required: this server's MCP endpoint",
+            );
+        }
+        Some(resource) if !auth.settings.is_own_resource(resource) => {
+            return error_redirect(
+                &auth,
+                &req,
+                "invalid_target",
+                "resource must be this server's MCP endpoint",
+            );
+        }
+        Some(_) => {}
     }
-    start_upstream(&auth, FlowKind::Mcp(req))
+    start_upstream(&auth, client_key, FlowKind::Mcp(req))
 }
 
 /// Starts the GitHub leg of a sign-in: stores the flow, sets its cookie, redirects to GitHub.
-pub(super) fn start_upstream(auth: &Auth, kind: FlowKind) -> Response {
+/// The flow lives [`super::Lifetimes::flow_pending`] until GitHub sends the browser back.
+pub(super) fn start_upstream(auth: &Auth, client: ClientKey, kind: FlowKind) -> Response {
     let now = auth.now();
     let upstream_state = random_token("");
     let (url, verifier) = auth.github.authorize_url(&upstream_state);
+    let pending = auth.settings.lifetimes.flow_pending;
     let flow = Flow {
         kind,
         upstream_state,
         verifier,
-        expires_s: now + auth.settings.lifetimes.flow,
+        expires_s: now + pending,
         user: None,
+        exchanging: false,
         csrf: random_token(""),
+        client,
+        seq: 0,
     };
-    let Some(id) = auth.flows.insert(flow, now) else {
-        return pages::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many sign-ins are in progress; try again in a few minutes",
-        );
-    };
+    let id = auth.flows.insert(flow, now, &auth.limits);
     let mut res = found(&url);
     res.headers_mut().insert(
         header::SET_COOKIE,
@@ -588,7 +649,22 @@ pub async fn github_callback(
             "the sign-in response does not match this browser's sign-in; start again",
         );
     }
+    let consent_again = |flow: &Flow| match (&flow.kind, &flow.user) {
+        (FlowKind::Mcp(req), Some(user)) => Some(pages::consent(
+            &auth.settings,
+            req,
+            user,
+            &flow.csrf,
+            &auth.default_tz,
+            None,
+        )),
+        _ => None,
+    };
     if get(&p, "error").is_some() || get(&p, "code").is_none() {
+        // A replay of an earlier callback must not end a sign-in that already got past GitHub.
+        if let Some(res) = consent_again(&flow) {
+            return res;
+        }
         auth.flows.remove(&flow_id);
         let mut res = match &flow.kind {
             FlowKind::Mcp(req) => error_redirect(
@@ -605,6 +681,28 @@ pub async fn github_callback(
         clear_flow(&mut res);
         return res;
     }
+    let flow = match auth.flows.begin_callback(&flow_id, now) {
+        Callback::Exchange(f) => f,
+        // A reload of the callback after GitHub answered: GitHub's code is spent, so do not
+        // exchange it again (which would fail and end the sign-in); show the consent page.
+        Callback::Done(f) => {
+            return consent_again(&f).unwrap_or_else(|| {
+                pages::error(StatusCode::CONFLICT, "this sign-in is already complete")
+            });
+        }
+        Callback::Busy => {
+            return pages::error(
+                StatusCode::CONFLICT,
+                "this sign-in is already being completed in another tab",
+            );
+        }
+        Callback::Gone => {
+            return pages::error(
+                StatusCode::BAD_REQUEST,
+                "this sign-in has expired; start again",
+            );
+        }
+    };
     let code = get(&p, "code").unwrap_or_default();
     let user = match auth.github.finish(code, &flow.verifier).await {
         Ok(u) => u,
@@ -620,19 +718,37 @@ pub async fn github_callback(
         }
     };
     let account = user.store_id();
+    if !auth.allows(&user) {
+        tracing::info!(account = %account, login = %user.login, "sign-in refused: not on the allowlist");
+        auth.flows.remove(&flow_id);
+        let mut res = pages::not_allowed(&user);
+        clear_flow(&mut res);
+        return res;
+    }
     {
         let store = auth.store.clone();
         let (account, id, login) = (account.clone(), user.id, user.login.clone());
         match blocking(move || store.upsert_account(&account, id, &login, now)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return internal(e),
-            Err(res) => return res,
+            Ok(Err(e)) => {
+                auth.flows.remove(&flow_id);
+                return internal(e);
+            }
+            Err(res) => {
+                auth.flows.remove(&flow_id);
+                return res;
+            }
         }
     }
     tracing::info!(account = %account, login = %user.login, "GitHub sign-in");
     match flow.kind {
         FlowKind::Mcp(req) => {
-            auth.flows.update(&flow_id, |f| f.user = Some(user.clone()));
+            let until = now + auth.settings.lifetimes.flow;
+            auth.flows.update(&flow_id, |f| {
+                f.user = Some(user.clone());
+                f.exchanging = false;
+                f.expires_s = until;
+            });
             pages::consent(
                 &auth.settings,
                 &req,
@@ -709,7 +825,16 @@ pub async fn consent(
     } else {
         Some(tz.to_string())
     };
-    auth.flows.remove(&flow_id);
+    // One consent, one code: whichever request takes the flow issues it.
+    match auth.flows.remove(&flow_id) {
+        Some(taken) if ct_eq(&taken.csrf, &flow.csrf) => {}
+        _ => {
+            return pages::error(
+                StatusCode::CONFLICT,
+                "this sign-in was already answered; start again from the app",
+            );
+        }
+    }
     let grant = CodeGrant {
         client: req.client.id.clone(),
         redirect_uri: req.redirect_uri.clone(),
@@ -727,11 +852,19 @@ pub async fn consent(
         Err(res) => return res,
     };
     let mut p = vec![("code", code.as_str())];
-    if let Some(s) = &req.state {
-        p.push(("state", s));
+    if !req.state.is_empty() {
+        p.push(("state", &req.state));
     }
     p.push(("iss", &auth.settings.base));
-    let mut res = found(&redirect_with(&req.redirect_uri, &p));
+    let to = redirect_with(&req.redirect_uri, &p);
+    // A form's redirect must be allowed by the page's `form-action`; an IPv6 address cannot be
+    // named there (CSP host sources have no IPv6 syntax), so for one the browser is sent on by
+    // a page instead of a redirect.
+    let mut res = if pages::csp_source(&req.redirect_uri).is_some() {
+        found(&to)
+    } else {
+        pages::continue_to(&to)
+    };
     clear_flow(&mut res);
     res
 }
@@ -835,6 +968,7 @@ pub async fn token(
         access: l.access,
         refresh: l.refresh,
         grant: l.grant,
+        grace: l.refresh_grace,
     };
     let now = auth.now();
     let store = auth.store.clone();
@@ -1030,7 +1164,23 @@ mod tests {
         assert_eq!(check_client_name(None).unwrap(), "an unnamed client");
         assert!(check_client_name(Some("Claude")).is_ok());
         assert!(check_client_name(Some("a\u{202e}b")).is_err());
-        assert!(check_client_name(Some(&"x".repeat(201))).is_err());
+        assert!(check_client_name(Some(&"x".repeat(MAX_CLIENT_NAME + 1))).is_err());
+        assert!(check_client_name(Some(&"x".repeat(MAX_CLIENT_NAME))).is_ok());
+        assert!(check_client_name(Some("Café Tutor")).is_ok());
+        for hidden in [
+            "Clau\u{200b}de",
+            "Clau\u{200d}de",
+            "Clau\u{2060}de",
+            "\u{feff}Claude",
+            "Claude\u{2066}",
+            "Clau\u{061c}de",
+            "Clau\u{3164}de",
+            "Claude\u{fe0f}",
+            "line\u{2028}break",
+            "tab\there",
+        ] {
+            assert!(check_client_name(Some(hidden)).is_err(), "{hidden:?}");
+        }
         assert!(verifier_ok(&"a".repeat(43)));
         assert!(!verifier_ok(&"a".repeat(42)));
         assert!(!verifier_ok(&format!("{}!", "a".repeat(43))));

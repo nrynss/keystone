@@ -20,6 +20,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -194,13 +195,21 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
         }
     };
     let (stop_http, stopped) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
+    let task = match &auth {
+        None => tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await
+        }),
+        Some(auth) => {
+            let read_timeout = auth.limits().read_timeout;
+            tokio::spawn(serve_public(listener, app, read_timeout, async move {
                 let _ = stopped.await;
-            })
-            .await
-    });
+            }))
+        }
+    };
     match &auth {
         None => tracing::info!(
             "MCP on http://{local}/students/{{student}}/mcp, dashboard on http://{local}/ (data: {})",
@@ -226,6 +235,70 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
         task,
         auth,
     })
+}
+
+/// Public mode's accept loop: `axum::serve` with what it lacks for a server on the internet. A
+/// request's headers must arrive within `read_timeout` (slowloris: hyper's HTTP/1 header-read
+/// timeout, which `axum::serve` leaves off), and each request carries its TCP peer
+/// ([`ConnectInfo`]) for the per-client limits. Bodies are timed by the routes that read them.
+/// Stops accepting at `shutdown`, then lets open connections finish (the caller bounds the
+/// wait).
+async fn serve_public(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    read_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use axum::extract::ConnectInfo;
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::server::graceful::GracefulShutdown;
+    use hyper_util::service::TowerToHyperService;
+
+    let graceful = GracefulShutdown::new();
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(read_timeout);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(Duration::from_secs(30)));
+    tokio::pin!(shutdown);
+    loop {
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(a) => a,
+                Err(e) => {
+                    // Out of file descriptors and the like: back off rather than spin.
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
+        };
+        let service = TowerToHyperService::new(tower::ServiceExt::map_request(
+            app.clone(),
+            move |mut req: axum::http::Request<hyper::body::Incoming>| {
+                req.extensions_mut().insert(ConnectInfo(peer));
+                req.map(axum::body::Body::new)
+            },
+        ));
+        let conn = builder
+            .serve_connection_with_upgrades(TokioIo::new(stream), service)
+            .into_owned();
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::trace!(error = %e, "connection ended");
+            }
+        });
+    }
+    drop(listener);
+    graceful.shutdown().await;
+    Ok(())
 }
 
 impl HttpServer {

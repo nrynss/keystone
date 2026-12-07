@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keystone::dashboard::{self, ChangeFeed};
-use keystone::mcp::auth::{GithubConfig, PublicConfig};
+use keystone::mcp::auth::{Allowlist, GithubConfig, PublicConfig};
 use keystone::mcp::stdio::{self, EmbedderChoice, StdioConfig};
 use keystone::schema::StoreConfig;
 use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin ORIGIN]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] [--client-ip-header NAME] (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; allowlist also from KEYSTONE_ALLOW_GITHUB and KEYSTONE_ALLOW_GITHUB_FILE)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -120,6 +120,10 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut auth_store = None;
     let mut secret_file = None;
     let mut cimd_origins = Vec::new();
+    let mut allow = Allowlist::default();
+    let mut allow_given = false;
+    let mut allow_file = None;
+    let mut client_ip_header = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
@@ -141,6 +145,16 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             "--auth-store" => auth_store = Some(value()?.clone()),
             "--github-client-secret-file" => secret_file = Some(value()?.clone()),
             "--cimd-origin" => cimd_origins.push(value()?.clone()),
+            "--allow-github-id" | "--allow-github-login" => {
+                let v = value()?;
+                if flag == "--allow-github-id" && v.trim().parse::<u64>().is_err() {
+                    return Err(format!("--allow-github-id `{v}` is not a numeric user id").into());
+                }
+                allow.add(v)?;
+                allow_given = true;
+            }
+            "--allow-github-file" => allow_file = Some(value()?.clone()),
+            "--client-ip-header" => client_ip_header = Some(value()?.clone()),
             _ => return Err(USAGE.into()),
         }
     }
@@ -151,11 +165,16 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
         return Err(format!("--timezone and --max-sessions are for --http only\n{USAGE}").into());
     }
     if public_host.is_none()
-        && (auth_store.is_some() || secret_file.is_some() || !cimd_origins.is_empty())
+        && (auth_store.is_some()
+            || secret_file.is_some()
+            || !cimd_origins.is_empty()
+            || allow_given
+            || allow_file.is_some()
+            || client_ip_header.is_some())
     {
         return Err(format!(
-            "--auth-store, --github-client-secret-file and --cimd-origin are for --public-host \
-             only\n{USAGE}"
+            "--auth-store, --github-client-secret-file, --cimd-origin, --allow-github-*, and \
+             --client-ip-header are for --public-host only\n{USAGE}"
         )
         .into());
     }
@@ -188,6 +207,22 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             )?;
             public.auth_store = auth_store.map(Into::into);
             public.cimd_origins = cimd_origins;
+            if let Ok(list) = std::env::var("KEYSTONE_ALLOW_GITHUB") {
+                allow
+                    .add_entries(&list)
+                    .map_err(|e| format!("KEYSTONE_ALLOW_GITHUB: {e}"))?;
+            }
+            let allow_file =
+                allow_file.or_else(|| std::env::var("KEYSTONE_ALLOW_GITHUB_FILE").ok());
+            if let Some(path) = allow_file {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read the allowlist {path}: {e}"))?;
+                allow
+                    .add_entries(&text)
+                    .map_err(|e| format!("the allowlist {path}: {e}"))?;
+            }
+            public.allow = allow;
+            public.client_ip_header = client_ip_header;
             cfg.public = Some(public);
         }
         return http_serve::run(cfg).await;

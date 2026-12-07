@@ -784,16 +784,21 @@ model above:
 
 | Who | Can | Cannot |
 |---|---|---|
-| Anyone on the internet | Read the OAuth metadata and `/healthz` (the commit), register a client, start a sign-in | Reach any tool, store or dashboard page without signing in with GitHub; choose a student by URL (`/students/{id}/mcp` is gone); create a store without signing in |
+| Anyone on the internet | Read the OAuth metadata and `/healthz` (the commit); register clients and start sign-ins, within per-address rate limits and caps (*Abuse limits* in `docs/mcp.md`). **Without an allowlist, sign in with any GitHub account and so get a store**: sign-up is open, and the server warns at startup | Reach any tool, store or dashboard page without signing in with GitHub; choose a student by URL (`/students/{id}/mcp` is gone); create a store without a GitHub account, or, with an allowlist, without a listed one; fill the flow table or the client registry so that others cannot sign in (a flood from one address evicts only its own flows) |
 | A signed-in student | Use the tools and dashboard on their own store `gh-<GitHub id>` | Reach another student's store or dashboard (the student comes from the token or session, never from a parameter; other students' API paths are 404); read an answer key before answering, exactly as locally |
-| A malicious MCP client (registered with DCR) | Ask a student to sign in to it; the consent page names it and the host it redirects to | Get a token without the student's consent, a code without PKCE, a code sent to an unregistered redirect, or a token for another resource |
-| Someone who steals a token | Use an access token for at most an hour | Use a stolen refresh token alongside its owner without the reuse revoking the whole family; use a replayed code without revoking what it produced |
+| A malicious MCP client (registered with DCR) | Ask a student to sign in to it under any name it likes; the consent page marks that name unverified and shows the full origin it redirects to | Get a token without the student's consent, a code without PKCE, a code sent to an unregistered redirect, or a token for another resource; hide characters in its name (zero-width and bidi are refused); use another account's MCP session (sessions are bound to their account) |
+| Someone who steals a token | Use an access token for at most an hour; use a stolen refresh token within 10 s of its owner's rotation | Use a stolen refresh token later without the reuse revoking the whole family; use a replayed code without revoking what it produced |
 | A web page in the student's browser | Nothing: cookies are `SameSite=Lax` and `__Host-`, state-changing forms check `Origin` and a CSRF token, pages forbid framing | Sign the student in as someone else (the GitHub `state` is tied to a flow cookie) |
-| The proxy (Traefik, Cloudflare) | See every request and response in the clear (it terminates TLS), including bearer tokens | Change the issuer, audience or redirects by headers: `X-Forwarded-*` is ignored |
+| The proxy (Traefik, Cloudflare) | See every request and response in the clear (it terminates TLS), including bearer tokens; set the client address the rate limits use, if `--client-ip-header` names its header | Change the issuer, audience or redirects by headers: `X-Forwarded-*` and `Forwarded` are ignored |
 | The operator, or anyone with the data directory | Read every student's `.rl` file, answer keys included, and `auth.rl` (accounts: GitHub id and login, client registrations, hashes) | Use anything in `auth.rl` as a credential: only hashes of codes, tokens and sessions are stored. The GitHub client secret is in the environment or a secret file, not on the data volume |
 
 GitHub is trusted for identity: whoever controls a GitHub account controls that student's
-Keystone store. Keystone never sees a GitHub password and drops GitHub's token at once.
+Keystone store. Keystone never sees a GitHub password and drops GitHub's token at once, and never
+logs GitHub's response bodies (only an error code or a category).
+
+What is not bounded yet: the size of one student's store and the number of stores. With open
+sign-up, anyone with GitHub accounts can create stores and fill them through the tools; per-store
+and global size caps are T7.2 (#30). Until then, run with an allowlist where that matters.
 
 ## Schema versions
 

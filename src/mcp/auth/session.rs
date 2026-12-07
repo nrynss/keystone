@@ -15,17 +15,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::Form;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Form};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{Auth, FlowKind, SESSION_COOKIE, cookie, ct_eq, pages, set_cookie};
+use super::{Auth, ClientKey, FlowKind, SESSION_COOKIE, cookie, ct_eq, hash, pages, set_cookie};
 use crate::dashboard::{SignIn, Viewer};
 
 /// The CSRF token of a session.
@@ -54,12 +54,17 @@ fn safe_next(next: Option<&str>) -> String {
 }
 
 /// `GET /auth/login[?next=/path]`.
-pub async fn login(State(auth): State<Arc<Auth>>, RawQuery(q): RawQuery) -> Response {
+pub async fn login(
+    State(auth): State<Arc<Auth>>,
+    Extension(client): Extension<ClientKey>,
+    RawQuery(q): RawQuery,
+) -> Response {
     let next = url::form_urlencoded::parse(q.as_deref().unwrap_or("").as_bytes())
         .find(|(k, _)| k == "next")
         .map(|(_, v)| v.into_owned());
     super::oauth::start_upstream(
         &auth,
+        client,
         FlowKind::Dashboard {
             next: safe_next(next.as_deref()),
         },
@@ -112,6 +117,9 @@ impl Auth {
             .ok()?
             .map_err(|e| tracing::error!(error = %e, "session lookup failed"))
             .ok()??;
+        if !self.account_allowed(&found.0, found.1.as_deref()) {
+            return None;
+        }
         Some((found.0, found.1, value))
     }
 }
@@ -178,6 +186,8 @@ pub async fn logout(
     if let Ok(Err(e)) = tokio::task::spawn_blocking(move || store.delete_session(&v)).await {
         tracing::error!(error = %e, "session delete failed");
     }
+    // Open event streams of this session end now.
+    let _ = auth.logouts.send(hash(&value));
     let mut res = pages::signed_out(&auth.settings);
     res.headers_mut()
         .append(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0));
@@ -196,8 +206,48 @@ impl SignIn for Auth {
         Box::pin(async move {
             self.viewer_of(headers)
                 .await
-                .map(|(student, login, _)| Viewer { student, login })
+                .map(|(student, login, value)| Viewer {
+                    student,
+                    login,
+                    session: Some(hash(&value)),
+                })
         })
+    }
+
+    fn session_ended(self: Arc<Self>, viewer: Viewer) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let Some(h) = viewer.session else {
+                return std::future::pending().await;
+            };
+            let mut logouts = self.logouts.subscribe();
+            loop {
+                tokio::select! {
+                    m = logouts.recv() => match m {
+                        Ok(gone) if gone == h => return,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
+                    _ = tokio::time::sleep(self.session_recheck) => {}
+                    _ = self.stop.cancelled() => return,
+                }
+                let store = self.store.clone();
+                let now = self.now();
+                let hh = h.clone();
+                let live =
+                    tokio::task::spawn_blocking(move || store.session_live_by_hash(&hh, now))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                if !live || !self.account_allowed(&viewer.student, viewer.login.as_deref()) {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn streams_per_account(&self) -> usize {
+        self.limits.streams_per_account
     }
 
     fn login_url(&self, next: &str) -> String {

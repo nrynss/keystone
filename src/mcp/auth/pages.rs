@@ -85,9 +85,57 @@ pub fn error(status: StatusCode, message: &str) -> Response {
     )
 }
 
-/// The consent page: who is asking (client name), where the answer goes (the redirect URI's
-/// host, always shown, with a warning for a loopback address), who is signed in, and the time
-/// zone a new study record will use.
+/// The origin of a redirect URI as a CSP source (`https://claude.ai`, `http://localhost:3118`),
+/// or `None` when CSP cannot name it: an IPv6 address (host sources have no IPv6 syntax) or an
+/// opaque origin.
+pub fn csp_source(redirect_uri: &str) -> Option<String> {
+    let u = Url::parse(redirect_uri).ok()?;
+    if matches!(u.host(), Some(url::Host::Ipv6(_)) | None) {
+        return None;
+    }
+    let o = u.origin().ascii_serialization();
+    (o != "null").then_some(o)
+}
+
+/// The page that sends the browser on to `to` when a redirect cannot be used (see
+/// [`csp_source`]): a refresh, and a link for when it is blocked.
+pub fn continue_to(to: &str) -> Response {
+    let mut res = page(
+        StatusCode::OK,
+        "Returning to the app",
+        &format!(
+            "<h1>Returning to the app</h1><p><a href=\"{to}\">Continue</a></p>",
+            to = esc(to)
+        ),
+        "'none'",
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("0;url={to}")) {
+        res.headers_mut().insert("refresh", v);
+    }
+    res
+}
+
+/// The refusal for a GitHub account that is not on the allowlist.
+pub fn not_allowed(user: &GithubUser) -> Response {
+    page(
+        StatusCode::FORBIDDEN,
+        "Not invited",
+        &format!(
+            "<h1>This Keystone server is invitation-only</h1><p>You signed in with GitHub as \
+             <strong>@{login}</strong> (user id {id}), which is not on this server's list of \
+             students. Nothing was created for this account. Ask whoever runs this server to \
+             add you.</p>",
+            login = esc(&user.login),
+            id = user.id,
+        ),
+        "'none'",
+    )
+}
+
+/// The consent page: who is asking (client name; for a dynamically registered client, marked as
+/// self-declared and unverified), where the answer goes (the redirect URI's full origin, with a
+/// warning for a loopback address), who is signed in, and the time zone a new study record will
+/// use.
 pub fn consent(
     settings: &Settings,
     req: &AuthzRequest,
@@ -97,13 +145,17 @@ pub fn consent(
     problem: Option<&str>,
 ) -> Response {
     let target = Url::parse(&req.redirect_uri).ok();
-    let target_origin = target
+    let shown_origin = target
         .as_ref()
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
-    let host = target
-        .as_ref()
-        .and_then(|u| u.host_str().map(str::to_string))
+        .map(|u| match u.port() {
+            // The full origin, port included even when it is the scheme's default.
+            Some(_) => u.origin().ascii_serialization(),
+            None => format!(
+                "{}:{}",
+                u.origin().ascii_serialization(),
+                u.port_or_known_default().unwrap_or(0)
+            ),
+        })
         .unwrap_or_default();
     let loopback = target.as_ref().is_some_and(|u| {
         matches!(u.host(), Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost"))
@@ -123,7 +175,9 @@ pub fn consent(
             esc(&req.client.id)
         )
     } else {
-        String::new()
+        " <em>(an unverified, self-declared name: any app can register under any name, so \
+         check where you are sent back to)</em>"
+            .to_string()
     };
     let problem = problem
         .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
@@ -145,7 +199,7 @@ pub fn consent(
          </button><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></div>\
          </form>",
         name = esc(&req.client.name),
-        host = esc(&host),
+        host = esc(&shown_origin),
         login = esc(&user.login),
         account = esc(&user.store_id()),
         base = esc(&settings.base),
@@ -153,10 +207,10 @@ pub fn consent(
         tz = esc(tz),
     );
     // The form posts here, then redirects to the client: both must be allowed by form-action.
-    let action = if target_origin.is_empty() || target_origin == "null" {
-        "'self'".to_string()
-    } else {
-        format!("'self' {target_origin}")
+    // A target CSP cannot name gets a page that sends the browser on instead (`continue_to`).
+    let action = match csp_source(&req.redirect_uri) {
+        Some(origin) => format!("'self' {origin}"),
+        None => "'self'".to_string(),
     };
     page(StatusCode::OK, "Allow access", &body, &action)
 }
@@ -197,6 +251,19 @@ pub fn signed_out(settings: &Settings) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csp_sources() {
+        assert_eq!(
+            csp_source("http://localhost:3118/cb").as_deref(),
+            Some("http://localhost:3118")
+        );
+        assert_eq!(
+            csp_source("https://claude.ai/api/mcp/auth_callback").as_deref(),
+            Some("https://claude.ai")
+        );
+        assert_eq!(csp_source("http://[::1]:9/cb"), None);
+    }
 
     #[test]
     fn escapes() {
