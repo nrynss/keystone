@@ -1786,9 +1786,24 @@ async fn recall_finds_hits_and_their_prerequisites_through_the_tool() {
     assert_eq!(rows[0]["why"], "direct_hit");
     assert_eq!(rows[0]["reason"], "direct hit");
     assert_eq!(rows[0]["depth"], 0);
-    assert_eq!(rows[0]["relevance"], 1.0);
-    assert!(rows[0]["signals"]["similarity"].as_f64().unwrap() > 0.5);
+    // One of the two content terms (`stuck`, `percentages`) is in Percentages: keyword 0.5,
+    // and the vector signal adds to it.
+    assert_eq!(rows[0]["signals"]["keyword"], 0.5);
+    assert_eq!(rows[0]["signals"]["matched_terms"], 1);
+    assert!(rows[0]["signals"]["cosine"].as_f64().unwrap() > 0.0);
+    assert!(rows[0]["signals"]["vector"].as_f64().unwrap() > 0.0);
     assert!(rows[0]["signals"]["keyword_score"].as_f64().unwrap() > 0.0);
+    let relevance = rows[0]["relevance"].as_f64().unwrap();
+    assert!(relevance > 0.5 && relevance <= 1.0, "{r}");
+    assert_eq!(rows[0]["anchor"], rows[0]["relevance"]);
+    assert_eq!(rows[0]["prerequisite_of"], json!([]));
+    assert_eq!(rows[0]["via"], Json::Null);
+    assert!(
+        r["scoring"]
+            .as_str()
+            .unwrap()
+            .contains("anchor x structure")
+    );
     assert_eq!(rows[1]["why"], "prerequisite");
     assert_eq!(
         rows[1]["reason"],
@@ -1796,19 +1811,20 @@ async fn recall_finds_hits_and_their_prerequisites_through_the_tool() {
     );
     assert_eq!(
         rows[1]["prerequisite_of"],
-        json!({"id": "percentages", "name": "Percentages"})
+        json!([{"id": "percentages", "name": "Percentages"}])
     );
     assert_eq!(rows[1]["via"], json!({"id": "ratios", "name": "Ratios"}));
     assert_eq!(rows[1]["depth"], 2);
     assert_eq!(rows[2]["reason"], "prerequisite of Percentages (depth 1)");
     assert_eq!(rows[2]["depth"], 1);
-    // A walk-only concept ranks on structure alone.
+    // A walk-only concept ranks on its structure, as far as its hit is relevant.
     for row in &rows[1..] {
         assert_eq!(row["relevance"], 0.0);
-        assert_eq!(row["signals"]["similarity"], Json::Null);
+        assert_eq!(row["signals"]["cosine"], Json::Null);
+        assert_eq!(row["anchor"].as_f64().unwrap(), relevance);
         let score = row["score"].as_f64().unwrap();
         let structure = row["structure"].as_f64().unwrap();
-        assert!((score - 0.5 * structure).abs() < 1e-12, "{row}");
+        assert!((score - 0.5 * relevance * structure).abs() < 1e-12, "{row}");
     }
     assert_eq!(
         rows[0]["links"]["page"],
@@ -1872,7 +1888,8 @@ async fn recall_without_an_embedder_is_keyword_and_graph() {
         .map(|x| x["concept_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["ratios", "fractions"], "{r}");
-    assert_eq!(r["results"][0]["signals"]["similarity"], Json::Null);
+    assert_eq!(r["results"][0]["signals"]["cosine"], Json::Null);
+    assert_eq!(r["results"][0]["signals"]["vector"], 0.0);
     assert!(
         r["results"][0]["signals"]["keyword_score"]
             .as_f64()
@@ -1930,6 +1947,14 @@ struct FlakyFx {
 }
 
 async fn flaky_fixture(fail: usize, max_retries: u32) -> FlakyFx {
+    let options = SyncOptions {
+        retry_every: Duration::from_millis(50),
+        max_retries,
+    };
+    flaky_fixture_with(fail, options, Opts::default().capacity).await
+}
+
+async fn flaky_fixture_with(fail: usize, sync_options: SyncOptions, capacity: usize) -> FlakyFx {
     let hash = HashEmbedder::new(HASH_DIM);
     let fail_left = Arc::new(AtomicUsize::new(fail));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1940,10 +1965,8 @@ async fn flaky_fixture(fail: usize, max_retries: u32) -> FlakyFx {
             fail_left: fail_left.clone(),
             calls: calls.clone(),
         }))),
-        sync_options: SyncOptions {
-            retry_every: Duration::from_millis(50),
-            max_retries,
-        },
+        sync_options,
+        capacity,
         ..Opts::default()
     })
     .await;
@@ -2103,5 +2126,115 @@ async fn retries_are_bounded() {
         calls.load(Ordering::SeqCst) >= 4
     })
     .await;
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_retries_zero_never_retries() {
+    let FlakyFx { fx, calls, .. } = flaky_fixture(usize::MAX, 0).await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "fractions", "name": "Fractions"}]}),
+    )
+    .await;
+    eventually("the sync ran", || calls.load(Ordering::SeqCst) >= 1).await;
+    eventually("the student is not kept for a retry", || {
+        fx.tools.syncer().retrying().is_empty()
+    })
+    .await;
+    // Many retry ticks (50 ms) later: still the one call.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "0 retries means none");
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_never_creates_a_store() {
+    // Capacity 1, so opening bob's store evicts ann's; a slow retry tick, so ann's file can be
+    // deleted while she is still on the retry list.
+    let FlakyFx { fx, calls, .. } = flaky_fixture_with(
+        1,
+        SyncOptions {
+            retry_every: Duration::from_millis(500),
+            max_retries: 5,
+        },
+        1,
+    )
+    .await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "fractions", "name": "Fractions"}]}),
+    )
+    .await;
+    eventually("ann's sync failed and she waits for a retry", || {
+        fx.tools.syncer().retrying() == [("ann".to_string(), 0)]
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // A read of bob's (no sync request) evicts ann's store; then ann's file goes.
+    let bob = connect(&fx.tools, "bob").await;
+    assert_eq!(
+        call_raw(&bob, "progress", json!({})).await.is_error,
+        Some(false)
+    );
+    let ann_files: Vec<_> = std::fs::read_dir(fx.dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with("ann.rl"))
+        .collect();
+    assert!(!ann_files.is_empty());
+    for f in ann_files {
+        std::fs::remove_file(f.path()).unwrap();
+    }
+    // The retry tick finds no store: nothing to sync, ann leaves the retry list, and no file is
+    // made.
+    eventually("the retry dropped ann", || {
+        fx.tools.syncer().retrying().is_empty()
+    })
+    .await;
+    assert!(
+        !fx.dir.path().join("ann.rl").exists(),
+        "the retry recreated ann's store"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing was embedded");
+    // A request for a student who never had a store does not make one either.
+    fx.tools.syncer().request("ghost");
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    assert!(!fx.dir.path().join("ghost.rl").exists());
+    assert!(fx.tools.syncer().retrying().is_empty());
+    fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_with_another_models_embedder_is_keyword_and_graph_with_a_note() {
+    // The guide's contract is the hash model's; the server's embedder claims bge's.
+    let fx = fixture_with(Opts {
+        contract: HashEmbedder::new(HASH_DIM).contract().clone(),
+        syncer: Some(EmbedderSource::Ready(Arc::new(
+            HashEmbedder::with_contract(EmbeddingContract::default()),
+        ))),
+        ..Opts::default()
+    })
+    .await;
+    seed(&fx).await;
+    let r = ok(&fx, "recall", json!({"text": "ratios"})).await;
+    assert_eq!(r["search"], "keyword", "{r}");
+    assert_eq!(
+        r["note"],
+        "the server's embedder is not the model this guide was embedded with: keyword and graph \
+         only"
+    );
+    let ids: Vec<&str> = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["concept_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["ratios", "fractions"], "{r}");
+    assert_eq!(r["results"][0]["signals"]["cosine"], Json::Null);
     fx.tools.syncer().stop(Duration::from_secs(5)).await;
 }

@@ -1282,8 +1282,15 @@ impl Tools {
                 "keyword",
                 Some("the embedding model failed on this text: keyword and graph only"),
             ),
+            recall::VectorHalf::Mismatch(_) => (
+                "keyword",
+                Some(
+                    "the server's embedder is not the model this guide was embedded with: \
+                     keyword and graph only",
+                ),
+            ),
         };
-        let named = |id: &str, name: &str| json!({ "id": id, "name": name });
+        let named = |n: &recall::Named| json!({ "id": n.id, "name": n.name });
         let results: Vec<Json> = found
             .results
             .iter()
@@ -1292,27 +1299,37 @@ impl Tools {
                     recall::Why::Hit => (
                         "direct_hit",
                         "direct hit".to_string(),
-                        Json::Null,
+                        json!([]),
                         Json::Null,
                     ),
-                    recall::Why::Prerequisite {
-                        of,
-                        of_name,
-                        via,
-                        via_name,
-                    } => (
-                        "prerequisite",
-                        if r.depth == 1 {
-                            format!("prerequisite of {of_name} (depth 1)")
+                    recall::Why::Prerequisite { of, via } => {
+                        let mut names: Vec<&str> =
+                            of.iter().take(3).map(|n| n.name.as_str()).collect();
+                        let more = of.len().saturating_sub(3);
+                        let last = if more > 0 {
+                            format!("{more} more")
                         } else {
-                            format!(
-                                "prerequisite of {of_name} (depth {}, via {via_name})",
-                                r.depth
-                            )
-                        },
-                        named(of, of_name),
-                        named(via, via_name),
-                    ),
+                            names.pop().unwrap_or_default().to_string()
+                        };
+                        let of_names = if names.is_empty() {
+                            last
+                        } else {
+                            format!("{} and {last}", names.join(", "))
+                        };
+                        (
+                            "prerequisite",
+                            if r.depth == 1 {
+                                format!("prerequisite of {of_names} (depth 1)")
+                            } else {
+                                format!(
+                                    "prerequisite of {of_names} (depth {}, via {})",
+                                    r.depth, via.name
+                                )
+                            },
+                            Json::Array(of.iter().map(named).collect()),
+                            named(via),
+                        )
+                    }
                 };
                 self.with_links(
                     json!({
@@ -1328,14 +1345,18 @@ impl Tools {
                         "prerequisite_of": of,
                         "via": via,
                         "score": r.score,
-                        "structure": r.structure,
                         "relevance": r.relevance,
+                        "structure": r.structure,
+                        "anchor": r.anchor,
                         "signals": {
+                            "vector": r.vector_signal,
+                            "keyword": r.keyword_signal,
+                            "cosine": r.cosine,
+                            "keyword_score": r.keyword_score,
+                            "matched_terms": r.matched_terms,
                             "need": r.need,
                             "slips": r.slip_signal,
                             "load": r.load,
-                            "similarity": r.similarity,
-                            "keyword_score": r.keyword_score,
                         },
                     }),
                     self.concept_links(student, &r.id),
@@ -1347,10 +1368,13 @@ impl Tools {
             "limit": limit,
             "depth": depth,
             "results": results,
-            "scoring": "score = 0.5 structure + 0.5 relevance; structure = 0.5 need (status) + \
-                        0.25 slips (last 30 days, 3 or more = 1) + 0.25 load (dependents / most \
-                        in the guide); relevance = fused search rank / best hit's, 0 for \
-                        prerequisites found only by the walk",
+            "scoring": "score = 0.5 relevance + 0.5 anchor x structure; relevance = 1 - (1 - \
+                        vector)(1 - keyword), vector = calibrated cosine (0 at the model's floor, \
+                        1 at its full cosine), keyword = share of the search's words in the \
+                        concept, 0 for prerequisites found only by the walk; anchor = the \
+                        relevance of the hit a concept belongs to; structure = 0.5 need (status) \
+                        + 0.25 slips (last 30 days, 3 or more = 1) + 0.25 load (dependents / most \
+                        in the guide)",
         });
         if let Some(note) = note {
             out["note"] = json!(note);

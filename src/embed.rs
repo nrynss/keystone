@@ -77,6 +77,66 @@ pub trait Embedder: Send + Sync {
     fn contract(&self) -> &EmbeddingContract;
     /// One vector per text, in order. Prefer [`embed`].
     fn embed_texts(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// How this model's cosine similarities read as relevance (see [`Calibration`]). By default,
+    /// the calibration of the contract's model name ([`Calibration::for_model`]).
+    fn calibration(&self) -> Calibration {
+        Calibration::for_model(&self.contract().model)
+    }
+}
+
+/// How a model's cosine similarity between a search text and a concept turns into relevance.
+///
+/// Embedding models are anisotropic: bge-small-en-v1.5 gives almost every pair of English texts a
+/// positive cosine, unrelated ones included, so "cos > 0" says nothing. A vector hit therefore
+/// counts only above `floor_cos`, and its relevance rises linearly from 0 at `floor_cos` to 1 at
+/// `full_cos`: `clamp((cos - floor_cos) / (full_cos - floor_cos), 0, 1)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Calibration {
+    /// Below or at this cosine a vector hit is noise and is dropped.
+    pub floor_cos: f64,
+    /// At or above this cosine a vector hit is fully relevant.
+    pub full_cos: f64,
+}
+
+impl Calibration {
+    /// `BAAI/bge-small-en-v1.5`, measured: 20 concepts across four subjects, 20 student search
+    /// texts (`bge_calibration_with_the_real_model` in `tests/recall.rs`, `#[ignore]`d: it needs
+    /// the model in the local cache). Gibberish against any concept peaked at 0.654 and a concept
+    /// of another subject at 0.652, while every true match sharing a word scored 0.707 or more
+    /// (median 0.814) and paraphrases had a median of 0.752. So a hit must beat 0.66, just above
+    /// the noise, and the typical true match (0.82) is fully relevant. `docs/graph-model.md`,
+    /// "Recall", has the full distributions.
+    pub const BGE_SMALL_EN_V15: Self = Self {
+        floor_cos: 0.66,
+        full_cos: 0.82,
+    };
+    /// [`HashEmbedder`]: unrelated texts share no word and are orthogonal (cos 0, up to a rare
+    /// bucket collision), and one shared word between a short query and a concept text gives about
+    /// 0.15 to 0.3. So any positive cosine is a hit and 0.5 is fully relevant.
+    pub const HASHED_WORDS: Self = Self {
+        floor_cos: 0.0,
+        full_cos: 0.5,
+    };
+    /// Any other model: a strict floor, so an uncalibrated model errs towards fewer vector hits
+    /// (the keyword half still finds concepts by their words).
+    pub const UNKNOWN: Self = Self {
+        floor_cos: 0.70,
+        full_cos: 0.90,
+    };
+
+    /// The calibration for a model name (the store contract's `model`).
+    pub fn for_model(model: &str) -> Self {
+        match model {
+            "BAAI/bge-small-en-v1.5" => Self::BGE_SMALL_EN_V15,
+            HashEmbedder::MODEL => Self::HASHED_WORDS,
+            _ => Self::UNKNOWN,
+        }
+    }
+
+    /// The relevance of a vector hit with cosine `cos`, 0..1.
+    pub fn relevance(&self, cos: f64) -> f64 {
+        ((cos - self.floor_cos) / (self.full_cos - self.floor_cos)).clamp(0.0, 1.0)
+    }
 }
 
 /// The text a concept is embedded from: its name, then its description if it has one.

@@ -24,6 +24,11 @@
 //! what is stale. Bounded: only students whose last sync failed are retried, at most once per
 //! tick, and a student that fails [`SyncOptions::max_retries`] retries in a row is dropped from
 //! the list (logged) until its next request. A success clears it.
+//!
+//! **A sync never creates a store.** It opens the student's store with
+//! `StoreManager::existing_store`: a student whose file is gone (deleted or moved after the
+//! request, or never created) has nothing to sync and is dropped from the retry list, so a timer
+//! retry cannot recreate an empty store.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,7 +56,7 @@ pub struct SyncOptions {
     /// How long after a failed sync the student is synced again.
     pub retry_every: Duration,
     /// Retries in a row after which a student is dropped from the retry list (until its next
-    /// request).
+    /// request). 0: a failed sync is never retried.
     pub max_retries: u32,
 }
 
@@ -260,21 +265,29 @@ async fn run(inner: Arc<Inner>, source: EmbedderSource) {
         let e = embedder.clone();
         let who = student.clone();
         let done = tokio::task::spawn_blocking(move || {
-            // Its own StoreConn, held for the length of this sync only.
-            let store = manager.store(&who)?;
+            // Its own StoreConn, held for the length of this sync only. Never creates a store:
+            // a student whose file is gone (deleted or moved since the request, or never made)
+            // has nothing to sync.
+            let Some(store) = manager.existing_store(&who)? else {
+                return Ok(None);
+            };
             let mut conn = store.connect()?;
-            embed::sync_embeddings(&mut conn, &*e)
+            embed::sync_embeddings(&mut conn, &*e).map(Some)
         })
         .await;
         match done {
-            Ok(Ok(s)) if s.embedded.is_empty() && s.skipped.is_empty() => {
+            Ok(Ok(None)) => {
+                tracing::info!(student, "no store for this student; nothing to sync");
                 succeeded(&inner, &student)
             }
-            Ok(Ok(s)) if s.skipped.is_empty() => {
+            Ok(Ok(Some(s))) if s.embedded.is_empty() && s.skipped.is_empty() => {
+                succeeded(&inner, &student)
+            }
+            Ok(Ok(Some(s))) if s.skipped.is_empty() => {
                 tracing::info!(student, embedded = s.embedded.len(), "concepts embedded");
                 succeeded(&inner, &student)
             }
-            Ok(Ok(s)) => {
+            Ok(Ok(Some(s))) => {
                 tracing::info!(
                     student,
                     embedded = s.embedded.len(),
@@ -297,7 +310,7 @@ async fn run(inner: Arc<Inner>, source: EmbedderSource) {
     inner.idle.send_replace(true);
 }
 
-/// A sync of `student` left nothing stale: forget its retries.
+/// A sync of `student` left nothing stale (or there is no store to sync): forget its retries.
 fn succeeded(inner: &Inner, student: &str) {
     let mut retry = inner.retry.lock().unwrap_or_else(PoisonError::into_inner);
     retry.students.remove(student);
@@ -307,22 +320,19 @@ fn succeeded(inner: &Inner, student: &str) {
 }
 
 /// A sync of `student` failed or left concepts stale: retry it on a later tick, unless it has
-/// already failed `max_retries` retries in a row.
+/// already had `max_retries` retries in a row (so `max_retries` 0 never retries).
 fn failed(inner: &Inner, student: &str) {
     let mut retry = inner.retry.lock().unwrap_or_else(PoisonError::into_inner);
-    let n = retry.students.get(student).copied();
-    match n {
-        Some(n) if n >= inner.options.max_retries => {
-            retry.students.remove(student);
-            tracing::warn!(
-                student,
-                retries = n,
-                "embedding sync keeps failing; not retried until the student's next request"
-            );
-        }
-        _ => {
-            retry.students.insert(student.to_string(), n.unwrap_or(0));
-        }
+    let n = retry.students.get(student).copied().unwrap_or(0);
+    if n >= inner.options.max_retries {
+        retry.students.remove(student);
+        tracing::warn!(
+            student,
+            retries = n,
+            "embedding sync keeps failing; not retried until the student's next request"
+        );
+    } else {
+        retry.students.insert(student.to_string(), n);
     }
     if retry.students.is_empty() {
         retry.due = None;

@@ -567,56 +567,142 @@ weak prerequisites under them. It is a read and works on a read-only store.
 **One statement.** `queries/recall.cypher` does all of it in Relate, in one query:
 
 1. **Vector half.** `CALL { MATCH (v:Concept) SEARCH v IN (VECTOR INDEX concept_embedding FOR
-   vector($embedding, $dim, FLOAT32) LIMIT $candidates) SCORE AS vs ... }`, keeping hits with
-   `vs > $min_similarity` (`recall::MIN_SIMILARITY` = 0.5, that is `cos > 0`: the search is a
-   nearest-k scan, so without a floor every concept of a small store is a "hit"; with bge nearly
-   every pair has `cos > 0`, and there the fused rank and the limit do the work).
+   vector($embedding, $dim, FLOAT32) LIMIT $candidates) SCORE AS vs ... }`. Relate's score is
+   `(1 + cos) / 2`; the query turns it back into the cosine and keeps hits with `cos >
+   $floor_cos`, the model's calibrated floor (below). The search is a nearest-k scan, so without a
+   floor every concept of a small store would be a "hit", and a real model's cosines are
+   anisotropic: bge gives unrelated texts 0.4 to 0.65, so a floor at `cos > 0` would keep nearly
+   everything.
 2. **Keyword half.** A second searching `CALL` over the full-text index `concept_text`, with the
-   terms `embed::keyword_query` makes (plain lower-cased words). It is skipped (`WITH $terms AS t
-   WITH t WHERE t <> ''`) when there are no terms, because Relate rejects an empty full-text query.
-3. **Fusion.** Each half is collected in rank order (ties by id); every hit gets `1 / ($rrf_k +
-   rank)` from each half that found it (`$rrf_k` = `embed::RRF_K` = 60), summed per concept; the
-   best `$limit` (`2 x limit` candidates per half, `recall::CANDIDATES_PER_RESULT`) are the
-   **direct hits**.
+   search's **content terms** (`recall::content_terms`: `embed::keyword_query`'s plain lower-cased
+   words without `recall::STOPWORDS`, so "confused about rates" searches `confused rates`). It is
+   skipped (`WITH $terms AS t WITH t WHERE t <> ''`) when there are none (a text of only
+   function words, such as "what is it"), because Relate rejects an empty full-text query.
+3. **Relevance, absolute.** Each hit gets a signal per half that does not depend on how the other
+   hits did:
+   - `vector = clamp((cos - floor_cos) / (full_cos - floor_cos), 0, 1)` (`embed::Calibration`),
+   - `keyword` = the share of the content terms found as **whole words** in the concept's name or
+     description (a regex `\b` test in the query; BM25 is reported but not used, since it is not
+     comparable across searches),
+   - `relevance = 1 - (1 - vector)(1 - keyword)`: either half can carry a hit, and both add.
+
+   Concepts with `relevance >= recall::MIN_RELEVANCE` (0.1) are the **direct hits**, the best
+   `$limit` by relevance, then fused reciprocal rank (`1 / ($rrf_k + rank)` per half,
+   `embed::RRF_K` = 60), then id. Each half fetches `2 x limit` candidates
+   (`recall::CANDIDATES_PER_RESULT`). So gibberish finds nothing, and a weak match is weak
+   however high it ranks among other weak matches.
 4. **Walk.** From the direct hits, `REQUIRES` is walked breadth-first, **one layer per `CALL`
    subquery**, four layers in the text, each guarded by `$depth >= k`. A layer is
    `UNWIND frontier AS f MATCH (a:Concept {id: f.id})-[:REQUIRES]->(b:Concept) WHERE NOT b.id IN
    visited`, grouped per `b`, and returns `collect(...)`, so an empty layer is one row with `[]`
    and the statement goes on. `visited` holds every concept reached so far (the hits first), so
    each concept is expanded once, at its shortest depth, and **a cycle cannot loop the walk**. A
-   concept reached in one layer from several frontier entries keeps the entry whose direct hit
-   ranked best, then the smaller `via` id: its `prerequisite_of` (that hit) and `via` (the concept
-   one hop nearer it) are deterministic. Direct hits are never re-reported as prerequisites.
-5. **Structure and rank.** For every candidate, from the graph in the same statement: its
-   `status`, its stored `dependents` against `max(dependents)` over the store (a `CALL` over every
-   concept), and its recent slips, `COUNT { (m:MasteryChange)-[:OF]->(c) WHERE m.to = 'slipped' AND
-   m.at >= datetime($now) - duration({days: 30}) }`. The score below, `ORDER BY score DESC, depth,
-   id`, `LIMIT $limit`.
+   concept reached in one layer from several frontier entries keeps **every** direct hit they
+   descend from (`roots`, most relevant first; at most `limit`, since there are no more hits than
+   that) and, as `via`, the entry whose best hit ranked first (then the smaller id). A hit that
+   reaches it only by a longer path is not among its roots. Direct hits are never re-reported as
+   prerequisites.
+5. **Structure, prune and rank.** For every candidate, from the graph in the same statement: its
+   `status`, its stored `dependents` against `max(dependents)` over the store, and (for the
+   candidates that survive the prune) its recent slips, `COUNT { (m:MasteryChange)-[:OF]->(c)
+   WHERE m.to = 'slipped' AND m.at >= datetime($now) - duration({days: 30}) }`. The score below,
+   `ORDER BY score DESC, depth, id`, `LIMIT $limit`.
 
 Why not `*1..N`: the variable-length form enumerates paths (see Rules for queries), its bound
 cannot be a parameter in Relate (below), and a per-layer loop in Rust would be one query per
-layer. The unrolled layers cost the edges out of the reachable subgraph, once each.
+layer.
 
 **Score.** Every component is in 0..1.
 
 | Part | Definition |
 |---|---|
+| `vector` | `clamp((cos - floor_cos) / (full_cos - floor_cos), 0, 1)`; 0 when the vector half did not find it |
+| `keyword` | share of the content terms in its name or description, as whole words; 0 when the keyword half did not find it |
+| `relevance` | `1 - (1 - vector)(1 - keyword)`; **0 for a concept reached only by the walk** |
 | `need` | by status: `slipped` 1.0, `due` 0.8, `not_started` 0.7, `seen` 0.6, `practising` 0.35, `mastered` 0 (`recall::status_need`) |
 | `slips` | `min(recent_slips, 3) / 3`: slips (`MasteryChange.to = 'slipped'`) in the 30 days before `now` |
 | `load` | `dependents / max(dependents in the store)`, 0 when no concept has dependents |
 | `structure` | `0.5 need + 0.25 slips + 0.25 load` |
-| `relevance` | the concept's fused reciprocal-rank score divided by the best direct hit's (the best hit is 1); **0 for a concept reached only by the walk** |
-| `score` | `0.5 structure + 0.5 relevance` |
+| `anchor` | a hit's own relevance; a walked concept's best root's relevance |
+| `score` | `0.5 relevance + 0.5 anchor x structure` |
 
-So weak or slipping concepts count high, a recent slip adds to that, and a concept more
-concepts rest on counts higher; a walk-only prerequisite ranks on structure alone
-(`score = 0.5 structure`). Ties break by depth (shallower first), then id. The results carry
-every part (`need`, `slip_signal`, `load`, `structure`, `relevance`, `score`, and the raw
-`similarity` / `keyword_score`), so the ranking can be checked by hand. A test recomputes every
-score from its parts.
+So weak or slipping concepts count high, a recent slip adds to that, and a concept more concepts
+rest on counts higher, but **structure only counts as far as the search is relevant**: a hit's
+structure is scaled by its own relevance and a prerequisite's by its root's. A slipped,
+load-bearing concept that only weakly matches the text cannot outrank a strong match, and a hit's
+prerequisites always score below the hit itself (`0.5 anchor x structure <= 0.5 relevance + 0.5
+relevance x structure`). Ties break by depth (shallower first), then id. The results carry every
+part (`cosine`, `vector_signal`, `keyword_score`, `matched_terms`, `keyword_signal`, `need`,
+`slip_signal`, `load`, `structure`, `relevance`, `anchor`, `score`), so the ranking can be checked
+by hand; a test recomputes every score from its parts.
 
-**Why each result is there.** Depth 0 is a direct hit (with the half or halves that found it);
-depth `d > 0` is "a prerequisite of `prerequisite_of`, `d` hops down, via `via`".
+**Calibration** (`embed::Calibration`, chosen per model by the embedder, else by the store's model
+name):
+
+| Model | `floor_cos` | `full_cos` | Basis |
+|---|---|---|---|
+| `BAAI/bge-small-en-v1.5` | 0.66 | 0.82 | measured, below |
+| `keystone/hashed-words` (tests) | 0.0 | 0.5 | unrelated texts share no word and are orthogonal; one shared word between a short query and a concept gives about 0.15 to 0.3 |
+| any other model | 0.70 | 0.90 | uncalibrated: strict, so it errs towards fewer vector hits (the keyword half still finds concepts by their words) |
+
+bge-small-en-v1.5 was measured with `bge_calibration_with_the_real_model` (`tests/recall.rs`,
+`#[ignore]`d because it needs the model in the local cache; it never downloads). The set: 20
+concepts in four subjects (maths, biology, chemistry, history), each embedded from its name and
+description as stored; 20 student search texts, 10 sharing a content word with their concept ("I
+don't understand covalent bonds") and 10 paraphrases sharing none ("why is lemon juice sour" for
+Acids and bases); 6 gibberish or function-word texts. Cosines of each search text against every
+concept:
+
+| Pairs | n | min | p05 | median | p95 | max |
+|---|---|---|---|---|---|---|
+| true match, shares a word | 10 | 0.707 | 0.707 | 0.814 | 0.884 | 0.884 |
+| true match, paraphrase | 10 | 0.527 | 0.527 | 0.752 | 0.802 | 0.802 |
+| other concept, same subject | 89 | 0.449 | 0.462 | 0.593 | 0.711 | 0.739 |
+| other concept, other subject | 291 | 0.379 | 0.417 | 0.491 | 0.604 | 0.652 |
+| gibberish against any concept | 120 | 0.429 | 0.457 | 0.529 | 0.592 | 0.654 |
+
+The floor, 0.66, sits just above the highest gibberish (0.654) and other-subject (0.652) pairs
+and below every true match that shares a word (0.707); 8 of the 10 paraphrases clear it (the two
+that do not, "sharing a pizza into slices" for Fractions at 0.527 and "why is lemon juice sour"
+for Acids, are not found). `full_cos`, 0.82, is the median true match that shares a word, so a
+typical match is fully relevant. Neighbours in the same subject can clear the floor (up to 0.739):
+they come back as weak hits (relevance at most 0.49) below the true match. The cosine of the right
+concept was the highest in 19 of the 20 searches. End to end through the store, every gibberish
+text returned nothing and every true match that shares a word was in the top 3 (the test asserts
+both).
+
+The test runs as
+`env -u HF_HOME FASTEMBED_CACHE_DIR=$HOME/.cache/fastembed cargo test --release --test recall --
+--ignored bge_calibration_with_the_real_model --nocapture` (fastembed prefers `HF_HOME` when it is
+set; the test looks where fastembed will).
+
+**Cost.** Per call:
+
+- the two index searches, `2 x limit` candidates each;
+- the walk: each layer reads the `REQUIRES` edges out of its frontier, and each edge's `NOT b.id
+  IN visited` is a scan of a list, so a layer costs `O(edges out of the frontier x |visited|)`;
+  over the walk, at worst `O(E x V)` for the reachable subgraph (Relate has no set type to make the
+  test constant time);
+- `max(dependents)`: one property read per concept in the store;
+- every walked concept is looked up by id and given the cheap parts of its score (`need`, `load`);
+- **the prune**: the only per-concept graph search, the slip `COUNT`, runs only for candidates
+  that can still reach the top `limit`. With the slip part unknown, a score lies in `[lb, lb +
+  0.125 anchor]` (`lb` the score with `slips = 0`), so a candidate whose upper bound is below the
+  `limit`-th largest lower bound is dropped first. This is exact: it never drops a result.
+
+Measured on a release build (`recall_timing_at_2000_concepts`, `tests/recall.rs`, `#[ignore]`d),
+2,000 concepts with 6 prerequisites each (11,979 `REQUIRES` edges), a tenth of them mastered or
+slipped, on a 12-thread desktop, 7 runs each after a warm-up:
+
+| Search | Results (hits) | Median | Min | Max |
+|---|---|---|---|---|
+| limit 10, depth 2, hash vectors | 10 (8) | 34.4 ms | 32.9 ms | 37.2 ms |
+| limit 10, depth 2, keyword only | 10 (8) | 84.8 ms | 58.4 ms | 122.6 ms |
+| limit 50, depth 4, hash vectors | 50 (47) | 189.7 ms | 176.1 ms | 210.1 ms |
+| limit 50, depth 4, keyword only | 50 (42) | 227.7 ms | 210.3 ms | 258.1 ms |
+
+Fine for a tool call; a guide of tens of thousands of concepts would want a set-valued `visited`
+or a per-layer frontier cap.
 
 **Bounds.** `limit` 1 to 50 (`recall::MAX_LIMIT`, default 10): both the direct hits walked from and
 the results returned. `depth` 0 to 4 (`recall::MAX_DEPTH`, default 2; the query has four layers,
@@ -625,10 +711,11 @@ half gets at most 32 terms.
 
 **Without vectors.** `embedder: None` (`--embedder none`, or the model still loading) runs the
 same statement with `$embedding` null: `vector(null, ...)` is null and the vector `SEARCH` finds
-nothing, so recall is **keyword plus graph**. If the model fails on the search text, the same
-fallback runs and `VectorHalf::Failed` says so. A concept with no vector yet, or a stale one
-(renamed since it was embedded), is still found by its words through the keyword half. An
-embedder of another model is refused (`Error::EmbeddingMismatch`) before the model runs.
+nothing, so recall is **keyword plus graph** (`VectorHalf::NoEmbedder`). An embedder of another
+model than the store's (`VectorHalf::Mismatch`, its vectors would be in another space) and a model
+that fails on the search text (`VectorHalf::Failed`) fall back the same way; the `recall` tool says
+which in its `note`. A concept with no vector yet, or a stale one (renamed since it was embedded),
+is still found by its words through the keyword half.
 
 ### What Relate 1.5.0 lacks (for a Relate report)
 
@@ -648,8 +735,9 @@ The query is one statement, so nothing here blocked it; these are the workaround
 
    `semantic error: SemanticError: preview feature 'hybrid-search' is not enabled: set
    RELATE_PREVIEW=hybrid-search`. With the variable set it runs, but `SCORE AS` is then only the
-   fused score: there is no way to read each source's own score (the cosine similarity, the BM25)
-   or to put a floor on one source's score, which recall reports and uses. Workaround: two
+   fused score: there is no way to read each source's own score (the cosine, the BM25) or to put
+   a floor on one source's score, and a fused rank is relative (the best of ten poor matches
+   still ranks first), while recall needs each half's absolute signal. Workaround: two
    searching `CALL` subqueries in one statement, fused in Cypher.
 2. **A variable-length bound cannot be a parameter.**
    `MATCH (c:Concept {id: 'rates'})-[:REQUIRES*1..$depth]->(p) RETURN p.id` fails with
@@ -665,8 +753,10 @@ The query is one statement, so nothing here blocked it; these are the workaround
 
 | Call | Does |
 |---|---|
-| `recall(conn, embedder, text, limit, depth, now)` | `Recall { results, vector }`: `Recalled` rows best first, each with `why` (`Hit` or `Prerequisite { of, via }`), `depth` and every score part; `vector` says whether the vector half ran |
+| `recall(conn, embedder, text, limit, depth, now)` | `Recall { results, vector, calibration }`: `Recalled` rows best first, each with `why` (`Hit` or `Prerequisite { of, via }`, `of` every root hit), `depth` and every score part; `vector` says whether the vector half ran (`Used`, `NoEmbedder`, `Mismatch`, `Failed`) |
+| `content_terms(text)` | The search's content words: the keyword half's query and the keyword signal's denominator |
 | `status_need(status)` | The `need` part, as the query computes it |
+| `Calibration::for_model(model)`, `Embedder::calibration()` | A model's `floor_cos` and `full_cos` |
 
 ## Who can read the answer keys
 
