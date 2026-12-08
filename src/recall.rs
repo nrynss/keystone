@@ -29,10 +29,9 @@
 //! finds nothing: recall is then keyword plus graph, and [`VectorHalf`] says why. A concept with
 //! no vector, or a stale one, is still found by its words through the keyword half.
 //!
-//! Relate 1.5.0 cannot fuse the two indexes in one `SEARCH` (its `COMBINE ... USING WRRF` is
-//! behind the process-wide `RELATE_PREVIEW=hybrid-search` gate, and yields only a fused rank
-//! score), so the fusion is written out in Cypher over two searching `CALL` subqueries of the same
-//! statement; see `docs/graph-model.md`, "Recall".
+//! Relate 1.6.0 does not support the `COMBINE ... USING WRRF` search source, so fusion is
+//! written out in Cypher over two searching `CALL` subqueries of the same statement; see
+//! `docs/graph-model.md`, "Recall".
 
 use std::collections::BTreeSet;
 
