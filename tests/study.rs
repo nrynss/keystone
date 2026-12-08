@@ -1991,3 +1991,35 @@ fn at_risk_deep_chain_dense_diamond_and_multiple_slipped_causes() {
         ]
     );
 }
+
+#[test]
+fn projected_study_matches_applied_reviews_without_writes() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("base", "Base", &[]),
+            concept("top", "Top", &["base"]),
+        ],
+        T0,
+    )
+    .unwrap();
+    earn_mastery(&mut st.conn, "base", 1, "projection");
+    let now = "2026-12-07T10:00:00Z";
+    let due = mastery::list_due_for_review(&mut st.conn, now).unwrap();
+    let ids: Vec<String> = due.iter().map(|d| d.id.clone()).collect();
+    let before = count(&mut st.conn, "MATCH (m:MasteryChange) RETURN count(m)");
+    let projected = study::next_to_study_projected(&mut st.conn, now, 5, &ids).unwrap();
+    assert_eq!(
+        count(&mut st.conn, "MATCH (m:MasteryChange) RETURN count(m)"),
+        before
+    );
+    assert_eq!(
+        projected.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        vec!["base"]
+    );
+    mastery::apply_due_reviews(&mut st.conn, now, |id| format!("due-{id}")).unwrap();
+    let applied = study::next_to_study(&mut st.conn, now, 5).unwrap();
+    assert_eq!(projected, applied);
+}

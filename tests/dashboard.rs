@@ -741,3 +741,64 @@ async fn serve_stops_promptly_on_shutdown_with_open_sse_stream_and_closes_stores
     let r = conn.query("MATCH (c:Concept) RETURN count(c)").unwrap();
     assert_eq!(r.rows[0][0], keystone::relate::Value::Int(2));
 }
+
+#[tokio::test]
+async fn panels_match_study_reads_and_do_not_write() {
+    let f = fixture();
+    let (status, body) = get_json(&f.app, "/api/students/ann/panels?concept=fractions").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["study"][0]["concept_id"], "fractions");
+    assert_eq!(body["questions"][0]["prompt"], "What is 1/2 as a decimal?");
+    assert_eq!(body["why"]["gates"]["distinct_days"]["current"], 0);
+    assert!(body["history"].as_array().unwrap().is_empty());
+    assert!(!body.to_string().contains(SECRET));
+    let (_, again) = get_json(&f.app, "/api/students/ann/panels?concept=fractions").await;
+    assert_eq!(again["history"], body["history"]);
+    assert_eq!(again["study"], body["study"]);
+}
+
+#[tokio::test]
+async fn panels_report_full_totals_for_capped_risk_lists() {
+    let f = fixture();
+    f.manager
+        .with_connection("ann", |conn| {
+            let mut concepts = Vec::new();
+            for i in 1..=21 {
+                let slipped = format!("slipped-{i}");
+                concepts.push(NewConcept {
+                    id: slipped.clone(),
+                    name: format!("Slipped {i}"),
+                    description: "A slipped prerequisite".into(),
+                    prerequisites: vec![],
+                    materials: vec![],
+                });
+                concepts.push(NewConcept {
+                    id: format!("mastered-{i}"),
+                    name: format!("Mastered {i}"),
+                    description: "A mastered dependent".into(),
+                    prerequisites: vec![slipped],
+                    materials: vec![],
+                });
+            }
+            graph::add_concepts(conn, &[], &concepts, NOW)?;
+            conn.query_with_params(
+                "UNWIND range(1, 21) AS i
+                 MATCH (p:Concept {id: 'slipped-' + toString(i)})
+                 MATCH (m:Concept {id: 'mastered-' + toString(i)})
+                 SET p.status = 'slipped', p.slipped_at = datetime($now),
+                     m.status = 'mastered', m.mastered_at = datetime($now)",
+                keystone::queries::params([(
+                    "now",
+                    keystone::queries::s(&keystone::time::now_utc()),
+                )]),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, body) = get_json(&f.app, "/api/students/ann/panels").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total_risk"], 21);
+    assert_eq!(body["total_load_bearing"], 21);
+    assert_eq!(body["risk"].as_array().unwrap().len(), 20);
+    assert_eq!(body["warnings"].as_array().unwrap().len(), 20);
+}

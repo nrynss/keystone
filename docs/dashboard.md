@@ -42,6 +42,7 @@ All `GET` / `HEAD`, JSON, built from the named read queries (other methods recei
 | `/api/students/{id}/concepts` | `{"student", "concepts": [{id, name, status, dependents}], "edges": [{from, to}]}` |
 | `/api/students/{id}/concepts/{cid}` | the concept, `history`, and transitive `prerequisites` / `dependents` |
 | `/api/students/{id}/answers?limit=N` | `{"student", "total", "answers"}`, newest first (default 200, at most 1000) |
+| `/api/students/{id}/panels?concept=ID` | read-only study, risk, due, question prompts, mastery history and selected concept gates |
 | `/api/students/{id}/events` | server-sent events (below) |
 
 Errors: `{"code", "error"}` with 400 `bad_student_id`, 404 `not_found`, 403 `forbidden_host`,
@@ -127,3 +128,9 @@ cargo build --release
   test`: drives the real binary in Chromium; a page loads a student, an answer is submitted by
   the writer, the page updates with no reload; axe finds no serious violation in both themes.
   The demo server is started with `timeout 120`.
+
+Dashboard GETs project elapsed reviews as due. The resulting study frontier matches MCP after it
+applies those reviews. The risk and load-bearing lists show up to 20 entries each and report their
+full totals. The progress table groups recorded mastery gains and slips by study day in the store
+timezone. Keystone has no persisted study-session IDs, and MCP `progress` reports current totals.
+The page refreshes on change events and once a minute so newly due reviews appear.

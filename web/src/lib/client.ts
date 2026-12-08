@@ -51,3 +51,8 @@ export function answers(student: string, limit: number, signal?: AbortSignal): P
 export function eventsUrl(student: string): string {
   return `/api/students/${seg(student)}/events`;
 }
+
+export function panels(student: string, selected: string | null, signal?: AbortSignal): Promise<import("./types").Panels> {
+  const query = selected ? `?concept=${seg(selected)}` : "";
+  return api(`/api/students/${seg(student)}/panels${query}`, { signal, timeoutMs: REQUEST_TIMEOUT_MS });
+}

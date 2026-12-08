@@ -1318,6 +1318,7 @@ async fn account_a_cannot_reach_account_bs_store_or_dashboard() {
         "/api/students/gh-200/concepts",
         "/api/students/gh-200/concepts/bobs",
         "/api/students/gh-200/answers",
+        "/api/students/gh-200/panels",
         "/api/students/gh-200/events",
         "/api/students/gh-300/concepts",
     ] {

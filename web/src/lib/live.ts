@@ -8,6 +8,7 @@ export interface Snapshot {
   answers: AnswersResponse;
   /** The selected concept, or null when none is selected or it no longer exists. */
   detail: ConceptDetail | null;
+  panels: import("./types").Panels;
 }
 
 export interface LiveOptions {
@@ -55,9 +56,10 @@ export function createLive(options: LiveOptions): Live {
     const { signal } = controller;
     try {
       const selected = options.selected();
-      const [concepts, answers, detail] = await Promise.all([
+      const [concepts, answers, panels, detail] = await Promise.all([
         client.concepts(student, signal),
         client.answers(student, answerLimit, signal),
+        client.panels(student, selected, signal),
         selected
           ? client.concept(student, selected, signal).catch((e: unknown) => {
               // A concept that is gone is not a failure of the whole view.
@@ -66,7 +68,7 @@ export function createLive(options: LiveOptions): Live {
             })
           : Promise.resolve(null)
       ]);
-      if (mine === generation && !disposed) options.onSnapshot({ concepts, answers, detail });
+      if (mine === generation && !disposed) options.onSnapshot({ concepts, answers, detail, panels });
     } catch (error) {
       // An aborted request was superseded or disposed: not an error.
       if (mine === generation && !disposed && !signal.aborted) options.onError(error);
