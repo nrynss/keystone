@@ -76,6 +76,8 @@ auth_queries! {
     AUTH_CODE_READ => "auth_code_read",
     AUTH_CODE_CONSUME => "auth_code_consume",
     AUTH_GRANT_CREATE => "auth_grant_create",
+    AUTH_ACCOUNT_GRANT_LIST => "auth_account_grant_list",
+    AUTH_ACCOUNT_SESSION_LIST => "auth_account_session_list",
     AUTH_ACCESS_CREATE => "auth_access_create",
     AUTH_REFRESH_CREATE => "auth_refresh_create",
     AUTH_ACCESS_READ => "auth_access_read",
@@ -211,6 +213,9 @@ pub struct TokenTtl {
     pub grant: i64,
     /// The refresh grace window ([`AuthStore::refresh`]); 0 turns it off.
     pub grace: i64,
+    /// Live token families one account may hold; a new one revokes the oldest past it (0: no
+    /// cap).
+    pub max_grants: usize,
 }
 
 /// A refused code or refresh-token redemption (`invalid_grant`). The reason is for the log and
@@ -248,9 +253,32 @@ pub struct AuthStore {
     db: Database,
     path: PathBuf,
     writes: Mutex<()>,
+    /// The last creation sequence number handed out ([`AuthStore::next_seq`]).
+    seq: std::sync::atomic::AtomicI64,
 }
 
 impl AuthStore {
+    /// A creation sequence number: wall-clock nanoseconds, made strictly increasing, so clients,
+    /// grants and sessions created in the same second still sort in creation order (the caps
+    /// evict the oldest), across restarts too.
+    fn next_seq(&self) -> i64 {
+        use std::sync::atomic::Ordering;
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+        let mut last = self.seq.load(Ordering::SeqCst);
+        loop {
+            let next = wall.max(last + 1);
+            match self
+                .seq
+                .compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(seen) => last = seen,
+            }
+        }
+    }
+
     /// Opens (or creates) the auth store at `path` (its directory is created) and applies the
     /// schema. Fails if the file was written by another auth schema version.
     pub fn open(path: impl AsRef<Path>, now_s: i64) -> Result<Self> {
@@ -285,6 +313,7 @@ impl AuthStore {
             db,
             path,
             writes: Mutex::new(()),
+            seq: std::sync::atomic::AtomicI64::new(0),
         })
     }
 
@@ -383,7 +412,9 @@ impl AuthStore {
                     evicted += first(&r).map_or(0, |row| num(&row, "deleted"));
                 }
             }
-            AUTH_CLIENT_CREATE.run(conn, client_params(client, now_s))?;
+            let mut params = client_params(client, now_s);
+            params.insert("seq".into(), int(self.next_seq()));
+            AUTH_CLIENT_CREATE.run(conn, params)?;
             Ok(evicted)
         })
     }
@@ -500,7 +531,18 @@ impl AuthStore {
                     return Ok(Err(why));
                 }
                 AUTH_CODE_CONSUME.run(conn, p([("hash", s(&h)), ("grant", s(&grant_id))]))?;
-                create_grant(conn, &grant_id, &issued, ttl, now_s)?;
+                create_grant(conn, &grant_id, &issued, ttl, now_s, self.next_seq())?;
+                if ttl.max_grants > 0 {
+                    let r =
+                        AUTH_ACCOUNT_GRANT_LIST.run(conn, p([("account", s(&issued.account))]))?;
+                    for row in rows(&r)
+                        .iter()
+                        .filter(|row| text(row, "grant") != grant_id)
+                        .skip(ttl.max_grants - 1)
+                    {
+                        revoke_grant(conn, &text(row, "grant"))?;
+                    }
+                }
                 let tokens = issue_tokens(
                     conn,
                     &grant_id,
@@ -646,23 +688,45 @@ impl AuthStore {
 
     // Sessions -------------------------------------------------------------------------------
 
-    /// Starts a dashboard session for `account`; returns the cookie value.
-    pub fn create_session(&self, account: &str, expires_s: i64, now_s: i64) -> Result<String> {
+    /// Starts a dashboard session for `account`; returns the cookie value and the hashes of
+    /// the account's oldest sessions it ended to stay within `max_sessions` (0: no cap).
+    pub fn create_session(
+        &self,
+        account: &str,
+        expires_s: i64,
+        now_s: i64,
+        max_sessions: usize,
+    ) -> Result<(String, Vec<String>)> {
         let value = random_token(SESSION_PREFIX);
         let h = hash(&value);
-        self.write_plain(|conn| {
+        let seq = self.next_seq();
+        let ended = self.write_plain(|conn| {
             AUTH_SESSION_CREATE.run(
                 conn,
                 p([
                     ("account", s(account)),
                     ("hash", s(&h)),
                     ("now_s", int(now_s)),
+                    ("seq", int(seq)),
                     ("expires_s", int(expires_s)),
                 ]),
             )?;
-            Ok(())
+            let mut ended = Vec::new();
+            if max_sessions > 0 {
+                let r = AUTH_ACCOUNT_SESSION_LIST.run(conn, p([("account", s(account))]))?;
+                for row in rows(&r)
+                    .iter()
+                    .filter(|row| text(row, "hash") != h)
+                    .skip(max_sessions - 1)
+                {
+                    let old = text(row, "hash");
+                    AUTH_SESSION_DELETE.run(conn, p([("hash", s(&old))]))?;
+                    ended.push(old);
+                }
+            }
+            Ok(ended)
         })?;
-        Ok(value)
+        Ok((value, ended))
     }
 
     /// The account and login of a live session.
@@ -750,6 +814,7 @@ fn create_grant(
     g: &CodeGrant,
     ttl: TokenTtl,
     now_s: i64,
+    seq: i64,
 ) -> Result<()> {
     AUTH_GRANT_CREATE.run(
         conn,
@@ -761,6 +826,7 @@ fn create_grant(
             ("scope", s(&g.scope)),
             ("tz", opt(g.tz.as_deref())),
             ("now_s", int(now_s)),
+            ("seq", int(seq)),
             ("expires_s", int(now_s + ttl.grant)),
         ]),
     )?;

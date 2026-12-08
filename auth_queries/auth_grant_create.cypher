@@ -6,5 +6,6 @@ CREATE (a)-[:HOLDS]->(g:Grant {id: $id,
                                scope: $scope,
                                tz: $tz,
                                created_s: $now_s,
+                               seq: $seq,
                                expires_s: $expires_s})
 RETURN g.id AS id

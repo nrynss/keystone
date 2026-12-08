@@ -20,7 +20,7 @@ use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] [--client-ip-header NAME] (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; allowlist also from KEYSTONE_ALLOW_GITHUB and KEYSTONE_ALLOW_GITHUB_FILE)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; allowlist also from KEYSTONE_ALLOW_GITHUB and KEYSTONE_ALLOW_GITHUB_FILE; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -124,6 +124,7 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut allow_given = false;
     let mut allow_file = None;
     let mut client_ip_header = None;
+    let mut limits = Vec::new();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
@@ -155,6 +156,7 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             }
             "--allow-github-file" => allow_file = Some(value()?.clone()),
             "--client-ip-header" => client_ip_header = Some(value()?.clone()),
+            "--limit" => limits.push(value()?.clone()),
             _ => return Err(USAGE.into()),
         }
     }
@@ -170,11 +172,12 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             || !cimd_origins.is_empty()
             || allow_given
             || allow_file.is_some()
-            || client_ip_header.is_some())
+            || client_ip_header.is_some()
+            || !limits.is_empty())
     {
         return Err(format!(
-            "--auth-store, --github-client-secret-file, --cimd-origin, --allow-github-*, and \
-             --client-ip-header are for --public-host only\n{USAGE}"
+            "--auth-store, --github-client-secret-file, --cimd-origin, --allow-github-*, \
+             --client-ip-header and --limit are for --public-host only\n{USAGE}"
         )
         .into());
     }
@@ -222,7 +225,17 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
                     .map_err(|e| format!("the allowlist {path}: {e}"))?;
             }
             public.allow = allow;
-            public.client_ip_header = client_ip_header;
+            public.client_ip_header =
+                client_ip_header.or_else(|| std::env::var("KEYSTONE_CLIENT_IP_HEADER").ok());
+            if let Ok(specs) = std::env::var("KEYSTONE_LIMITS") {
+                public
+                    .limits
+                    .set_all(&specs)
+                    .map_err(|e| format!("KEYSTONE_LIMITS: {e}"))?;
+            }
+            for spec in &limits {
+                public.limits.set(spec)?;
+            }
             cfg.public = Some(public);
         }
         return http_serve::run(cfg).await;

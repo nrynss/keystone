@@ -4,5 +4,6 @@ CREATE (c:Client {id: $id,
                   name: $name,
                   redirect_uris: $redirect_uris,
                   kind: $kind,
-                  created_s: $now_s})
+                  created_s: $now_s,
+                  seq: $seq})
 RETURN c.id AS id

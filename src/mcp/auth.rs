@@ -147,7 +147,8 @@ impl Default for Lifetimes {
     }
 }
 
-/// Abuse limits on what anyone can reach without signing in (`docs/mcp.md`, "Limits").
+/// Abuse limits (`docs/mcp.md`, "Abuse limits"). The operator can change any of them without a
+/// rebuild: `--limit NAME=VALUE` or `KEYSTONE_LIMITS` ([`Limits::set`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     /// New sign-ins (`/oauth/authorize`, `/auth/login`) per client address.
@@ -166,8 +167,18 @@ pub struct Limits {
     pub unused_client_s: i64,
     /// Open dashboard event streams per account.
     pub streams_per_account: usize,
-    /// How long a request's headers, and an auth or MCP request's body, may take to arrive.
+    /// Completed GitHub sign-ins per account (MCP and dashboard), checked once GitHub has said
+    /// who it is.
+    pub account_signins: Rate,
+    /// Live token families (MCP sign-ins) per account; a new one revokes the oldest.
+    pub grants_per_account: usize,
+    /// Dashboard sessions per account; a new one ends the oldest.
+    pub sessions_per_account: usize,
+    /// How long a connection may wait before its first byte, a request's headers may take,
+    /// and an auth or MCP request's body may take to arrive.
     pub read_timeout: Duration,
+    /// Open connections in all; past it, new ones wait in the listen backlog.
+    pub max_connections: usize,
 }
 
 impl Default for Limits {
@@ -183,10 +194,106 @@ impl Default for Limits {
             max_unused_clients: 500,
             unused_client_s: 3600,
             streams_per_account: 4,
+            account_signins: Rate::new(10, Duration::from_secs(120)),
+            grants_per_account: 10,
+            sessions_per_account: 10,
             read_timeout: Duration::from_secs(20),
+            max_connections: 4096,
         }
     }
 }
+
+/// The settable limits, for `--limit` and its error message.
+pub const LIMIT_NAMES: &str = "flows, register, calls, account_signins (BURST/PERIOD, such as \
+     10/6s), flows_per_client, max_flows, max_unused_clients, unused_client_s, \
+     streams_per_account, grants_per_account, sessions_per_account, max_connections (counts), \
+     read_timeout (a duration, such as 20s)";
+
+impl Limits {
+    /// Sets one limit from `NAME=VALUE`: a rate is `BURST/PERIOD` (`10/6s`: ten at once, then
+    /// one every 6 s), a count a whole number, a duration a number with `ms`, `s` or `m`.
+    pub fn set(&mut self, spec: &str) -> Result<(), String> {
+        let (name, value) = spec
+            .split_once('=')
+            .map(|(n, v)| (n.trim(), v.trim()))
+            .ok_or_else(|| format!("--limit `{spec}` is not NAME=VALUE"))?;
+        let bad = |what: &str| format!("--limit {name}=`{value}`: {what}");
+        let count = || {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| bad("expected a whole number above 0"))
+        };
+        let rate = || {
+            let (burst, per) = value
+                .split_once('/')
+                .ok_or_else(|| bad("expected BURST/PERIOD, such as 10/6s"))?;
+            let burst = burst
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| bad("the burst must be a whole number above 0"))?;
+            Ok::<_, String>(Rate::new(
+                burst,
+                parse_duration(per).ok_or_else(|| bad("bad period"))?,
+            ))
+        };
+        match name {
+            "flows" => self.flows = rate()?,
+            "register" => self.register = rate()?,
+            "calls" => self.calls = rate()?,
+            "account_signins" => self.account_signins = rate()?,
+            "flows_per_client" => self.flows_per_client = count()?,
+            "max_flows" => self.max_flows = count()?,
+            "max_unused_clients" => self.max_unused_clients = count()?,
+            "unused_client_s" => self.unused_client_s = count()? as i64,
+            "streams_per_account" => self.streams_per_account = count()?,
+            "grants_per_account" => self.grants_per_account = count()?,
+            "sessions_per_account" => self.sessions_per_account = count()?,
+            "max_connections" => self.max_connections = count()?,
+            "read_timeout" => {
+                self.read_timeout = parse_duration(value).ok_or_else(|| bad("bad duration"))?;
+            }
+            _ => {
+                return Err(format!(
+                    "--limit: unknown limit `{name}` (known: {LIMIT_NAMES})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets several, comma separated (`KEYSTONE_LIMITS`).
+    pub fn set_all(&mut self, specs: &str) -> Result<(), String> {
+        for spec in specs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            self.set(spec)?;
+        }
+        Ok(())
+    }
+}
+
+/// `250ms`, `6s`, `2m`, or plain seconds; above zero.
+fn parse_duration(v: &str) -> Option<Duration> {
+    let v = v.trim();
+    let (n, unit) = match v.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => (&v[..i], &v[i..]),
+        None => (v, "s"),
+    };
+    let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
+    match unit {
+        "ms" => Some(Duration::from_millis(n)),
+        "s" => Some(Duration::from_secs(n)),
+        "m" => Some(Duration::from_secs(n.checked_mul(60)?)),
+        _ => None,
+    }
+}
+
+/// Where a request's client address comes from, for the per-address limits. Public mode
+/// refuses to start until this is chosen: behind a proxy the TCP peer is the proxy, and every
+/// client would share one budget.
+pub const CLIENT_IP_NONE: &str = "none";
 
 /// Who may sign in. Empty: anyone with a GitHub account (open sign-up).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -270,8 +377,9 @@ pub struct PublicConfig {
     pub cimd_origins: Vec<String>,
     /// Who may sign in (empty: anyone with a GitHub account).
     pub allow: Allowlist,
-    /// The header a trusted proxy puts the client's address in (`CF-Connecting-IP`); `None`:
-    /// the TCP peer ([`limits`]).
+    /// The header a trusted proxy puts the client's address in (`CF-Connecting-IP`), or
+    /// [`CLIENT_IP_NONE`] for the TCP peer (direct exposure only). Required: `None` refuses to
+    /// start ([`limits`]).
     pub client_ip_header: Option<String>,
     pub limits: Limits,
     pub lifetimes: Lifetimes,
@@ -581,6 +689,15 @@ impl Flows {
         Callback::Exchange(f.clone())
     }
 
+    /// Clears the flow's `exchanging` mark when dropped, so a callback that ends early (an
+    /// error, or a client that hung up mid-exchange) does not leave later callbacks refused.
+    fn exchange_guard<'a>(&'a self, id: &str) -> ExchangeGuard<'a> {
+        ExchangeGuard {
+            flows: self,
+            id: id.to_string(),
+        }
+    }
+
     fn update(&self, id: &str, f: impl FnOnce(&mut Flow)) {
         if let Some(flow) = self.lock().map.get_mut(&hash(id)) {
             f(flow);
@@ -597,6 +714,17 @@ impl Flows {
 
     fn len(&self) -> usize {
         self.lock().map.len()
+    }
+}
+
+struct ExchangeGuard<'a> {
+    flows: &'a Flows,
+    id: String,
+}
+
+impl Drop for ExchangeGuard<'_> {
+    fn drop(&mut self) {
+        self.flows.update(&self.id, |f| f.exchanging = false);
     }
 }
 
@@ -618,9 +746,12 @@ pub struct Auth {
     flow_limit: Limiter,
     register_limit: Limiter,
     call_limit: Limiter,
+    account_limit: Limiter<String>,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
+    /// Shutdown has begun: idle connections close and auth bodies still arriving are dropped.
+    closing: CancellationToken,
     stop: CancellationToken,
     cleaner: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -652,7 +783,25 @@ impl Auth {
             .iter()
             .map(|o| cimd::parse_prefix(o))
             .collect::<Result<Vec<_>, _>>()?;
-        let client_ip = ClientIp::new(cfg.client_ip_header.as_deref())?;
+        let client_ip = match cfg.client_ip_header.as_deref().map(str::trim) {
+            None | Some("") => {
+                return Err(
+                    "public mode needs --client-ip-header: the header your proxy puts the client's \
+                     address in (CF-Connecting-IP behind Cloudflare), or `none` when clients \
+                     connect to Keystone directly. Behind a proxy every connection comes from the \
+                     proxy, so without the header all users would share one rate limit"
+                        .to_string(),
+                );
+            }
+            Some(h) if h.eq_ignore_ascii_case(CLIENT_IP_NONE) => {
+                tracing::warn!(
+                    "--client-ip-header none: rate limits are per connection peer; behind a \
+                     proxy, every user shares the proxy's budget"
+                );
+                ClientIp::new(None)?
+            }
+            Some(h) => ClientIp::new(Some(h))?,
+        };
         if cfg.allow.is_empty() {
             tracing::warn!(
                 "public mode with open sign-up: any GitHub account can sign in and create a \
@@ -680,8 +829,10 @@ impl Auth {
             flow_limit: Limiter::new(cfg.limits.flows),
             register_limit: Limiter::new(cfg.limits.register),
             call_limit: Limiter::new(cfg.limits.calls),
+            account_limit: Limiter::new(cfg.limits.account_signins),
             logouts: tokio::sync::broadcast::channel(1024).0,
             session_recheck: cfg.session_recheck,
+            closing: CancellationToken::new(),
             stop: CancellationToken::new(),
             cleaner: Mutex::new(None),
         });
@@ -738,6 +889,16 @@ impl Auth {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
+    }
+
+    /// Fires when shutdown begins (the public accept loop closes idle connections on it).
+    pub fn closing(&self) -> CancellationToken {
+        self.closing.clone()
+    }
+
+    /// The start of shutdown: requests still sending a head or an auth body are dropped.
+    pub fn begin_shutdown(&self) {
+        self.closing.cancel();
     }
 
     /// Stops the cleanup task and checkpoints the auth store.
@@ -1001,11 +1162,20 @@ async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
     }
     if method == Method::POST {
         let (parts, body) = req.into_parts();
-        let read = tokio::time::timeout(
-            auth.limits.read_timeout,
-            axum::body::to_bytes(body, MAX_AUTH_BODY),
-        )
-        .await;
+        let read = tokio::select! {
+            read = tokio::time::timeout(
+                auth.limits.read_timeout,
+                axum::body::to_bytes(body, MAX_AUTH_BODY),
+            ) => read,
+            _ = auth.closing.cancelled() => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({ "error": "temporarily_unavailable",
+                                       "error_description": "shutting down" })),
+                )
+                    .into_response();
+            }
+        };
         let bytes = match read {
             Ok(Ok(b)) => b,
             Ok(Err(_)) => {
@@ -1173,6 +1343,63 @@ mod tests {
             hostname("keystone.example:8443").as_deref(),
             Some("keystone.example")
         );
+    }
+
+    #[test]
+    fn a_dropped_exchange_does_not_leave_the_flow_busy() {
+        let flows = Flows::default();
+        let flow = Flow {
+            kind: FlowKind::Dashboard { next: "/".into() },
+            upstream_state: "s".into(),
+            verifier: "v".into(),
+            expires_s: 100,
+            user: None,
+            exchanging: false,
+            csrf: "c".into(),
+            client: ClientKey::new("10.0.0.1".parse().unwrap()),
+            seq: 0,
+        };
+        let id = flows.insert(flow, 0, &Limits::default());
+        assert!(matches!(
+            flows.begin_callback(&id, 1),
+            Callback::Exchange(_)
+        ));
+        {
+            let _guard = flows.exchange_guard(&id);
+            assert!(matches!(flows.begin_callback(&id, 1), Callback::Busy));
+            // The callback's future is dropped here (an error, or the client hung up).
+        }
+        assert!(matches!(
+            flows.begin_callback(&id, 1),
+            Callback::Exchange(_)
+        ));
+    }
+
+    #[test]
+    fn limits_are_settable() {
+        let mut l = Limits::default();
+        l.set("flows=20/3s").unwrap();
+        assert_eq!(l.flows, Rate::new(20, Duration::from_secs(3)));
+        l.set_all("calls=100/500ms, grants_per_account=4,read_timeout=1m")
+            .unwrap();
+        assert_eq!(l.calls, Rate::new(100, Duration::from_millis(500)));
+        assert_eq!(l.grants_per_account, 4);
+        assert_eq!(l.read_timeout, Duration::from_secs(60));
+        l.set("register=5/60").unwrap();
+        assert_eq!(l.register, Rate::new(5, Duration::from_secs(60)));
+        for bad in [
+            "flows",
+            "flows=10",
+            "flows=0/1s",
+            "flows=10/0s",
+            "flows=10/1h",
+            "max_flows=0",
+            "max_flows=-1",
+            "nope=1",
+            "read_timeout=soon",
+        ] {
+            assert!(Limits::default().set(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,17 +1,20 @@
 //! Abuse limits for the unauthenticated endpoints: who the client is (its IP address), and a
 //! per-client rate limiter.
 //!
-//! **The client's address.** By default it is the TCP peer. Behind a reverse proxy every peer is
-//! the proxy, so all clients would share one budget; the operator can name a header the proxy
-//! sets (`--client-ip-header CF-Connecting-IP`). That header is trusted **only** if the server
+//! **The client's address.** The operator must choose where it comes from (public mode refuses
+//! to start otherwise): a header the proxy sets (`--client-ip-header CF-Connecting-IP`), or the
+//! TCP peer (`--client-ip-header none`, for direct exposure only). Behind a reverse proxy every
+//! peer is the proxy, so with `none` all clients would share one budget. That header is trusted **only** if the server
 //! can be reached through the proxy alone (a firewall or a tunnel): anyone who can reach the
 //! server directly can put any address in it. A missing, repeated or unparsable header falls
 //! back to the peer. IPv6 clients are keyed by their /64, since one host usually holds a whole
 //! /64.
 //!
-//! **Rate limits** are token buckets per client key, in memory, bounded in size.
+//! **Rate limits** are token buckets per key (a client address, or an account), in memory,
+//! bounded in size ([`Limiter`]).
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -101,23 +104,35 @@ impl Rate {
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     tokens: f64,
+    /// When `tokens` was last brought up to date.
     at: Instant,
+    /// When the key last asked (eviction takes the least recently used).
+    used: Instant,
 }
 
-/// Most clients tracked per limiter; past it, full buckets (idle clients) are dropped first.
-const MAX_KEYS: usize = 100_000;
+/// Most keys tracked per limiter by default.
+pub const MAX_KEYS: usize = 100_000;
 
-/// A per-client token-bucket limiter.
+/// A per-key token-bucket limiter (a client address, or an account). Bounded: past its key
+/// cap it first forgets keys whose bucket has refilled (they would start full anyway, so
+/// forgetting them changes nothing), then the least recently used tenth. It never forgets
+/// everyone at once, so rotating through many addresses cannot reset a busy client's budget.
 #[derive(Debug)]
-pub struct Limiter {
+pub struct Limiter<K = ClientKey> {
     rate: Rate,
-    buckets: Mutex<HashMap<ClientKey, Bucket>>,
+    max_keys: usize,
+    buckets: Mutex<HashMap<K, Bucket>>,
 }
 
-impl Limiter {
+impl<K: Eq + Hash + Clone> Limiter<K> {
     pub fn new(rate: Rate) -> Self {
+        Self::with_max_keys(rate, MAX_KEYS)
+    }
+
+    pub fn with_max_keys(rate: Rate, max_keys: usize) -> Self {
         Self {
             rate,
+            max_keys: max_keys.max(1),
             buckets: Mutex::default(),
         }
     }
@@ -130,34 +145,22 @@ impl Limiter {
     }
 
     /// Takes one request from `key`'s budget. `Err` carries the seconds until one is free.
-    pub fn check(&self, key: ClientKey) -> Result<(), u64> {
+    pub fn check(&self, key: K) -> Result<(), u64> {
         self.check_at(key, Instant::now())
     }
 
-    pub fn check_at(&self, key: ClientKey, now: Instant) -> Result<(), u64> {
+    pub fn check_at(&self, key: K, now: Instant) -> Result<(), u64> {
         let mut m = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        if m.len() >= MAX_KEYS && !m.contains_key(&key) {
-            let burst = f64::from(self.rate.burst);
-            let mut full = Vec::new();
-            for (k, b) in m.iter_mut() {
-                self.refill(b, now);
-                if b.tokens >= burst {
-                    full.push(*k);
-                }
-            }
-            for k in full {
-                m.remove(&k);
-            }
-            if m.len() >= MAX_KEYS {
-                // Every tracked client is busy: forget them all rather than grow without bound.
-                m.clear();
-            }
+        if m.len() >= self.max_keys && !m.contains_key(&key) {
+            self.make_room(&mut m, now);
         }
         let b = m.entry(key).or_insert(Bucket {
             tokens: f64::from(self.rate.burst),
             at: now,
+            used: now,
         });
         self.refill(b, now);
+        b.used = now;
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
             Ok(())
@@ -165,6 +168,37 @@ impl Limiter {
             let wait = (1.0 - b.tokens) * self.rate.per.as_secs_f64();
             Err(wait.ceil().max(1.0) as u64)
         }
+    }
+
+    /// Frees room for a new key: drops refilled buckets, then, if that was not enough, the
+    /// least recently used tenth (at least one), so the cost is paid once per many new keys.
+    fn make_room(&self, m: &mut HashMap<K, Bucket>, now: Instant) {
+        let burst = f64::from(self.rate.burst);
+        m.retain(|_, b| {
+            self.refill(b, now);
+            b.tokens < burst
+        });
+        if m.len() < self.max_keys {
+            return;
+        }
+        let drop = (self.max_keys / 10).max(1).min(m.len());
+        let mut by_use: Vec<(Instant, K)> = m.iter().map(|(k, b)| (b.used, k.clone())).collect();
+        by_use.select_nth_unstable_by_key(drop - 1, |(used, _)| *used);
+        for (_, k) in by_use.into_iter().take(drop) {
+            m.remove(&k);
+        }
+    }
+
+    /// Keys tracked (for tests).
+    pub fn len(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -232,5 +266,35 @@ mod tests {
         assert!(l.check_at(other, t).is_ok(), "per client");
         assert!(l.check_at(k, t + Duration::from_secs(10)).is_ok());
         assert!(l.check_at(k, t + Duration::from_secs(10)).is_err());
+    }
+
+    /// At the key cap, a stream of new keys pushes out idle and least recently used keys, never
+    /// a busy client that keeps asking.
+    #[test]
+    fn a_full_limiter_forgets_the_least_recently_used_first() {
+        let l: Limiter<u32> = Limiter::with_max_keys(Rate::new(2, Duration::from_secs(3600)), 100);
+        let t = Instant::now();
+        let busy = 1_000_000;
+        assert!(l.check_at(busy, t).is_ok());
+        assert!(l.check_at(busy, t).is_ok());
+        assert!(
+            l.check_at(busy, t).is_err(),
+            "the busy client is out of budget"
+        );
+        // An attacker rotates through 10 000 keys; the busy client keeps asking in between.
+        for i in 0..10_000u32 {
+            let now = t + Duration::from_millis(u64::from(i) + 1);
+            let _ = l.check_at(i, now);
+            if i % 50 == 0 {
+                assert!(l.check_at(busy, now).is_err(), "budget reset at key {i}");
+            }
+            assert!(l.len() <= 100);
+        }
+        // An idle, full bucket is simply forgotten (it would start full again anyway).
+        let l: Limiter<u32> = Limiter::with_max_keys(Rate::new(1, Duration::from_secs(1)), 2);
+        assert!(l.check_at(1, t).is_ok());
+        assert!(l.check_at(2, t).is_ok());
+        assert!(l.check_at(3, t + Duration::from_secs(5)).is_ok());
+        assert_eq!(l.len(), 1, "both refilled buckets went");
     }
 }

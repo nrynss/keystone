@@ -468,18 +468,38 @@ GitHub id, the latest login, first and last sign-in) are kept.
   `X-Forwarded-Host` or `-Proto` cannot change issuer, audience, redirect or cookie decisions
   (a test sends them and checks the issuer and the host check). Cookies are always `Secure`
   (the proxy terminates TLS; the browser only ever sees https).
-* **Client address**, for the rate limits only: the TCP peer, unless `--client-ip-header NAME`
-  names a header to take it from. Behind Cloudflare and Traefik the peer is always the proxy, so
-  set `--client-ip-header CF-Connecting-IP` there (Cloudflare sets it and overwrites any value a
-  client sends). **Only name a header that the proxy in front always sets and overwrites**, and
-  only when nothing can reach Keystone except through that proxy; otherwise a client can claim
-  any address. One valid IP address in that header is used; anything else (missing, repeated,
-  not an address) falls back to the peer. `Host`, `Authorization` and `Cookie` are refused as
-  the header. An IPv6 address is keyed by its /64, and an IPv4-mapped one as IPv4.
-* **Slow clients.** Public mode runs its own `hyper` accept loop with a **20 s header read
-  timeout** (a connection that has not sent its request head by then is closed: slowloris), and
-  POST bodies on the OAuth endpoints and `/mcp` must arrive within 20 s too (408). Loopback mode
-  keeps `axum::serve`.
+* **Client address**, for the per-address rate limits only. It must be **chosen explicitly**:
+  public mode refuses to start without `--client-ip-header` (or `KEYSTONE_CLIENT_IP_HEADER`).
+  Behind a proxy every connection comes from the proxy, so a default of "the TCP peer" would put
+  every user in one budget: a few logins would lock everyone out of signing in, and one busy
+  client would block every user's token refresh.
+  * `--client-ip-header CF-Connecting-IP` behind Cloudflare (with Traefik behind it, as on
+    keystone.nryn.dev). Cloudflare sets the header and overwrites any value a client sends.
+  * `--client-ip-header none`: the TCP peer, for a server that clients reach **directly** (no
+    proxy). It logs a warning at startup that the limits are per connection peer.
+
+  **A header is only as trustworthy as the path to Keystone.** Anyone who can reach the origin
+  without going through Cloudflare can put any address in `CF-Connecting-IP`, and so rotate
+  through budgets at will. The origin must therefore be reachable **only through Cloudflare**:
+  a Cloudflare Tunnel, a firewall that admits only Cloudflare's published IP ranges to Traefik,
+  or authenticated origin pulls (mTLS from Cloudflare to Traefik). Only name a header that the
+  proxy in front always sets and overwrites. One valid IP address in that header is used;
+  anything else (missing, repeated, not an address) falls back to the peer. `Host`,
+  `Authorization` and `Cookie` are refused as the header. An IPv6 address is keyed by its /64,
+  and an IPv4-mapped one as IPv4.
+* **Slow and idle clients.** Public mode runs its own `hyper` accept loop (loopback mode keeps
+  `axum::serve`):
+  * a connection with no request under way must send a byte within **20 s** (`read_timeout`),
+    whether it is new or idle after a response; then hyper's 20 s header read timeout bounds the
+    whole request head (slowloris);
+  * POST bodies on the OAuth endpoints and `/mcp` must arrive within 20 s (408);
+  * a request is under way from when its head is read until its response body ends, so a long
+    tool call or an open event stream is never cut;
+  * at most **4096 connections** at once (`max_connections`); past that, new ones wait in the
+    kernel's listen backlog;
+  * at shutdown, connections with nothing under way (including one half way through its head)
+    close at once, and an OAuth body still arriving is abandoned (503), so a half-sent request
+    cannot hold shutdown for its 10 s stage. `/mcp` bodies race shutdown as in loopback mode.
 * **No CORS.** No endpoint sends `Access-Control-Allow-*`, so a web page cannot read Keystone's
   responses cross-origin. claude.ai runs registration, the token exchange and MCP from its
   servers, and Claude Code is not a browser, so nothing needs CORS; MCP clients that run in a
@@ -497,19 +517,28 @@ GitHub id, the latest login, first and last sign-in) are kept.
 | Auth store | `--auth-store PATH` (default `<data>/.auth/auth.rl`) |
 | CIMD prefixes | `--cimd-origin https://claude.ai/oauth/` (repeatable; a URL prefix ending in `/`, or a bare origin; default none) |
 | Allowlist | `--allow-github-id ID`, `--allow-github-login LOGIN` (both repeatable), `--allow-github-file PATH` (one entry per line, `#` comments), or `KEYSTONE_ALLOW_GITHUB` (comma separated) and `KEYSTONE_ALLOW_GITHUB_FILE`. A number is an id; anything else a login. Default: none, which means **open sign-up** |
-| Client address header | `--client-ip-header CF-Connecting-IP` (default none: the TCP peer) |
+| Client address source | **Required.** `--client-ip-header CF-Connecting-IP` behind Cloudflare, or `--client-ip-header none` (the TCP peer) when exposed directly; also `KEYSTONE_CLIENT_IP_HEADER` |
+| Limits | `--limit NAME=VALUE` (repeatable) or `KEYSTONE_LIMITS=NAME=VALUE,...`; the flag wins. Names and defaults under *Abuse limits* |
 | Commit in `/healthz` | `KEYSTONE_COMMIT` at **build** time (a container build has no `.git`) |
 
-Public mode **refuses to start** unless both GitHub values are set; half a configuration is an
-error too, and so is any public-mode flag without `--public-host`. The secret is never logged. Nothing about the app is in the repository.
+Public mode **refuses to start** unless both GitHub values are set and the client address
+source is chosen; half a GitHub configuration is an error too, and so is any public-mode flag
+without `--public-host`. The secret is never logged. Nothing about the app is in the repository.
 
 The GitHub OAuth app (created by the operator, not by Keystone) needs the callback URL
 `https://keystone.nryn.dev/oauth/github/callback`.
 
 ```sh
 KEYSTONE_GITHUB_CLIENT_ID=... KEYSTONE_GITHUB_CLIENT_SECRET_FILE=/run/secrets/github \
-  keystone serve --http --public-host keystone.nryn.dev --addr 0.0.0.0:7878 --data /data
+  keystone serve --http --public-host keystone.nryn.dev --client-ip-header CF-Connecting-IP \
+  --addr 0.0.0.0:7878 --data /data
 ```
+
+**Hosting note (keystone.nryn.dev).** Cloudflare in front, Traefik behind it, Keystone behind
+Traefik. Only Cloudflare may reach Traefik's public port (a tunnel, a firewall allowlist of
+Cloudflare's IP ranges, or authenticated origin pulls), and Keystone's port is reachable only
+from Traefik (a container network, not published). Without that, `CF-Connecting-IP` can be
+forged and the per-address limits do not hold.
 
 ### Who may sign in
 
@@ -517,32 +546,51 @@ KEYSTONE_GITHUB_CLIENT_ID=... KEYSTONE_GITHUB_CLIENT_SECRET_FILE=/run/secrets/gi
 store, and the server logs a warning at startup saying so. With one, only the listed accounts
 get in; everyone else sees the invitation-only page after GitHub, and nothing is created for
 them. Prefer ids (`gh api users/LOGIN --jq .id`): a login can be renamed and then claimed by
-someone else, an id never changes. Removing an entry locks that account out at once: its tokens
-and sessions are refused (401 / sign-in again) and its dashboard streams end within the session
-recheck (30 s). Per-store and global size caps are T7.2 (#30); until then an open server can be
-filled by sign-ups.
+someone else, an id never changes. The list is read at startup, so **a change takes effect on
+restart**. After a restart without an entry, that account is locked out: its tokens and
+sessions are refused (401 / sign in again), and nothing of its is deleted.
+
+Under open sign-up, what one account can hold is capped (*Abuse limits*): at most 10 live grants
+and 10 dashboard sessions (a new one ends the oldest), and 10 sign-ins at once, then 1 every
+2 minutes. Per-store and global size caps are T7.2 (#30); until then an open server can be
+filled by sign-ups from many GitHub accounts.
 
 ### Abuse limits
 
 Everything an anonymous client can make Keystone hold is bounded, per client address (above)
-where it can be:
+where it can be, and per account once GitHub has said who it is. Each has a `--limit` name;
+rates are written `BURST/PERIOD` (`10/6s`: ten at once, then one every 6 s):
 
-| What | Limit (default) |
-|---|---|
-| Sign-in starts (`/oauth/authorize`, `/auth/login`) | 10 at once, then 1 every 6 s, per address (429 `rate_limited` with `Retry-After`) |
-| Flows in progress | 5 per address: a sixth evicts **that address's** oldest flow, so a flood from one address never refuses another; 10 000 in all (the oldest goes) |
-| Registration (`/oauth/register`) | 20 at once, then 1 every 6 s, per address (429 `slow_down`) |
-| Clients that hold no grant | 500; a new registration past that evicts the oldest (logged); each is removed an hour after registering. A client with a grant is never evicted |
-| Token, revoke, callback and consent calls | 60 at once, then 1 a second, per address (429; `slow_down` on the OAuth endpoints) |
-| OAuth request bodies | 16 KiB (413); a registration 4 KiB |
-| CIMD fetches | One at a time per server (single flight), cached per `max-age` between 60 s and an hour; a failed fetch is cached for 30 s |
-| Dashboard event streams | 4 per account (429 `too_many_streams`) |
-| Request head, request body | 20 s each |
+| What | `--limit` name | Default |
+|---|---|---|
+| Sign-in starts (`/oauth/authorize`, `/auth/login`), per address | `flows` | `10/6s` (429 `rate_limited` with `Retry-After`) |
+| Flows in progress per address: a new one evicts **that address's** oldest, so a flood from one address never refuses another | `flows_per_client` | 5 |
+| Flows in progress in all (the oldest goes) | `max_flows` | 10 000 |
+| Registration (`/oauth/register`), per address | `register` | `20/6s` (429 `slow_down`) |
+| Clients that hold no grant: a new registration past it evicts the oldest (logged). A client with a live grant is never evicted; one whose grant is revoked is unused again | `max_unused_clients` | 500 |
+| An unused client is removed this long after registering | `unused_client_s` | 3600 |
+| Token, revoke, callback and consent calls, per address | `calls` | `60/1s` (429; `slow_down` on the OAuth endpoints) |
+| Completed sign-ins per account (MCP and dashboard), checked after GitHub | `account_signins` | `10/120s` (429 page with `Retry-After`; nothing is created) |
+| Live grants per account: a new sign-in revokes the oldest grant and all its tokens | `grants_per_account` | 10 |
+| Dashboard sessions per account: a new one ends the oldest (and its event streams) | `sessions_per_account` | 10 |
+| Dashboard event streams per account | `streams_per_account` | 4 (429 `too_many_streams`) |
+| First byte, request head, request body | `read_timeout` | `20s` |
+| Open connections | `max_connections` | 4096 |
+| OAuth request bodies | (fixed) | 16 KiB (413); a registration 4 KiB |
+| CIMD fetches | (fixed) | single flight per URL, at most 8 at once; cached per `max-age` between 60 s and an hour; a failed fetch is cached for 30 s; the cache (256) forgets its least recently used entry |
 
-claude.ai makes its registration and token calls from Anthropic's servers, so all claude.ai users
-share a few addresses for those two limits: the registration and token limits are sized for
-that, and a sign-in start comes from the student's own browser. The rate limiter keeps at most
-100 000 addresses and drops full buckets first.
+**claude.ai users share a budget.** claude.ai makes registration, token and revocation calls
+from Anthropic's servers, which use a handful of addresses, so `register` and `calls` are in
+effect shared by **every claude.ai user of this server** (sign-in starts and the GitHub callback
+come from each student's own browser, so those stay per student). The defaults allow about 10
+registrations a minute and 1 token call a second after a burst, plenty for a class; a server
+with many claude.ai users should raise them (`--limit register=60/1s --limit calls=600/100ms`)
+rather than wait for 429s. The cap on unused clients, not the rate, is what bounds the store.
+
+The rate limiters keep at most 100 000 keys each. Past that they first forget keys whose bucket
+has refilled (nothing is lost: they would start full), then the least recently used tenth; they
+never forget everyone at once, so rotating through addresses cannot reset a busy client's
+budget.
 
 ### MCP sessions in public mode
 
@@ -583,7 +631,13 @@ then `/mcp` in Claude Code to sign in. The dashboard is `https://keystone.nryn.d
 * **Two resource metadata documents.** Clients that strip the path find the origin's; the token
   is bound to `/mcp` either way.
 * **Refresh reuse has a 10 s grace window**, as above, for lost responses and racing
-  refreshes.
+  refreshes. The cost: for 10 s after each rotation, someone holding a copy of the previous
+  refresh token can rotate it too (up to 3 times) without revoking the family, and the
+  same-client check does not stop them, because a public client's `client_id` is not a secret.
+  What it does not weaken: a stolen token replayed after the window still revokes everything,
+  and any rotation the owner makes after the window, with a token the thief also used, is
+  caught then. The window is short and capped so that a lost response does not sign students
+  out; 0 turns it off (`Lifetimes::refresh_grace`).
 * **Upstream URLs are not configurable** from the command line. The tests point
   `GithubConfig.endpoints` at a fake GitHub through `serve::start`; the binary always uses
   github.com, so a stray flag cannot send students' sign-ins elsewhere.

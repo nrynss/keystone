@@ -26,8 +26,9 @@ so probing the server starts no sign-in. Signing out is a POST with the CSRF tok
 Event streams in public mode: an account may hold **4 at once** (the fifth is 429
 `too_many_streams`); a stream carries only its own student's changes, and its `resync` comes
 from a per-student channel, so falling behind says nothing about other students' activity. A
-stream **ends when its session does**: at once on sign-out, and within 30 s when the session
-expires, is deleted, or the account leaves the allowlist.
+stream **ends when its session does**: at once on sign-out or when a newer sign-in of the
+same account pushes the session out (10 sessions per account), and within 30 s when the session
+expires or is deleted. An account taken off the allowlist (a restart) cannot open new streams.
 
 ## API
 

@@ -177,6 +177,9 @@ fn client_for(port: u16, host: &str) -> reqwest::Client {
         .resolve(host, SocketAddr::from(([127, 0, 0, 1], port)))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
+        // Below the shortest server idle timeout a test sets, so a pooled connection is never
+        // one the server has just closed.
+        .pool_idle_timeout(Duration::from_millis(300))
         .build()
         .unwrap()
 }
@@ -1866,6 +1869,7 @@ fn the_auth_store_redeems_once() {
         refresh: 86_400,
         grant: 10 * 86_400,
         grace: 0,
+        max_grants: 0,
     };
     let check = Redeem {
         client: "kc_1",
@@ -1918,7 +1922,8 @@ fn the_auth_store_redeems_once() {
     );
     assert!(store.access(&r1.access, 1041).unwrap().is_none());
     assert!(store.session("kss_nothing", 1000).unwrap().is_none());
-    let s = store.create_session("gh-1", 2000, 1000).unwrap();
+    let (s, ended) = store.create_session("gh-1", 2000, 1000, 2).unwrap();
+    assert!(ended.is_empty());
     assert_eq!(store.session(&s, 1500).unwrap().unwrap().0, "gh-1");
     assert!(store.session(&s, 2000).unwrap().is_none());
     store.delete_session(&s).unwrap();
@@ -2065,14 +2070,14 @@ async fn a_flow_flood_from_one_address_does_not_block_another() {
     p.server.shutdown().await.unwrap();
 }
 
-/// Without a configured client-address header, client-address headers are ignored: every
-/// request is keyed on the peer address.
+/// With `--client-ip-header none`, client-address headers are ignored: every request is keyed
+/// on the peer address (here 127.0.0.1, so all share one budget).
 #[tokio::test(flavor = "multi_thread")]
-async fn the_client_address_header_is_opt_in() {
+async fn with_none_the_peer_address_is_the_key() {
     let dir = tempfile::tempdir().unwrap();
     let p = start_with(dir.path(), HOST, |cfg, _| {
         let public = cfg.public.as_mut().unwrap();
-        public.client_ip_header = None;
+        public.client_ip_header = Some("none".into());
         public.limits.flows = Rate::new(2, Duration::from_secs(60));
     })
     .await;
@@ -2520,4 +2525,232 @@ async fn a_slow_client_is_disconnected() {
         "{text}"
     );
     p.server.shutdown().await.unwrap();
+}
+
+// Round 2 of the security review: the client-address source, per-account caps, idle
+// connections and shutdown. -----------------------------------------------------------------
+
+/// Public mode does not start until the client-address source is chosen, in the library and
+/// in the binary.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_address_source_must_be_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, _fake) = start_github().await;
+    for header in [None, Some(""), Some("  ")] {
+        let mut cfg = HttpConfig::new(dir.path());
+        cfg.addr = "127.0.0.1:0".parse().unwrap();
+        let mut public = PublicConfig::new(HOST);
+        public.github = Some(github_config(gh));
+        public.client_ip_header = header.map(str::to_string);
+        cfg.public = Some(public);
+        let err = serve::start(cfg).await.err().expect("refused").to_string();
+        assert!(err.contains("--client-ip-header"), "{err}");
+        assert!(err.contains("share one rate limit"), "{err}");
+    }
+    assert!(rl_files(dir.path()).is_empty());
+    // The binary, with a (dummy) GitHub app configured: refused before it listens.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
+        .args([
+            "serve",
+            "--http",
+            "--public-host",
+            HOST,
+            "--addr",
+            "127.0.0.1:0",
+            "--data",
+        ])
+        .arg(dir.path())
+        .env("KEYSTONE_GITHUB_CLIENT_ID", "id")
+        .env("KEYSTONE_GITHUB_CLIENT_SECRET", "secret")
+        .env_remove("KEYSTONE_GITHUB_CLIENT_SECRET_FILE")
+        .env_remove("KEYSTONE_CLIENT_IP_HEADER")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("needs --client-ip-header"), "{stderr}");
+    // A bad --limit is refused too.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
+        .args([
+            "serve",
+            "--http",
+            "--public-host",
+            HOST,
+            "--client-ip-header",
+            "none",
+            "--limit",
+            "flows=lots",
+            "--data",
+        ])
+        .arg(dir.path())
+        .env("KEYSTONE_GITHUB_CLIENT_ID", "id")
+        .env("KEYSTONE_GITHUB_CLIENT_SECRET", "secret")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--limit flows="), "{stderr}");
+}
+
+/// One account cannot pile up grants or dashboard sessions: past its caps the oldest go (a
+/// revoked grant's client becomes an unused client again), and its sign-ins are rate limited
+/// once GitHub has said who it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_account_cannot_pile_up_grants_or_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        let public = cfg.public.as_mut().unwrap();
+        public.limits.grants_per_account = 3;
+        public.limits.sessions_per_account = 2;
+        public.limits.account_signins = Rate::new(8, Duration::from_secs(3600));
+        public.limits.unused_client_s = 1;
+        public.session_recheck = Duration::from_secs(3600);
+    })
+    .await;
+    let auth = p.server.auth().unwrap().clone();
+    let me = (90, "hoarder");
+    // Four MCP sign-ins, each through its own client: the first grant is revoked.
+    let mut clients = Vec::new();
+    let mut tokens = Vec::new();
+    for _ in 0..4 {
+        let c = register(&p, CALLBACK).await;
+        tokens.push(sign_in(&p, &c, me).await);
+        clients.push(c);
+    }
+    assert_eq!(status_with_token(&p, &tokens[0].access).await.0, 401);
+    assert_eq!(refresh(&p, &clients[0], &tokens[0].refresh).await.0, 400);
+    for t in &tokens[1..] {
+        assert_eq!(status_with_token(&p, &t.access).await.0, 200);
+    }
+    // The first client holds no grant any more: the unused-client cleanup takes it, and only
+    // it (the others hold live grants).
+    p.advance(2);
+    let cleaned = auth.cleanup().await.unwrap();
+    assert_eq!(cleaned.clients, 1, "{cleaned:?}");
+
+    // Three dashboard sign-ins: the first session ends, and so does its open event stream.
+    let first = Browser::new(&p);
+    dashboard_login(&p, &first, me).await;
+    let m = mcp(&p, &tokens[3].access).await;
+    ok(&m, "add_concepts", concept("hoarded")).await;
+    let mut stream = first
+        .get(&format!("{}/api/students/gh-90/events", p.base))
+        .await;
+    assert_eq!(stream.status(), 200);
+    let second = Browser::new(&p);
+    dashboard_login(&p, &second, me).await;
+    let third = Browser::new(&p);
+    dashboard_login(&p, &third, me).await;
+    let me_url = format!("{}/auth/me", p.base);
+    assert_eq!(
+        first.get(&me_url).await.status(),
+        401,
+        "the oldest session is gone"
+    );
+    assert_eq!(second.get(&me_url).await.status(), 200);
+    assert_eq!(third.get(&me_url).await.status(), 200);
+    ends_within(&mut stream, 5, "its session was evicted").await;
+
+    // Seven sign-ins so far; the eighth passes, the ninth is refused after GitHub.
+    let eighth = Browser::new(&p);
+    dashboard_login(&p, &eighth, me).await;
+    let ninth = Browser::new(&p);
+    p.signs_in_next(me.0, me.1);
+    let to_github = location(&ninth.get(&format!("{}/auth/login", p.base)).await);
+    let back = location(&ninth.get(&to_github).await);
+    let res = ninth.get(&back).await;
+    assert_eq!(res.status(), 429);
+    assert!(res.headers().contains_key("retry-after"));
+    assert!(!ninth.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
+    // Another account is not affected.
+    let other = Browser::new(&p);
+    dashboard_login(&p, &other, (91, "other")).await;
+    m.cancel().await.unwrap();
+    p.server.shutdown().await.unwrap();
+}
+
+/// A connection that sends nothing, or nothing more after its response, is closed after the
+/// read timeout; one with a request under way (an event stream) is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_are_closed_but_streams_are_not() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.public.as_mut().unwrap().limits.read_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let addr = p.server.addr();
+    let closes_within = |mut tcp: tokio::net::TcpStream, what: &'static str| async move {
+        let mut buf = Vec::new();
+        let t = std::time::Instant::now();
+        let read = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut buf)).await;
+        assert!(read.is_ok(), "{what}: still open after 5 s");
+        assert!(
+            t.elapsed() >= Duration::from_millis(500),
+            "{what}: closed too early"
+        );
+        buf
+    };
+    // Silent from the start.
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let buf = closes_within(tcp, "a silent connection").await;
+    assert!(buf.is_empty());
+    // Silent after a complete keep-alive exchange.
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let buf = closes_within(tcp, "an idle keep-alive connection").await;
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
+
+    // An event stream outlives the read timeout.
+    let c = register(&p, CALLBACK).await;
+    let t = sign_in(&p, &c, (95, "streamer")).await;
+    let m = mcp(&p, &t.access).await;
+    ok(&m, "add_concepts", concept("streamed")).await;
+    let b = Browser::new(&p);
+    dashboard_login(&p, &b, (95, "streamer")).await;
+    let mut stream = b
+        .get(&format!("{}/api/students/gh-95/events", p.base))
+        .await;
+    assert_eq!(stream.status(), 200);
+    let quiet = tokio::time::timeout(Duration::from_millis(2500), async {
+        while let Ok(Some(_)) = stream.chunk().await {}
+    })
+    .await;
+    assert!(quiet.is_err(), "the stream ended within 2.5 s");
+    drop(stream);
+    m.cancel().await.unwrap();
+    p.server.shutdown().await.unwrap();
+}
+
+/// Shutdown does not wait for a request still sending its head or its body.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_does_not_wait_for_half_sent_requests() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let addr = p.server.addr();
+    let mut head = tokio::net::TcpStream::connect(addr).await.unwrap();
+    head.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {HOST}\r\nX-Slow: ").as_bytes())
+        .await
+        .unwrap();
+    let mut body = tokio::net::TcpStream::connect(addr).await.unwrap();
+    body.write_all(
+        format!(
+            "POST /oauth/token HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: \
+             application/x-www-form-urlencoded\r\nContent-Length: 200\r\n\r\ngrant_type="
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t = std::time::Instant::now();
+    p.server.shutdown().await.unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "shutdown took {:?}",
+        t.elapsed()
+    );
 }

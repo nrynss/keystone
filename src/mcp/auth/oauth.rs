@@ -703,6 +703,9 @@ pub async fn github_callback(
             );
         }
     };
+    // However this callback ends (a dropped connection included), the flow is no longer
+    // exchanging, so a later callback is not refused as busy.
+    let _exchanging = auth.flows.exchange_guard(&flow_id);
     let code = get(&p, "code").unwrap_or_default();
     let user = match auth.github.finish(code, &flow.verifier).await {
         Ok(u) => u,
@@ -722,6 +725,21 @@ pub async fn github_callback(
         tracing::info!(account = %account, login = %user.login, "sign-in refused: not on the allowlist");
         auth.flows.remove(&flow_id);
         let mut res = pages::not_allowed(&user);
+        clear_flow(&mut res);
+        return res;
+    }
+    // Per account, now that GitHub has said who it is: one account cannot mint grants and
+    // sessions faster than this, whatever addresses it signs in from.
+    if let Err(wait) = auth.account_limit.check(account.clone()) {
+        tracing::info!(account = %account, "sign-in refused: too many for this account");
+        auth.flows.remove(&flow_id);
+        let mut res = pages::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("too many sign-ins for this account; try again in {wait} s"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
         clear_flow(&mut res);
         return res;
     }
@@ -969,6 +987,7 @@ pub async fn token(
         refresh: l.refresh,
         grant: l.grant,
         grace: l.refresh_grace,
+        max_grants: auth.limits.grants_per_account,
     };
     let now = auth.now();
     let store = auth.store.clone();

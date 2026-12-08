@@ -77,20 +77,28 @@ pub(super) async fn start_session(auth: &Auth, account: &str, next: &str) -> Res
     let ttl = auth.settings.lifetimes.session;
     let store = auth.store.clone();
     let account = account.to_string();
-    let value =
-        match tokio::task::spawn_blocking(move || store.create_session(&account, now + ttl, now))
-            .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, "session creation failed");
-                return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    let max = auth.limits.sessions_per_account;
+    let value = match tokio::task::spawn_blocking(move || {
+        store.create_session(&account, now + ttl, now, max)
+    })
+    .await
+    {
+        Ok(Ok((v, ended))) => {
+            // The account's oldest sessions, past its cap: their open streams end too.
+            for h in ended {
+                let _ = auth.logouts.send(h);
             }
-            Err(e) => {
-                tracing::error!(error = %e, "session task failed");
-                return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-            }
-        };
+            v
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "session creation failed");
+            return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "session task failed");
+            return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
     let mut res = (
         StatusCode::FOUND,
         [(header::LOCATION, format!("{}{next}", auth.settings.base))],
