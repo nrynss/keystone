@@ -35,3 +35,40 @@ keystone simulate --out /tmp/algebra.rl --seed 27 --days 56 --timezone UTC
 
 The simulation starts at a fixed date. The store's `Meta.created_at` records the generation
 time, so regenerated `.rl` files can differ at the byte level.
+
+## Store benchmark
+
+Run the following from the repository root. Each scale runs in a separate process so it has
+its own peak RSS. Use an existing directory with space for thousands of temporary stores
+as the data parent. This example uses the current directory.
+
+```sh
+cargo build --release --locked -j 2 --bin keystone --test recall \
+  && target/release/keystone bench --data . --students 1000 \
+  && target/release/keystone bench --data . --students 5000
+```
+
+Each run creates its stores in a private `keystone-bench-*` directory under `--data` and removes
+that directory on normal exit. An interrupted run can leave the temporary directory behind.
+The benchmark creates one day of simulated algebra history with seed 1 and copies it into
+an independent store for each student. In a single thread, each student requests up to three
+study suggestions, then answers a graded question for the first suggestion. Every fourth
+student gives a wrong answer. Both operations use the simulation's end timestamp and go
+through a `StoreManager` with capacity 64. Submit includes grading and mastery evaluation.
+
+The timer starts after fixture creation and ends after the last submit, before shutdown and cleanup.
+Pairs/s divides students by this wall time, which includes question selection, store opens, and
+evictions. Both operation latencies include manager lookup and connection creation. Each `next`
+misses the manager cache, and the following `submit` reuses that open store. Fixture copying can
+warm the filesystem cache. Percentiles use nearest rank. On Linux, `peak_rss_kib` is the process
+high-water mark (`VmHWM` from `/proc/self/status`) through the report, including fixture creation.
+Other platforms report peak RSS as unavailable. Results vary with hardware, filesystem cache,
+and other machine activity.
+
+A single run on Linux 7.3.7 x86_64, AMD Ryzen 5 3600 (12 logical CPUs), Rust 1.99.1,
+Btrfs on NVMe, with the release profile and other activity on the host, produced:
+
+| Students | Elapsed (s) | Pairs/s | Next p50 / p95 / p99 (ms) | Submit p50 / p95 / p99 (ms) | Peak RSS (KiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 54.526 | 18.34 | 45.898 / 65.844 / 93.657 | 8.330 / 14.126 / 25.091 | 129,536 |
+| 5,000 | 381.913 | 13.09 | 66.708 / 111.113 / 159.356 | 8.493 / 27.085 / 39.825 | 131,348 |
