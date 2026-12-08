@@ -24,6 +24,14 @@ impl Links {
         }
     }
 
+    /// Links under an external base URL (public mode: `https://keystone.nryn.dev`), no trailing
+    /// slash.
+    pub fn with_base(base: impl Into<String>) -> Self {
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+        }
+    }
+
     pub fn base(&self) -> &str {
         &self.base
     }

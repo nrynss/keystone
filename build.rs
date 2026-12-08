@@ -43,6 +43,45 @@ fn main() {
         stub
     };
     println!("cargo::rustc-env=KEYSTONE_WEB_DIR={}", dir.display());
+    commit(&manifest);
+}
+
+/// Sets `KEYSTONE_COMMIT`, which `/healthz` reports in public mode: the `KEYSTONE_COMMIT`
+/// environment variable at build time if set (a container build has no `.git`), else
+/// `git rev-parse HEAD`, else `unknown`. Reruns when HEAD moves.
+fn commit(manifest: &Path) {
+    println!("cargo::rerun-if-env-changed=KEYSTONE_COMMIT");
+    let from_env = std::env::var("KEYSTONE_COMMIT")
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(manifest)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let commit = from_env.or_else(|| {
+        // HEAD and its reflog change on every commit and checkout (in a worktree too).
+        for path in ["HEAD", "logs/HEAD"] {
+            if let Some(p) = git(&["rev-parse", "--git-path", path]) {
+                let p = manifest.join(p);
+                if p.exists() {
+                    println!("cargo::rerun-if-changed={}", p.display());
+                }
+            }
+        }
+        git(&["rev-parse", "HEAD"])
+    });
+    let commit = commit
+        .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo::rustc-env=KEYSTONE_COMMIT={commit}");
 }
 
 fn watch_tree(manifest: &Path, dir: &Path) {

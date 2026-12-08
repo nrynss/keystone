@@ -13,6 +13,23 @@ keystone serve --data data --addr 127.0.0.1:7878   # then open http://127.0.0.1:
 `keystone serve --stdio --student ID` runs the MCP server and this dashboard together in one
 process (`docs/mcp.md`); MCP tool results link to its pages.
 
+**Public mode** (`keystone serve --http --public-host HOST`, `docs/mcp.md`, *Hosted*) serves the
+same page and API on the public host, behind GitHub sign-in (`/auth/login`, a
+`__Host-keystone-session` cookie: `HttpOnly`, `Secure`, `SameSite=Lax`). A signed-in student sees
+**only their own store**: `/api/students` lists just them (once their store exists), any other
+student's API path is 404 (the same as a student who does not exist), an API request without a
+session is 401 `unauthenticated`, and only a GET of a real page (`/` or `/students/{id}`) without
+one is redirected to sign in; every other unknown path, `/.well-known/…` included, is a plain 404,
+so probing the server starts no sign-in. Signing out is a POST with the CSRF token from
+`/auth/me`. The API stays read-only; nothing else writes.
+
+Event streams in public mode: an account may hold **4 at once** (the fifth is 429
+`too_many_streams`); a stream carries only its own student's changes, and its `resync` comes
+from a per-student channel, so falling behind says nothing about other students' activity. A
+stream **ends when its session does**: at once on sign-out or when a newer sign-in of the
+same account pushes the session out (10 sessions per account), and within 30 s when the session
+expires or is deleted. An account taken off the allowlist (a restart) cannot open new streams.
+
 ## API
 
 All `GET` / `HEAD`, JSON, built from the named read queries (other methods receive JSON

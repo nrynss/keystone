@@ -19,7 +19,13 @@
 //! * **Shutdown** ([`McpHttp::wait_responses`], [`McpHttp::close`]): after `Tools::drain`, wait
 //!   for every POST response to be written, then cancel the sessions.
 //!
-//! See `docs/mcp.md`, "Streamable HTTP".
+//! **Public mode** ([`McpHttp::public`], `keystone serve --http --public-host`): the endpoint is
+//! `/mcp` and the student comes from the access token ([`crate::mcp::auth::Auth::authenticate`]),
+//! never from the URL; `/students/{identity}/mcp` is 404. The guards are the public host and this
+//! server's own `https` origin. Everything after the student is known (sessions, bodies,
+//! shutdown, the session pin) is shared with the loopback endpoint.
+//!
+//! See `docs/mcp.md`, "Streamable HTTP" and "Hosted (public mode)".
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +50,8 @@ use unicode_normalization::UnicodeNormalization;
 
 pub use sessions::BoundedSessions;
 
+use super::auth::{Auth, MCP_PATH};
+use super::tools::WriterLocks;
 use super::{StudyServer, Tools};
 use crate::dashboard::{host_allowed, is_loopback_host};
 use crate::store::{MAX_STUDENT_ID_LEN, validate_student_id};
@@ -68,6 +76,8 @@ pub struct StudentRoute {
     pub student: String,
     /// The IANA zone from `?tz=`, if any: used only when it creates the student's store.
     pub timezone: Option<String>,
+    /// Public mode: the student is a signed-in account, not a URL.
+    pub public: bool,
 }
 
 // Identity -> store id ----------------------------------------------------------------------------
@@ -239,15 +249,32 @@ const RESPONSE_PERMITS: u32 = 1 << 16;
 /// Largest POST body, as `rmcp`'s own default.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
+/// The streamable-HTTP session header.
+const SESSION_HEADER: &str = "mcp-session-id";
+
 type Mcp = StreamableHttpService<StudyServer, BoundedSessions>;
+
+/// Where requests come from and how the student is found.
+enum Mode {
+    /// Loopback: the student is in the URL; `Host` and `Origin` are loopback (`port` is the
+    /// listening port).
+    Loopback { port: u16 },
+    /// Public: the student is in the access token; `Host` and `Origin` are the public host's.
+    Public(Arc<Auth>),
+}
 
 struct HttpState {
     service: Mcp,
     sessions: Arc<BoundedSessions>,
-    port: u16,
+    mode: Mode,
     responses: Arc<Semaphore>,
     closing: AtomicBool,
     cancel: CancellationToken,
+    /// Public mode: one lock per account, held by an `initialize` from making room through
+    /// recording the new session's owner, so one account's `initialize`s run one at a time and
+    /// cannot close each other's sessions part-way through creation. Bounded as
+    /// [`WriterLocks`] is: idle entries are pruned past [`WriterLocks::PRUNE_AT`].
+    init_locks: WriterLocks,
 }
 
 /// The MCP HTTP endpoint over shared [`Tools`]. Cheap to clone.
@@ -260,33 +287,65 @@ impl McpHttp {
     /// The endpoint for a server listening on loopback port `port` (the `Origin` check needs
     /// it). Panics if `opts.max_sessions` is 0 (`serve::start` refuses it first).
     pub fn new(tools: Arc<Tools>, port: u16, opts: HttpOptions) -> Self {
+        let config = StreamableHttpServerConfig::default().with_allowed_origins(own_origins(port));
+        Self::build(tools, opts, config, Mode::Loopback { port })
+    }
+
+    /// The endpoint for public mode: `/mcp`, the student from the access token that `auth`
+    /// checks. `rmcp`'s own `Host` and `Origin` checks are set to the public host and origin.
+    /// Panics if `opts.max_sessions` is 0.
+    pub fn public(tools: Arc<Tools>, auth: Arc<Auth>, opts: HttpOptions) -> Self {
+        let s = auth.settings();
+        // rmcp matches an origin entry without a port on any port: give it the explicit one.
+        let origin = match url::Url::parse(&s.base) {
+            Ok(u) if u.port().is_none() => {
+                format!("{}:{}", s.base, u.port_or_known_default().unwrap_or(443))
+            }
+            _ => s.base.clone(),
+        };
+        let config = StreamableHttpServerConfig::default()
+            .with_allowed_hosts([s.host.clone()])
+            .with_allowed_origins([origin]);
+        Self::build(tools, opts, config, Mode::Public(auth))
+    }
+
+    fn build(
+        tools: Arc<Tools>,
+        opts: HttpOptions,
+        config: StreamableHttpServerConfig,
+        mode: Mode,
+    ) -> Self {
         assert!(opts.max_sessions > 0, "max_sessions must be at least 1");
         let cancel = CancellationToken::new();
         let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
-        let config = StreamableHttpServerConfig::default()
-            .with_cancellation_token(cancel.clone())
-            .with_allowed_origins(own_origins(port));
         let service = StreamableHttpService::new(
             move || Ok(StudyServer::per_request(tools.clone())),
             sessions.clone(),
-            config,
+            config.with_cancellation_token(cancel.clone()),
         );
         Self {
             state: Arc::new(HttpState {
                 service,
                 sessions,
-                port,
+                mode,
                 responses: Arc::new(Semaphore::new(RESPONSE_PERMITS as usize)),
                 closing: AtomicBool::new(false),
                 cancel,
+                init_locks: WriterLocks::default(),
             }),
         }
     }
 
-    /// The router: [`ROUTE`] only, behind the `Host` and `Origin` guard.
+    /// The router: [`ROUTE`] only (loopback), or `/mcp` with [`ROUTE`] answering 404 (public),
+    /// behind the `Host` and `Origin` guard.
     pub fn router(&self) -> Router {
-        Router::new()
-            .route(ROUTE, any(handle))
+        let router = match self.state.mode {
+            Mode::Loopback { .. } => Router::new().route(ROUTE, any(handle)),
+            Mode::Public(_) => Router::new()
+                .route(MCP_PATH, any(handle_public))
+                .route(ROUTE, any(not_in_public_mode)),
+        };
+        router
             .route_layer(middleware::from_fn_with_state(self.state.clone(), guard))
             .with_state(self.state.clone())
     }
@@ -359,9 +418,16 @@ fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Respons
 
 /// `Host` and `Origin` checks, then security headers.
 async fn guard(State(st): State<Arc<HttpState>>, req: Request, next: Next) -> Response {
-    let mut res = if !host_allowed(&req) {
+    let (host_ok, origin_ok) = match &st.mode {
+        Mode::Loopback { port } => (host_allowed(&req), origin_allowed(req.headers(), *port)),
+        Mode::Public(auth) => (
+            auth.settings().host_allowed(&req),
+            auth.settings().origin_allowed(req.headers()),
+        ),
+    };
+    let mut res = if !host_ok {
         refuse(StatusCode::FORBIDDEN, "forbidden_host", "host not allowed")
-    } else if !origin_allowed(req.headers(), st.port) {
+    } else if !origin_ok {
         refuse(
             StatusCode::FORBIDDEN,
             "forbidden_origin",
@@ -414,11 +480,111 @@ async fn handle(
     {
         return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
     }
+    dispatch(
+        &st,
+        StudentRoute {
+            student,
+            timezone,
+            public: false,
+        },
+        req,
+    )
+    .await
+}
+
+/// Public mode's `/mcp`: the bearer token says who the student is (`gh-<GitHub user id>`). A
+/// new student's store is created in the zone of `?tz=` if given, else the zone chosen at
+/// sign-in, else the server's default.
+async fn handle_public(
+    State(st): State<Arc<HttpState>>,
+    RawQuery(query): RawQuery,
+    req: Request,
+) -> Response {
+    if st.closing.load(Ordering::SeqCst) {
+        return shutting_down();
+    }
+    let Mode::Public(auth) = &st.mode else {
+        return not_in_public_mode().await;
+    };
+    let token = match auth.authenticate(req.headers()).await {
+        Ok(t) => t,
+        Err(res) => return res,
+    };
+    let query_tz = match parse_query(query.as_deref()) {
+        Ok(tz) => tz,
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, "bad_query", why),
+    };
+    if let Some(tz) = &query_tz
+        && let Err(why) = check_timezone(tz)
+    {
+        return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
+    }
+    let timezone = query_tz.or(token.tz);
+    dispatch(
+        &st,
+        StudentRoute {
+            student: token.account,
+            timezone,
+            public: true,
+        },
+        req,
+    )
+    .await
+}
+
+async fn not_in_public_mode() -> Response {
+    refuse(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "per-student URLs are for loopback mode; this server's MCP endpoint is /mcp",
+    )
+}
+
+/// Everything after the student is known: the session cap, the body, the response permit, and
+/// `rmcp`.
+async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response {
     let post = req.method() == Method::POST;
-    let opens_session = post && !req.headers().contains_key("mcp-session-id");
-    if opens_session && st.sessions.is_full() {
+    let session = req
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let opens_session = post && session.is_none();
+    // Public mode: the account whose `initialize` this is, and its per-session cap.
+    let account_init = match &st.mode {
+        Mode::Public(auth) if opens_session && route.public => {
+            // Per account: a rate on new sessions (checked first, without waiting) ...
+            if let Err(wait) = auth.check_mcp_init(&route.student) {
+                return crate::mcp::auth::limits::too_many(wait, false);
+            }
+            Some(auth.limits().mcp_sessions_per_account)
+        }
+        _ => None,
+    };
+    // ... and a cap on live ones, applied below under the account's lock: an account at its cap
+    // closes its oldest to make room, so the server-wide check waits until then.
+    if opens_session && account_init.is_none() && st.sessions.is_full() {
         return too_many_sessions();
     }
+    // Public mode: a session belongs to the account that opened it, for every verb (POST, the
+    // GET event stream, DELETE). Another account's request is told it does not exist.
+    if route.public
+        && let Some(id) = &session
+        && st
+            .sessions
+            .owner(id)
+            .is_none_or(|owner| owner != route.student)
+    {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "no such MCP session: start a new one",
+        );
+    }
+    let body_timeout = match &st.mode {
+        Mode::Public(auth) => Some(auth.limits().read_timeout),
+        Mode::Loopback { .. } => None,
+    };
     // Read a POST's body first, racing shutdown, so a client that never finishes its upload holds
     // no response permit and cannot delay shutdown.
     let mut req = if post {
@@ -434,13 +600,26 @@ async fn handle(
                 "the request body is over 4 MiB",
             );
         }
+        let read = async {
+            match body_timeout {
+                Some(t) => tokio::time::timeout(t, axum::body::to_bytes(body, MAX_BODY))
+                    .await
+                    .map_err(|_| ()),
+                None => Ok(axum::body::to_bytes(body, MAX_BODY).await),
+            }
+        };
         let bytes = tokio::select! {
-            read = axum::body::to_bytes(body, MAX_BODY) => match read {
-                Ok(bytes) => bytes,
-                Err(_) => return refuse(
+            read = read => match read {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => return refuse(
                     StatusCode::BAD_REQUEST,
                     "bad_body",
                     "the request body could not be read or is over 4 MiB",
+                ),
+                Err(()) => return refuse(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "body_timeout",
+                    "the request body took too long to arrive",
                 ),
             },
             _ = st.cancel.cancelled() => return shutting_down(),
@@ -458,14 +637,43 @@ async fn handle(
     } else {
         None
     };
-    req.extensions_mut()
-        .insert(StudentRoute { student, timezone });
+    // One account's `initialize`s run one at a time from here until the new session's owner is
+    // recorded: otherwise two could both pass the cap, and the second's room-making would close
+    // the first's session while `rmcp` is still creating it (a 500). Other accounts do not wait.
+    let account_lock = match account_init {
+        Some(cap) => {
+            let guard = tokio::select! {
+                g = st.init_locks.lock(&route.student) => g,
+                _ = st.cancel.cancelled() => return shutting_down(),
+            };
+            st.sessions
+                .close_excess(&route.student, cap.saturating_sub(1))
+                .await;
+            if st.sessions.is_full() {
+                return too_many_sessions();
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+    let owner = route.public.then(|| route.student.clone());
+    req.extensions_mut().insert(route);
     let res = match st.service.clone().oneshot(req).await {
         Ok(res) => res,
         Err(never) => match never {},
     };
-    // Lost the race for the last place (two `initialize`s passed the check above at once):
-    // `BoundedSessions` refused the session and `rmcp` answered 500.
+    if opens_session
+        && let Some(owner) = owner
+        && let Some(id) = res
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+    {
+        st.sessions.set_owner(id, owner);
+    }
+    drop(account_lock);
+    // Lost the race for the server's last place to another account (or, in loopback mode, to
+    // any other `initialize`): `BoundedSessions` refused the session and `rmcp` answered 500.
     if opens_session && res.status() == StatusCode::INTERNAL_SERVER_ERROR && st.sessions.is_full() {
         return too_many_sessions();
     }
@@ -503,7 +711,7 @@ fn too_many_sessions() -> Response {
 mod sessions {
     //! `rmcp`'s in-memory session manager with a hard cap on live sessions.
 
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
@@ -542,6 +750,15 @@ mod sessions {
         inner: LocalSessionManager,
         max: usize,
         slots: Mutex<Slots>,
+        /// Public mode: the account that opened each session, and when (an increasing number:
+        /// the per-account cap closes the oldest).
+        owners: Mutex<Owners>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Owners {
+        map: HashMap<SessionId, (String, u64)>,
+        seq: u64,
     }
 
     /// Releases a reservation, also when the create future is dropped part-way.
@@ -565,6 +782,50 @@ mod sessions {
                 inner,
                 max,
                 slots: Mutex::default(),
+                owners: Mutex::default(),
+            }
+        }
+
+        fn owners(&self) -> MutexGuard<'_, Owners> {
+            self.owners.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The account that opened a session (public mode), if it is recorded.
+        pub fn owner(&self, id: &str) -> Option<String> {
+            self.owners().map.get(id).map(|(a, _)| a.clone())
+        }
+
+        /// Records the account that opened a live session.
+        pub fn set_owner(&self, id: &str, account: String) {
+            let id: SessionId = id.into();
+            if lock(&self.slots).live.contains(&id) {
+                let mut o = self.owners();
+                o.seq += 1;
+                let seq = o.seq;
+                o.map.insert(id, (account, seq));
+            }
+        }
+
+        /// Closes `account`'s oldest sessions until it owns at most `keep`: each ends its
+        /// streams and frees its place, as a `DELETE` would.
+        pub async fn close_excess(&self, account: &str, keep: usize) {
+            let excess: Vec<SessionId> = {
+                let o = self.owners();
+                let mut mine: Vec<(u64, SessionId)> = o
+                    .map
+                    .iter()
+                    .filter(|(_, (a, _))| a == account)
+                    .map(|(id, (_, seq))| (*seq, id.clone()))
+                    .collect();
+                mine.sort();
+                let n = mine.len().saturating_sub(keep);
+                mine.into_iter().take(n).map(|(_, id)| id).collect()
+            };
+            for id in excess {
+                tracing::debug!(account, session = %id, "closing the account's oldest MCP session");
+                if let Err(e) = SessionManager::close_session(self, &id).await {
+                    tracing::debug!(error = %e, "closing an MCP session");
+                }
             }
         }
 
@@ -613,6 +874,7 @@ mod sessions {
         async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
             let closed = self.inner.close_session(id).await;
             lock(&self.slots).live.remove(id);
+            self.owners().map.remove(id);
             Ok(closed?)
         }
 

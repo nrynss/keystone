@@ -772,9 +772,35 @@ the keys are stored in the `.rl` file, so anyone who opens the raw file (for exa
 | A student's own machine (local MCP) | The student, and any local tool with access to the file once `keystone serve` has released its lock. The student would only be cheating themselves; the chat model still can't read a key or misreport an answer through MCP |
 | A guide handed to a tutor or classmate | The recipient, for every question, including ones they haven't answered yet |
 | The server, in HTTP mode with many students | Only whoever can read the server's data directory. Clients see only the named queries |
+| The hosted server (public mode) | The operator, and anyone who gets the host's disk or backups. Students see only their own data through MCP and the dashboard |
 
 The rule that a key is never returned covers what Keystone serves. It does not cover access to the
 file itself.
+
+### Hosted threat model
+
+Public mode (`docs/mcp.md`, *Hosted*) puts the same stores on the internet. Next to the local
+model above:
+
+| Who | Can | Cannot |
+|---|---|---|
+| Anyone on the internet | Read the OAuth metadata and `/healthz` (the commit); register clients and start sign-ins, within per-address rate limits and caps (*Abuse limits* in `docs/mcp.md`). **Without an allowlist, sign in with any GitHub account and so get a store**: sign-up is open, and the server warns at startup | Reach any tool, store or dashboard page without signing in with GitHub; choose a student by URL (`/students/{id}/mcp` is gone); create a store without a GitHub account, or, with an allowlist, without a listed one; fill the flow table or the client registry so that others cannot sign in (a flood from one address evicts only its own flows) |
+| A signed-in student | Use the tools and dashboard on their own store `gh-<GitHub id>` | Reach another student's store or dashboard (the student comes from the token or session, never from a parameter; other students' API paths are 404); read an answer key before answering, exactly as locally |
+| A malicious MCP client (registered with DCR) | Ask a student to sign in to it under any name it likes; the consent page marks that name unverified and shows the full origin it redirects to | Get a token without the student's consent, a code without PKCE, a code sent to an unregistered redirect, or a token for another resource; hide characters in its name (zero-width and bidi are refused); use another account's MCP session (sessions are bound to their account) |
+| Someone who steals a token | Use an access token for at most an hour; use a stolen refresh token within 10 s of its owner's rotation (a public client's id is no secret, so the same-client check does not stop this) | Use a stolen refresh token later without the reuse revoking the whole family; use a replayed code without revoking what it produced |
+| A web page in the student's browser | Nothing: cookies are `SameSite=Lax` and `__Host-`, state-changing forms check `Origin` and a CSRF token, pages forbid framing | Sign the student in as someone else (the GitHub `state` is tied to a flow cookie) |
+| The proxy (Traefik, Cloudflare) | See every request and response in the clear (it terminates TLS), including bearer tokens; set the client address the rate limits use (`--client-ip-header CF-Connecting-IP`). Anyone who can reach the origin around Cloudflare could forge that header, so the origin is reachable only through Cloudflare | Change the issuer, audience or redirects by headers: `X-Forwarded-*` and `Forwarded` are ignored |
+| The operator, or anyone with the data directory | Read every student's `.rl` file, answer keys included, and `auth.rl` (accounts: GitHub id and login, client registrations, hashes) | Use anything in `auth.rl` as a credential: only hashes of codes, tokens and sessions are stored. The GitHub client secret is in the environment or a secret file, not on the data volume |
+
+GitHub is trusted for identity: whoever controls a GitHub account controls that student's
+Keystone store. Keystone never sees a GitHub password and drops GitHub's token at once, and never
+logs GitHub's response bodies (only an error code or a category).
+
+What one GitHub account can make Keystone hold is capped: 20 live grants, 8 MCP sessions and
+10 dashboard sessions (a new one ends the oldest), and its sign-ins are rate limited once GitHub
+has identified it. What is not bounded yet: the size of one student's store and the number of
+stores. With open sign-up (the hosted instance's choice), anyone with GitHub accounts can create
+stores and fill them through the tools; per-store and global size caps are T7.2 (#30).
 
 ## Schema versions
 
