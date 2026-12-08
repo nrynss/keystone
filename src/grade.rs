@@ -385,6 +385,7 @@ pub fn submit_answer(
     verbatim: &str,
     answered_at: &str,
 ) -> Result<Submitted> {
+    ensure_grade_allowed(conn)?;
     check_id("answer", answer_id)?;
     let q = get_question(conn, question_id)?;
     let bad = |why: String| Error::BadAnswer {
@@ -481,6 +482,7 @@ pub fn grade_free_text(
     correct: bool,
     now: &str,
 ) -> Result<()> {
+    ensure_grade_allowed(conn)?;
     queries::QUESTIONS_GRADE_FREE_TEXT.run(
         conn,
         params([
@@ -489,6 +491,14 @@ pub fn grade_free_text(
             ("now", s(now)),
         ]),
     )?;
+    Ok(())
+}
+
+fn ensure_grade_allowed(conn: &mut Connection) -> Result<()> {
+    let r = queries::GRADE_ALLOWED.run_applied(conn, Default::default())?;
+    if col(&r, "keys_removed")? == &Value::Bool(true) {
+        return Err(Error::KeysRemoved);
+    }
     Ok(())
 }
 

@@ -766,6 +766,7 @@ refused call.
 | `input_too_large` | a text longer than its bound, or a list with too many entries |
 | `invalid_question` | a question that cannot be made (mcq key not an option, two options with one id, negative tolerance, empty rubric, ...) |
 | `invalid_answer` | an answer that cannot be graded (not an option, not a number, empty); nothing recorded, ask again |
+| `keys_removed` | this guide was exported without answer keys and cannot be graded |
 | `already_exists` | `add_questions` with an id already stored |
 | `unknown_concept` / `unknown_material` / `unknown_question` | no such id in the store |
 | `not_applied` | `grade_free_text` for an answer that is unknown, not free text, or already graded |
