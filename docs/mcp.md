@@ -603,7 +603,9 @@ most 8 live sessions (`mcp_sessions_per_account`): its next `initialize` closes 
 exactly as a `DELETE` would (the event stream ends, the place under `--max-sessions` is freed,
 and the old id then gets 404, so its client starts a new session as the spec says). New
 sessions are also rate limited per account (`mcp_inits`). Together they keep one account,
-however fast it calls `initialize`, from holding more than its 8 of the server's places. A POST, GET or DELETE
+however fast it calls `initialize`, from holding more than its 8 of the server's places. One
+account's `initialize`s run one at a time (other accounts' do not wait), so concurrent ones
+cannot overshoot the cap or close a session another is still creating. A POST, GET or DELETE
 with that `Mcp-Session-Id` and another account's token is 404 `session_not_found` (the same as
 an unknown session, so a session id says nothing about who owns it), and the owner's session
 is untouched. Inside the tools the loopback pin still applies, with the message `this MCP

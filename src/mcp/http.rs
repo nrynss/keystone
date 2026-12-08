@@ -51,6 +51,7 @@ use unicode_normalization::UnicodeNormalization;
 pub use sessions::BoundedSessions;
 
 use super::auth::{Auth, MCP_PATH};
+use super::tools::WriterLocks;
 use super::{StudyServer, Tools};
 use crate::dashboard::{host_allowed, is_loopback_host};
 use crate::store::{MAX_STUDENT_ID_LEN, validate_student_id};
@@ -269,6 +270,11 @@ struct HttpState {
     responses: Arc<Semaphore>,
     closing: AtomicBool,
     cancel: CancellationToken,
+    /// Public mode: one lock per account, held by an `initialize` from making room through
+    /// recording the new session's owner, so one account's `initialize`s run one at a time and
+    /// cannot close each other's sessions part-way through creation. Bounded as
+    /// [`WriterLocks`] is: idle entries are pruned past [`WriterLocks::PRUNE_AT`].
+    init_locks: WriterLocks,
 }
 
 /// The MCP HTTP endpoint over shared [`Tools`]. Cheap to clone.
@@ -325,6 +331,7 @@ impl McpHttp {
                 responses: Arc::new(Semaphore::new(RESPONSE_PERMITS as usize)),
                 closing: AtomicBool::new(false),
                 cancel,
+                init_locks: WriterLocks::default(),
             }),
         }
     }
@@ -543,19 +550,20 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let opens_session = post && session.is_none();
-    if opens_session
-        && route.public
-        && let Mode::Public(auth) = &st.mode
-    {
-        // Per account: a rate on new sessions, and a cap on live ones (the account's oldest
-        // closes to make room), so one account cannot fill the server-wide cap.
-        if let Err(wait) = auth.check_mcp_init(&route.student) {
-            return crate::mcp::auth::limits::too_many(wait, false);
+    // Public mode: the account whose `initialize` this is, and its per-session cap.
+    let account_init = match &st.mode {
+        Mode::Public(auth) if opens_session && route.public => {
+            // Per account: a rate on new sessions (checked first, without waiting) ...
+            if let Err(wait) = auth.check_mcp_init(&route.student) {
+                return crate::mcp::auth::limits::too_many(wait, false);
+            }
+            Some(auth.limits().mcp_sessions_per_account)
         }
-        let keep = auth.limits().mcp_sessions_per_account.saturating_sub(1);
-        st.sessions.close_excess(&route.student, keep).await;
-    }
-    if opens_session && st.sessions.is_full() {
+        _ => None,
+    };
+    // ... and a cap on live ones, applied below under the account's lock: an account at its cap
+    // closes its oldest to make room, so the server-wide check waits until then.
+    if opens_session && account_init.is_none() && st.sessions.is_full() {
         return too_many_sessions();
     }
     // Public mode: a session belongs to the account that opened it, for every verb (POST, the
@@ -629,6 +637,25 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
     } else {
         None
     };
+    // One account's `initialize`s run one at a time from here until the new session's owner is
+    // recorded: otherwise two could both pass the cap, and the second's room-making would close
+    // the first's session while `rmcp` is still creating it (a 500). Other accounts do not wait.
+    let account_lock = match account_init {
+        Some(cap) => {
+            let guard = tokio::select! {
+                g = st.init_locks.lock(&route.student) => g,
+                _ = st.cancel.cancelled() => return shutting_down(),
+            };
+            st.sessions
+                .close_excess(&route.student, cap.saturating_sub(1))
+                .await;
+            if st.sessions.is_full() {
+                return too_many_sessions();
+            }
+            Some(guard)
+        }
+        None => None,
+    };
     let owner = route.public.then(|| route.student.clone());
     req.extensions_mut().insert(route);
     let res = match st.service.clone().oneshot(req).await {
@@ -642,16 +669,11 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
     {
-        st.sessions.set_owner(id, owner.clone());
-        // Two `initialize`s of one account at once both passed the check above.
-        if let Mode::Public(auth) = &st.mode {
-            st.sessions
-                .close_excess(&owner, auth.limits().mcp_sessions_per_account)
-                .await;
-        }
+        st.sessions.set_owner(id, owner);
     }
-    // Lost the race for the last place (two `initialize`s passed the check above at once):
-    // `BoundedSessions` refused the session and `rmcp` answered 500.
+    drop(account_lock);
+    // Lost the race for the server's last place to another account (or, in loopback mode, to
+    // any other `initialize`): `BoundedSessions` refused the session and `rmcp` answered 500.
     if opens_session && res.status() == StatusCode::INTERNAL_SERVER_ERROR && st.sessions.is_full() {
         return too_many_sessions();
     }
