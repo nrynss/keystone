@@ -403,7 +403,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
         assert!(key(&mut st, unanswered).rows.is_empty(), "{unanswered}");
     }
 
-    // Only the queries that write, grade or reveal a key mention the key node, and every write
+    // Only the queries that create, remove, grade or reveal a key mention the key node, and every write
     // other than the answer queries returns ids and fields only, never a key column.
     let key_queries = [
         "questions_create_mcq",
@@ -413,6 +413,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
         "submit_answer",
         "record_answer",
         "read_question_key",
+        "export_remove_keys",
     ];
     for q in queries::ALL {
         let mentions = q.code().contains("AnswerKey") || q.code().contains("HAS_KEY");
@@ -434,6 +435,18 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
         ),
         0
     );
+
+    let Store { _dir, db, conn } = st;
+    drop(conn);
+    db.checkpoint_if_pending().unwrap();
+    drop(db);
+    let output = _dir.path().join("export.rl");
+    keystone::export::without_keys(_dir.path().join("t.rl"), &output).unwrap();
+    let db = Database::open_read_only(output.to_str().unwrap()).unwrap();
+    let mut conn = db.connect().unwrap();
+    for q in ["MATCH (n) RETURN n", "MATCH ()-[r]->() RETURN r"] {
+        assert!(!leaks(&conn.query(q).unwrap()), "export leaked through {q}");
+    }
 }
 
 // 4. Time -------------------------------------------------------------------------------------
@@ -1444,6 +1457,7 @@ fn guarded_writes_never_refuse_silently() {
             "questions_create_free_text",
             "submit_answer",
             "record_answer",
+            "export_remove_keys",
             "questions_grade_free_text",
             "record_mastery_change",
             "mastery_touch_timestamps",

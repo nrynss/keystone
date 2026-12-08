@@ -445,6 +445,8 @@ queries! {
     QUESTIONS_CREATE_FREE_TEXT => "questions_create_free_text",
     SUBMIT_ANSWER => "submit_answer",
     RECORD_ANSWER => "record_answer",
+    EXPORT_REMOVE_KEYS => "export_remove_keys",
+    GRADE_ALLOWED => "grade_allowed",
     QUESTIONS_GRADE_FREE_TEXT => "questions_grade_free_text",
     RECORD_MASTERY_CHANGE => "record_mastery_change",
     MASTERY_TOUCH_TIMESTAMPS => "mastery_touch_timestamps",

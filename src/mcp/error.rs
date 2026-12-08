@@ -22,6 +22,7 @@ pub const CODES: &[&str] = &[
     "input_too_large",
     "invalid_question",
     "invalid_answer",
+    "keys_removed",
     "already_exists",
     "unknown_concept",
     "unknown_material",
@@ -89,6 +90,7 @@ impl From<Error> for ToolError {
             }
             Error::BadQuestion { .. } => Self::new("invalid_question", msg),
             Error::BadAnswer { .. } => Self::new("invalid_answer", msg),
+            Error::KeysRemoved => Self::new("keys_removed", msg),
             Error::UnknownConcept(_) => Self::new("unknown_concept", msg),
             Error::UnknownMaterial(_) => Self::new("unknown_material", msg),
             Error::UnknownQuestion(_) => Self::new("unknown_question", msg),

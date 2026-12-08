@@ -20,7 +20,7 @@ use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; allowlist also from KEYSTONE_ALLOW_GITHUB and KEYSTONE_ALLOW_GITHUB_FILE; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; allowlist also from KEYSTONE_ALLOW_GITHUB and KEYSTONE_ALLOW_GITHUB_FILE; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated)\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]\n       keystone export --without-keys <guide.rl> <out.rl>";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -59,11 +59,27 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("export") => match export(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("keystone export: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(_) => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 3 || args[0] != "--without-keys" {
+        return Err("usage: keystone export --without-keys <guide.rl> <out.rl>".into());
+    }
+    keystone::export::without_keys(&args[1], &args[2])?;
+    println!("exported guide without answer keys to {}", args[2]);
+    Ok(())
 }
 
 /// Logs to stderr, filtered by `RUST_LOG` (default `info`). Stdout stays clean for MCP.

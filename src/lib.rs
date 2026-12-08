@@ -8,6 +8,7 @@
 
 pub mod dashboard;
 pub mod embed;
+pub mod export;
 pub mod grade;
 pub mod graph;
 pub mod graph_walk;
@@ -42,10 +43,16 @@ pub enum Error {
     },
     #[error("refusing to overwrite the existing file {0}")]
     OutputExists(String),
+    #[error("export source and destination must be .rl bundle paths")]
+    InvalidExportPath,
+    #[error("export source file does not exist: {0}")]
+    ExportSourceMissing(String),
     #[error("the directory {0} does not exist (it is not created)")]
     OutputDirMissing(String),
     #[error("store has no Meta node; apply the schema first")]
     MissingMeta,
+    #[error("cannot grade this guide: its answer keys were removed during export")]
+    KeysRemoved,
     #[error(
         "`{query}` was not applied: its guard refused it (unknown id, bad value or not allowed)"
     )]
