@@ -773,6 +773,7 @@ async fn panels(
             .collect();
         let risk = crate::study::at_risk(conn)?;
         let total_risk = risk.len();
+        let risk_ids: Vec<&str> = risk.iter().map(|c| c.id.as_str()).collect();
         let risk: Vec<Json> = risk
             .iter()
             .take(20)
@@ -870,6 +871,7 @@ async fn panels(
                     "at":now,
                     "study":items,
                     "risk":risk,
+                    "risk_ids":risk_ids,
                     "total_risk":total_risk,
                     "warnings":warnings,
                     "total_load_bearing":total_load_bearing,

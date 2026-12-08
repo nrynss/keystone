@@ -800,5 +800,12 @@ async fn panels_report_full_totals_for_capped_risk_lists() {
     assert_eq!(body["total_risk"], 21);
     assert_eq!(body["total_load_bearing"], 21);
     assert_eq!(body["risk"].as_array().unwrap().len(), 20);
+    assert_eq!(body["risk_ids"].as_array().unwrap().len(), 21);
+    assert!(
+        body["risk_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("mastered-9"))
+    );
     assert_eq!(body["warnings"].as_array().unwrap().len(), 20);
 }

@@ -71,13 +71,13 @@ test("loads a student's data and updates without a reload after an answer", asyn
 
 test("selecting a concept shows its prerequisites, and a client route survives a reload", async ({ page }) => {
   await page.goto(`${base}/students/ann`);
-  await page.getByRole("link", { name: "Ratios" }).click();
+  await page.getByRole("link", { name: "Ratios", exact: true }).click();
   await expect(page).toHaveURL(/concept=ratios/);
   await expect(page.getByRole("heading", { name: "Ratios", level: 2 })).toBeVisible();
   await expect(page.getByText("Rests on", { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Why this status" })).toBeVisible();
   await expect(page.getByText(/distinct questions/)).toBeVisible();
-  await expect(page.getByRole("link", { name: "Fractions" }).nth(1)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Fractions", exact: true }).nth(1)).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Ratios", level: 2 })).toBeVisible();
 });
@@ -121,3 +121,56 @@ for (const scheme of ["light", "dark"] as const) {
   });
   });
 }
+
+test("graph marks mastered dependents after a real slip without reload", async ({ page }, testInfo) => {
+  await page.goto(`${base}/students/graph-demo`);
+  await expect(page.getByRole("status")).toContainText("Live");
+  const prerequisite = page.getByTestId("graph-node-fractions");
+  const dependent = page.getByTestId("graph-node-ratios");
+  await expect(dependent).toHaveAttribute("data-risk", "false");
+  await page.evaluate(() => ((window as unknown as { marker: number }).marker = 17));
+  server.stdin.write("slip\n");
+  await expect(prerequisite).toHaveAttribute("aria-label", /slipped/);
+  await expect(dependent).toHaveAttribute("data-risk", "true");
+  await expect(page.getByTestId("graph-node-rates")).toHaveAttribute("data-risk", "true");
+  await expect(page.getByTestId("graph-node-decimals")).toHaveAttribute("data-risk", "true");
+  await expect(dependent).toHaveAccessibleName("Ratios At risk, mastered, 1 dependents");
+  // Both same-depth nodes, including the bottom row, must fit entirely inside the SVG viewBox.
+  for (const id of ["ratios", "decimals"]) {
+    const bounds = await page.getByTestId(`graph-node-${id}`).evaluate(el => {
+      const svg = (el as SVGElement).ownerSVGElement!;
+      const bottom = svg.viewBox.baseVal.y + svg.viewBox.baseVal.height;
+      return Array.from(el.querySelectorAll("text"), text => {
+        const box = text.getBBox();
+        return { top: box.y, bottom: box.y + box.height, viewBottom: bottom };
+      });
+    });
+    expect(bounds).toHaveLength(2);
+    for (const box of bounds) {
+      expect(box.top).toBeGreaterThanOrEqual(0);
+      expect(box.bottom).toBeLessThanOrEqual(box.viewBottom);
+    }
+  }
+  expect(await page.evaluate(() => (window as unknown as { marker: number }).marker)).toBe(17);
+  await page.getByRole("heading", { name: "Concept graph" }).locator("..").screenshot({ path: process.env.GRAPH_SCREENSHOT ?? testInfo.outputPath("concept-graph-slip.png") });
+  await dependent.focus();
+  await expect(dependent).toBeFocused();
+  await dependent.press("Enter");
+  await expect(page).toHaveURL(/concept=ratios/);
+});
+
+test("graph remains usable on a narrow screen in both themes", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`${base}/students/graph-demo`);
+  const graph = page.getByRole("region", { name: "Scrollable concept graph" });
+  await expect(page.getByTestId("graph-node-rates")).toHaveAttribute("data-risk", "true");
+  expect(await graph.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+  await graph.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => graph.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+  for (const theme of ["light", "dark"]) {
+    await page.getByRole("button", { name: theme, exact: true }).click();
+    await expect(page.getByTestId("graph-node-ratios")).toContainText("At risk");
+    await expect(page.getByTestId("graph-node-fractions")).toContainText("slipped");
+  }
+});
