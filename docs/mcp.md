@@ -550,16 +550,18 @@ someone else, an id never changes. The list is read at startup, so **a change ta
 restart**. After a restart without an entry, that account is locked out: its tokens and
 sessions are refused (401 / sign in again), and nothing of its is deleted.
 
-Under open sign-up, what one account can hold is capped (*Abuse limits*): at most 10 live grants
-and 10 dashboard sessions (a new one ends the oldest), and 10 sign-ins at once, then 1 every
-2 minutes. Per-store and global size caps are T7.2 (#30); until then an open server can be
+Under open sign-up, what one account can hold is capped (*Abuse limits*): at most 20 live
+grants, 8 MCP sessions and 10 dashboard sessions (a new one ends the oldest), 10 sign-ins at
+once then 1 every 2 minutes, and 20 new MCP sessions at once then 1 every 3 seconds. Per-store and global size caps are T7.2 (#30); until then an open server can be
 filled by sign-ups from many GitHub accounts.
 
 ### Abuse limits
 
 Everything an anonymous client can make Keystone hold is bounded, per client address (above)
 where it can be, and per account once GitHub has said who it is. Each has a `--limit` name;
-rates are written `BURST/PERIOD` (`10/6s`: ten at once, then one every 6 s):
+rates are written `BURST/PERIOD` (`10/6s`: ten at once, then one every 6 s). Values are brought
+within range rather than refused when extreme: durations (periods, `read_timeout`) between
+1 ms and an hour, `unused_client_s` at most 30 days, `max_connections` at most 65 536.
 
 | What | `--limit` name | Default |
 |---|---|---|
@@ -571,11 +573,13 @@ rates are written `BURST/PERIOD` (`10/6s`: ten at once, then one every 6 s):
 | An unused client is removed this long after registering | `unused_client_s` | 3600 |
 | Token, revoke, callback and consent calls, per address | `calls` | `60/1s` (429; `slow_down` on the OAuth endpoints) |
 | Completed sign-ins per account (MCP and dashboard), checked after GitHub | `account_signins` | `10/120s` (429 page with `Retry-After`; nothing is created) |
-| Live grants per account: a new sign-in revokes the oldest grant and all its tokens | `grants_per_account` | 10 |
+| Live grants per account: a new sign-in revokes the oldest grant and all its tokens. **claude.ai registers a new client, and so makes a new grant, for every new connection** (and Claude Code for every `/mcp` sign-in), so an account's 21st connection silently signs out its oldest one, which then has to sign in again | `grants_per_account` | 20 |
+| Live MCP sessions per account: a new `initialize` closes the account's oldest session (its event stream ends and its place is freed), so one account cannot fill the server-wide `--max-sessions` cap | `mcp_sessions_per_account` | 8 |
+| New MCP sessions (`initialize`) per account | `mcp_inits` | `20/3s` (429 `rate_limited` with `Retry-After`) |
 | Dashboard sessions per account: a new one ends the oldest (and its event streams) | `sessions_per_account` | 10 |
 | Dashboard event streams per account | `streams_per_account` | 4 (429 `too_many_streams`) |
 | First byte, request head, request body | `read_timeout` | `20s` |
-| Open connections | `max_connections` | 4096 |
+| Open connections | `max_connections` | 4096 (at most 65 536) |
 | OAuth request bodies | (fixed) | 16 KiB (413); a registration 4 KiB |
 | CIMD fetches | (fixed) | single flight per URL, at most 8 at once; cached per `max-age` between 60 s and an hour; a failed fetch is cached for 30 s; the cache (256) forgets its least recently used entry |
 
@@ -594,7 +598,12 @@ budget.
 
 ### MCP sessions in public mode
 
-An MCP session is **bound to its account** when `initialize` creates it. A POST, GET or DELETE
+An MCP session is **bound to its account** when `initialize` creates it. An account holds at
+most 8 live sessions (`mcp_sessions_per_account`): its next `initialize` closes its oldest,
+exactly as a `DELETE` would (the event stream ends, the place under `--max-sessions` is freed,
+and the old id then gets 404, so its client starts a new session as the spec says). New
+sessions are also rate limited per account (`mcp_inits`). Together they keep one account,
+however fast it calls `initialize`, from holding more than its 8 of the server's places. A POST, GET or DELETE
 with that `Mcp-Session-Id` and another account's token is 404 `session_not_found` (the same as
 an unknown session, so a session id says nothing about who owns it), and the owner's session
 is untouched. Inside the tools the loopback pin still applies, with the message `this MCP
@@ -621,7 +630,10 @@ then `/mcp` in Claude Code to sign in. The dashboard is `https://keystone.nryn.d
   fetched only if it starts with a configured **prefix** (origin and path, so
   `https://claude.ai/oauth/` does not trust every page on claude.ai) and is already in its
   canonical spelling (the parsed URL must equal the string, so the stored and requested ids are
-  the same). The fetch follows no redirects, times out after 5 s, reads at most 64 KiB,
+  the same), and whose path holds no percent-encoded `/`, `\`, `.` or `%`, no `;` and no dot
+  segment (so `https://claude.ai/oauth/..%2fother.json` or `..;/x.json` cannot reach outside
+  the prefix on a server that decodes or strips them). Error pages give a fixed reason; the
+  transport error and URL go to the debug log. The fetch follows no redirects, times out after 5 s, reads at most 64 KiB,
   requires a JSON `Content-Type` (`application/json` or `+json`), `client_id` equal to the URL
   and public-client auth, and is single-flight and cached as above.
 * **Scopes.** One scope, `keystone`. `offline_access` is accepted and advertised by the

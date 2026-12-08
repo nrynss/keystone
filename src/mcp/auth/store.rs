@@ -258,9 +258,13 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// A creation sequence number: wall-clock nanoseconds, made strictly increasing, so clients,
-    /// grants and sessions created in the same second still sort in creation order (the caps
-    /// evict the oldest), across restarts too.
+    /// A creation sequence number: wall-clock nanoseconds, made strictly increasing within the
+    /// process (the larger of the last number plus one and the clock), so clients, grants and
+    /// sessions created in the same second still sort in creation order (the caps evict the
+    /// oldest). The order is only as good as the clock: `created_s` sorts first and also comes
+    /// from it, so a clock stepped backwards (across a restart, for `seq`) can make a cap evict
+    /// an entry made just after the step instead of an older one. Nothing beyond the cap's one
+    /// eviction is lost, and the order is right again once the clock passes the old times.
     fn next_seq(&self) -> i64 {
         use std::sync::atomic::Ordering;
         let wall = std::time::SystemTime::now()

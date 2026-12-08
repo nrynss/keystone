@@ -15,8 +15,12 @@
 //! a slow client does not hold up another), and at most a few run at once.
 //!
 //! The prefix check is on the parsed path, so a `client_id` whose path could mean something
-//! else to the server that serves it is refused: percent-encoded `/`, `\` or `.`, a backslash,
-//! or a `.` or `..` segment (`https://claude.ai/oauth/..%2fother.json`).
+//! else to the server that serves it is refused: percent-encoded `/`, `\`, `.` or `%`
+//! (double encoding), a backslash, a `;` (path parameters, which some servers strip before
+//! routing: `..;/x.json`), or a `.` or `..` segment (`https://claude.ai/oauth/..%2fother.json`).
+//!
+//! Error pages say only that a document could not be fetched or used; the transport error and
+//! the URL go to the debug log.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -40,13 +44,16 @@ const MAX_CACHED: usize = 256;
 /// Most fetches at once (of different URLs).
 const MAX_FETCHES: usize = 8;
 
-/// Whether a URL path says only what it seems to: no percent-encoded `/`, `\` or `.`, no
-/// backslash, and no `.` or `..` segment. Another server may decode those after Keystone's
-/// prefix check and serve a document from outside the trusted prefix.
+/// Whether a URL path says only what it seems to: no percent-encoded `/`, `\`, `.` or `%`, no
+/// backslash, no `;`, and no `.` or `..` segment. Another server may decode or strip those after
+/// Keystone's prefix check and serve a document from outside the trusted prefix.
 pub fn plain_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    !["%2f", "%5c", "%2e"].iter().any(|e| lower.contains(e))
+    !["%2f", "%5c", "%2e", "%25"]
+        .iter()
+        .any(|e| lower.contains(e))
         && !path.contains('\\')
+        && !path.contains(';')
         && !path.split('/').any(|seg| seg == "." || seg == "..")
 }
 
@@ -192,8 +199,8 @@ impl Cimd {
         }
         if !plain_path(url.path()) {
             return Err(
-                "a URL client_id's path may not hold encoded slashes, backslashes or dots, or \
-                 dot segments"
+                "a URL client_id's path may not hold encoded slashes, backslashes, dots or \
+                 percent signs, semicolons, or dot segments"
                     .into(),
             );
         }
@@ -223,6 +230,12 @@ impl Cimd {
         if let Some(c) = self.cached(client_id, now_s) {
             return c.map(|c| (c, false));
         }
+        // This request fetches. However it ends (a dropped request included), the flight entry
+        // goes, so the map holds only fetches under way.
+        let _done = FlightDone {
+            cimd: self,
+            id: client_id,
+        };
         let fetched = match self.fetches.acquire().await {
             Ok(_slot) => self.fetch(&url, client_id).await,
             Err(_) => Err("the metadata fetcher is closed".into()),
@@ -231,12 +244,8 @@ impl Cimd {
             Ok((client, ttl)) => (Ok(client), ttl),
             Err(e) => (Err(e), FAILED_TTL_S),
         };
-        self.remember(client_id, result.clone(), now_s + ttl, now_s);
         // Waiters find the cache now; the next miss starts a new flight.
-        self.flights
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(client_id);
+        self.remember(client_id, result.clone(), now_s + ttl, now_s);
         result.map(|c| (c, true))
     }
 
@@ -248,13 +257,21 @@ impl Cimd {
 
     async fn fetch(&self, url: &Url, client_id: &str) -> Result<(ClientInfo, i64), String> {
         let fail = |e: String| format!("cannot fetch the client metadata document: {e}");
+        // Transport and parse errors can quote the URL or the document: log them, show a
+        // fixed reason.
+        let hidden = |what: &'static str| {
+            move |e: &dyn std::fmt::Display| {
+                tracing::debug!(error = %e, url = %url, "client metadata document: {what}");
+                fail(what.to_string())
+            }
+        };
         let mut res = self
             .http
             .get(url.as_str())
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| fail(e.to_string()))?;
+            .map_err(|e| hidden("the request failed")(&e))?;
         if !res.status().is_success() {
             return Err(fail(format!("HTTP {}", res.status())));
         }
@@ -276,14 +293,18 @@ impl Cimd {
             .unwrap_or(DEFAULT_TTL_S)
             .clamp(MIN_TTL_S, MAX_TTL_S);
         let mut body = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|e| fail(e.to_string()))? {
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|e| hidden("reading it failed")(&e))?
+        {
             if body.len() + chunk.len() > MAX_DOCUMENT {
                 return Err(fail("larger than 64 KiB".into()));
             }
             body.extend_from_slice(&chunk);
         }
-        let doc: Document =
-            serde_json::from_slice(&body).map_err(|e| fail(format!("not valid metadata: {e}")))?;
+        let doc: Document = serde_json::from_slice(&body)
+            .map_err(|e| hidden("it is not valid client metadata")(&e))?;
         if doc.client_id != client_id {
             return Err("the metadata document's client_id does not match its URL".into());
         }
@@ -307,6 +328,22 @@ impl Cimd {
             },
             ttl,
         ))
+    }
+}
+
+/// Ends a flight: drops its entry from the map when the fetching request ends, however it ends.
+struct FlightDone<'a> {
+    cimd: &'a Cimd,
+    id: &'a str,
+}
+
+impl Drop for FlightDone<'_> {
+    fn drop(&mut self) {
+        self.cimd
+            .flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(self.id);
     }
 }
 
@@ -346,9 +383,23 @@ mod tests {
             "/oauth/../other.json",
             "/oauth/./x",
             "/oauth\\x",
+            "/oauth/..;/x.json",
+            "/oauth/%252e%252e/x.json",
         ] {
             assert!(!plain_path(bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_fetch_leaves_no_flight_behind() {
+        // Port 9 (discard) on loopback: refused or silent; either way the fetch is cut short.
+        let c = Cimd::new(vec![parse_prefix("http://127.0.0.1:9/").unwrap()]).unwrap();
+        let id = "http://127.0.0.1:9/client.json";
+        let _ = tokio::time::timeout(Duration::from_millis(50), c.client(id, 0)).await;
+        assert!(c.flights.lock().unwrap().is_empty());
+        let err = c.client(id, 0).await.unwrap_err();
+        assert!(!err.contains("127.0.0.1"), "the URL is not echoed: {err}");
+        assert!(c.flights.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

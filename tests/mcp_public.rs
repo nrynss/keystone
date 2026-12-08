@@ -219,6 +219,7 @@ async fn start_with(dir: &Path, host: &str, f: impl FnOnce(&mut HttpConfig, Sock
     public.limits.flows = Rate::new(10_000, Duration::from_millis(1));
     public.limits.register = Rate::new(10_000, Duration::from_millis(1));
     public.limits.calls = Rate::new(10_000, Duration::from_millis(1));
+    public.limits.mcp_inits = Rate::new(10_000, Duration::from_millis(1));
     public.limits.flows_per_client = 1000;
     let mut cfg = HttpConfig::new(dir);
     cfg.addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -2753,4 +2754,146 @@ async fn shutdown_does_not_wait_for_half_sent_requests() {
         "shutdown took {:?}",
         t.elapsed()
     );
+}
+
+// Round 3 of the security review: MCP sessions per account. ----------------------------------
+
+/// A raw `initialize` with a token; returns the response's status and session id.
+async fn open_session(p: &Public, token: &str) -> (StatusCode, Option<String>) {
+    let res = post_mcp(p, &[("authorization", &format!("Bearer {token}"))]).await;
+    let id = res
+        .headers()
+        .get("mcp-session-id")
+        .map(|v| v.to_str().unwrap().to_string());
+    (res.status(), id)
+}
+
+/// A request on a session: a `ping` POST, or the GET event stream.
+fn on_session(
+    p: &Public,
+    method: reqwest::Method,
+    token: &str,
+    id: &str,
+) -> reqwest::RequestBuilder {
+    let req = p
+        .http
+        .request(method.clone(), format!("{}/mcp", p.base))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", id)
+        .header("mcp-protocol-version", "2025-06-18")
+        .bearer_auth(token);
+    if method == reqwest::Method::POST {
+        req.header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    } else {
+        req
+    }
+}
+
+/// One account flooding `initialize` cannot take the server-wide session cap from another: its
+/// own oldest sessions close (their streams end, their places are freed) at its cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_account_cannot_fill_the_mcp_session_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.http.max_sessions = 10;
+        cfg.public.as_mut().unwrap().limits.mcp_sessions_per_account = 3;
+    })
+    .await;
+    let c = register(&p, CALLBACK).await;
+    let ta = sign_in(&p, &c, (110, "flooder")).await;
+    let tb = sign_in(&p, &c, (111, "bystander")).await;
+
+    // A's first session, with its event stream open.
+    let (s, first) = open_session(&p, &ta.access).await;
+    assert_eq!(s, 200);
+    let first = first.unwrap();
+    let res = on_session(&p, reqwest::Method::POST, &ta.access, &first)
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    let mut stream = on_session(&p, reqwest::Method::GET, &ta.access, &first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+
+    // Then a flood, in sequence and at once: every one succeeds, A never holds more than 3.
+    for _ in 0..12 {
+        assert_eq!(open_session(&p, &ta.access).await.0, 200);
+        assert!(p.server.mcp().sessions().await <= 3);
+    }
+    ends_within(&mut stream, 5, "the oldest session was closed").await;
+    let res = on_session(&p, reqwest::Method::POST, &ta.access, &first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404, "the oldest session is gone");
+    let flood: Vec<_> = (0..40)
+        .map(|_| {
+            let http = p.http.clone();
+            let url = format!("{}/mcp", p.base);
+            let token = ta.access.clone();
+            async move {
+                http.post(url)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .bearer_auth(token)
+                    .body(INIT)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        })
+        .collect();
+    let statuses = futures_join(flood).await;
+    assert!(
+        statuses.iter().all(|s| *s == 200 || *s == 503),
+        "{statuses:?}"
+    );
+    assert!(
+        p.server.mcp().sessions().await <= 3,
+        "the cap holds after a burst"
+    );
+
+    // B still gets in.
+    let (s, b) = open_session(&p, &tb.access).await;
+    assert_eq!(s, 200);
+    assert_eq!(p.server.mcp().sessions().await, 4);
+    // Ending sessions frees exactly their places (no leak, no double release).
+    let res = on_session(&p, reqwest::Method::DELETE, &tb.access, &b.unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    assert_eq!(p.server.mcp().sessions().await, 3);
+    for _ in 0..3 {
+        assert_eq!(open_session(&p, &tb.access).await.0, 200);
+    }
+    assert_eq!(p.server.mcp().sessions().await, 6);
+    p.server.shutdown().await.unwrap();
+}
+
+/// New MCP sessions are rate limited per account.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_session_starts_are_rate_limited_per_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.public.as_mut().unwrap().limits.mcp_inits = Rate::new(2, Duration::from_secs(3600));
+    })
+    .await;
+    let c = register(&p, CALLBACK).await;
+    let ta = sign_in(&p, &c, (120, "eager")).await;
+    let tb = sign_in(&p, &c, (121, "calm")).await;
+    assert_eq!(open_session(&p, &ta.access).await.0, 200);
+    assert_eq!(open_session(&p, &ta.access).await.0, 200);
+    let res = post_mcp(&p, &[("authorization", &format!("Bearer {}", ta.access))]).await;
+    assert_eq!(res.status(), 429);
+    assert!(res.headers().contains_key("retry-after"));
+    let v: Json = res.json().await.unwrap();
+    assert_eq!(v["code"], "rate_limited");
+    assert_eq!(open_session(&p, &tb.access).await.0, 200, "per account");
+    p.server.shutdown().await.unwrap();
 }

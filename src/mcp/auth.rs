@@ -170,8 +170,13 @@ pub struct Limits {
     /// Completed GitHub sign-ins per account (MCP and dashboard), checked once GitHub has said
     /// who it is.
     pub account_signins: Rate,
-    /// Live token families (MCP sign-ins) per account; a new one revokes the oldest.
+    /// Live token families (MCP sign-ins) per account; a new one revokes the oldest. claude.ai
+    /// registers a new client for every new connection, so each connection is a grant.
     pub grants_per_account: usize,
+    /// Live MCP sessions per account; a new one closes the account's oldest.
+    pub mcp_sessions_per_account: usize,
+    /// New MCP sessions (`initialize`) per account.
+    pub mcp_inits: Rate,
     /// Dashboard sessions per account; a new one ends the oldest.
     pub sessions_per_account: usize,
     /// How long a connection may wait before its first byte, a request's headers may take,
@@ -195,7 +200,10 @@ impl Default for Limits {
             unused_client_s: 3600,
             streams_per_account: 4,
             account_signins: Rate::new(10, Duration::from_secs(120)),
-            grants_per_account: 10,
+            grants_per_account: 20,
+            mcp_sessions_per_account: 8,
+            // 20 at once, then 20 a minute.
+            mcp_inits: Rate::new(20, Duration::from_secs(3)),
             sessions_per_account: 10,
             read_timeout: Duration::from_secs(20),
             max_connections: 4096,
@@ -204,10 +212,18 @@ impl Default for Limits {
 }
 
 /// The settable limits, for `--limit` and its error message.
-pub const LIMIT_NAMES: &str = "flows, register, calls, account_signins (BURST/PERIOD, such as \
-     10/6s), flows_per_client, max_flows, max_unused_clients, unused_client_s, \
-     streams_per_account, grants_per_account, sessions_per_account, max_connections (counts), \
-     read_timeout (a duration, such as 20s)";
+pub const LIMIT_NAMES: &str = "flows, register, calls, account_signins, mcp_inits (BURST/PERIOD, \
+     such as 10/6s), flows_per_client, max_flows, max_unused_clients, unused_client_s, \
+     streams_per_account, grants_per_account, mcp_sessions_per_account, sessions_per_account, \
+     max_connections (counts), read_timeout (a duration, such as 20s)";
+
+/// The largest `max_connections` (a semaphore's permits; tokio's own maximum is far above).
+pub const MAX_CONNECTIONS: usize = 65_536;
+/// The longest duration a limit may name (a rate's period, `read_timeout`), so no deadline can
+/// overflow.
+pub const MAX_LIMIT_DURATION: Duration = Duration::from_secs(3600);
+/// The longest `unused_client_s` (30 days).
+pub const MAX_UNUSED_CLIENT_S: i64 = 30 * 86_400;
 
 impl Limits {
     /// Sets one limit from `NAME=VALUE`: a rate is `BURST/PERIOD` (`10/6s`: ten at once, then
@@ -245,10 +261,14 @@ impl Limits {
             "register" => self.register = rate()?,
             "calls" => self.calls = rate()?,
             "account_signins" => self.account_signins = rate()?,
+            "mcp_inits" => self.mcp_inits = rate()?,
+            "mcp_sessions_per_account" => self.mcp_sessions_per_account = count()?,
             "flows_per_client" => self.flows_per_client = count()?,
             "max_flows" => self.max_flows = count()?,
             "max_unused_clients" => self.max_unused_clients = count()?,
-            "unused_client_s" => self.unused_client_s = count()? as i64,
+            "unused_client_s" => {
+                self.unused_client_s = i64::try_from(count()?).unwrap_or(i64::MAX);
+            }
             "streams_per_account" => self.streams_per_account = count()?,
             "grants_per_account" => self.grants_per_account = count()?,
             "sessions_per_account" => self.sessions_per_account = count()?,
@@ -262,7 +282,41 @@ impl Limits {
                 ));
             }
         }
+        *self = self.clamped();
         Ok(())
+    }
+
+    /// Brings every limit within range: counts at least 1, `max_connections` at most
+    /// [`MAX_CONNECTIONS`], durations between 1 ms and [`MAX_LIMIT_DURATION`],
+    /// `unused_client_s` between 1 s and [`MAX_UNUSED_CLIENT_S`]. Applied by [`Limits::set`] and
+    /// when public mode starts, so no setting can panic a semaphore or overflow a deadline.
+    pub fn clamped(mut self) -> Self {
+        let d = |v: Duration| v.clamp(Duration::from_millis(1), MAX_LIMIT_DURATION);
+        let r = |mut v: Rate| {
+            v.burst = v.burst.max(1);
+            v.per = d(v.per);
+            v
+        };
+        self.flows = r(self.flows);
+        self.register = r(self.register);
+        self.calls = r(self.calls);
+        self.account_signins = r(self.account_signins);
+        self.mcp_inits = r(self.mcp_inits);
+        for n in [
+            &mut self.flows_per_client,
+            &mut self.max_flows,
+            &mut self.max_unused_clients,
+            &mut self.streams_per_account,
+            &mut self.grants_per_account,
+            &mut self.mcp_sessions_per_account,
+            &mut self.sessions_per_account,
+        ] {
+            *n = (*n).max(1);
+        }
+        self.max_connections = self.max_connections.clamp(1, MAX_CONNECTIONS);
+        self.read_timeout = d(self.read_timeout);
+        self.unused_client_s = self.unused_client_s.clamp(1, MAX_UNUSED_CLIENT_S);
+        self
     }
 
     /// Sets several, comma separated (`KEYSTONE_LIMITS`).
@@ -747,6 +801,7 @@ pub struct Auth {
     register_limit: Limiter,
     call_limit: Limiter,
     account_limit: Limiter<String>,
+    mcp_init_limit: Limiter<String>,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
@@ -824,12 +879,13 @@ impl Auth {
             clock: cfg.clock.clone(),
             default_tz: default_tz.to_string(),
             allow: cfg.allow.clone(),
-            limits: cfg.limits,
+            limits: cfg.limits.clamped(),
             client_ip,
             flow_limit: Limiter::new(cfg.limits.flows),
             register_limit: Limiter::new(cfg.limits.register),
             call_limit: Limiter::new(cfg.limits.calls),
-            account_limit: Limiter::new(cfg.limits.account_signins),
+            account_limit: Limiter::new(cfg.limits.clamped().account_signins),
+            mcp_init_limit: Limiter::new(cfg.limits.clamped().mcp_inits),
             logouts: tokio::sync::broadcast::channel(1024).0,
             session_recheck: cfg.session_recheck,
             closing: CancellationToken::new(),
@@ -855,6 +911,11 @@ impl Auth {
 
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Takes one new MCP session from `account`'s budget; `Err` is the seconds to wait.
+    pub fn check_mcp_init(&self, account: &str) -> Result<(), u64> {
+        self.mcp_init_limit.check(account.to_string())
     }
 
     /// Sign-ins in progress (for tests and the log).
@@ -1163,6 +1224,8 @@ async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
     if method == Method::POST {
         let (parts, body) = req.into_parts();
         let read = tokio::select! {
+            // A body that has already arrived wins over a shutdown that began meanwhile.
+            biased;
             read = tokio::time::timeout(
                 auth.limits.read_timeout,
                 axum::body::to_bytes(body, MAX_AUTH_BODY),
@@ -1387,6 +1450,27 @@ mod tests {
         assert_eq!(l.read_timeout, Duration::from_secs(60));
         l.set("register=5/60").unwrap();
         assert_eq!(l.register, Rate::new(5, Duration::from_secs(60)));
+        // Extreme values are brought within range instead of panicking later.
+        l.set("max_connections=18446744073709551615").unwrap();
+        assert_eq!(l.max_connections, MAX_CONNECTIONS);
+        l.set("read_timeout=99999999m").unwrap();
+        assert_eq!(l.read_timeout, MAX_LIMIT_DURATION);
+        l.set("mcp_inits=5/99999999m").unwrap();
+        assert_eq!(l.mcp_inits, Rate::new(5, MAX_LIMIT_DURATION));
+        l.set("unused_client_s=18446744073709551615").unwrap();
+        assert_eq!(l.unused_client_s, MAX_UNUSED_CLIENT_S);
+        l.set("mcp_sessions_per_account=2").unwrap();
+        assert_eq!(l.mcp_sessions_per_account, 2);
+        let wild = Limits {
+            max_connections: usize::MAX,
+            read_timeout: Duration::MAX,
+            flows_per_client: 0,
+            ..Limits::default()
+        }
+        .clamped();
+        assert_eq!(wild.max_connections, MAX_CONNECTIONS);
+        assert_eq!(wild.read_timeout, MAX_LIMIT_DURATION);
+        assert_eq!(wild.flows_per_client, 1);
         for bad in [
             "flows",
             "flows=10",

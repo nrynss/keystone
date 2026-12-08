@@ -796,8 +796,8 @@ GitHub is trusted for identity: whoever controls a GitHub account controls that 
 Keystone store. Keystone never sees a GitHub password and drops GitHub's token at once, and never
 logs GitHub's response bodies (only an error code or a category).
 
-What one GitHub account can make the auth store hold is capped: 10 live grants and 10
-dashboard sessions (a new one ends the oldest), and its sign-ins are rate limited once GitHub
+What one GitHub account can make Keystone hold is capped: 20 live grants, 8 MCP sessions and
+10 dashboard sessions (a new one ends the oldest), and its sign-ins are rate limited once GitHub
 has identified it. What is not bounded yet: the size of one student's store and the number of
 stores. With open sign-up (the hosted instance's choice), anyone with GitHub accounts can create
 stores and fill them through the tools; per-store and global size caps are T7.2 (#30).

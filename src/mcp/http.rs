@@ -543,6 +543,18 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let opens_session = post && session.is_none();
+    if opens_session
+        && route.public
+        && let Mode::Public(auth) = &st.mode
+    {
+        // Per account: a rate on new sessions, and a cap on live ones (the account's oldest
+        // closes to make room), so one account cannot fill the server-wide cap.
+        if let Err(wait) = auth.check_mcp_init(&route.student) {
+            return crate::mcp::auth::limits::too_many(wait, false);
+        }
+        let keep = auth.limits().mcp_sessions_per_account.saturating_sub(1);
+        st.sessions.close_excess(&route.student, keep).await;
+    }
     if opens_session && st.sessions.is_full() {
         return too_many_sessions();
     }
@@ -630,7 +642,13 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
     {
-        st.sessions.set_owner(id, owner);
+        st.sessions.set_owner(id, owner.clone());
+        // Two `initialize`s of one account at once both passed the check above.
+        if let Mode::Public(auth) = &st.mode {
+            st.sessions
+                .close_excess(&owner, auth.limits().mcp_sessions_per_account)
+                .await;
+        }
     }
     // Lost the race for the last place (two `initialize`s passed the check above at once):
     // `BoundedSessions` refused the session and `rmcp` answered 500.
@@ -710,8 +728,15 @@ mod sessions {
         inner: LocalSessionManager,
         max: usize,
         slots: Mutex<Slots>,
-        /// Public mode: the account that opened each session.
-        owners: Mutex<HashMap<SessionId, String>>,
+        /// Public mode: the account that opened each session, and when (an increasing number:
+        /// the per-account cap closes the oldest).
+        owners: Mutex<Owners>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Owners {
+        map: HashMap<SessionId, (String, u64)>,
+        seq: u64,
     }
 
     /// Releases a reservation, also when the create future is dropped part-way.
@@ -739,23 +764,46 @@ mod sessions {
             }
         }
 
+        fn owners(&self) -> MutexGuard<'_, Owners> {
+            self.owners.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
         /// The account that opened a session (public mode), if it is recorded.
         pub fn owner(&self, id: &str) -> Option<String> {
-            self.owners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(id)
-                .cloned()
+            self.owners().map.get(id).map(|(a, _)| a.clone())
         }
 
         /// Records the account that opened a live session.
         pub fn set_owner(&self, id: &str, account: String) {
             let id: SessionId = id.into();
             if lock(&self.slots).live.contains(&id) {
-                self.owners
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(id, account);
+                let mut o = self.owners();
+                o.seq += 1;
+                let seq = o.seq;
+                o.map.insert(id, (account, seq));
+            }
+        }
+
+        /// Closes `account`'s oldest sessions until it owns at most `keep`: each ends its
+        /// streams and frees its place, as a `DELETE` would.
+        pub async fn close_excess(&self, account: &str, keep: usize) {
+            let excess: Vec<SessionId> = {
+                let o = self.owners();
+                let mut mine: Vec<(u64, SessionId)> = o
+                    .map
+                    .iter()
+                    .filter(|(_, (a, _))| a == account)
+                    .map(|(id, (_, seq))| (*seq, id.clone()))
+                    .collect();
+                mine.sort();
+                let n = mine.len().saturating_sub(keep);
+                mine.into_iter().take(n).map(|(_, id)| id).collect()
+            };
+            for id in excess {
+                tracing::debug!(account, session = %id, "closing the account's oldest MCP session");
+                if let Err(e) = SessionManager::close_session(self, &id).await {
+                    tracing::debug!(error = %e, "closing an MCP session");
+                }
             }
         }
 
@@ -804,10 +852,7 @@ mod sessions {
         async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
             let closed = self.inner.close_session(id).await;
             lock(&self.slots).live.remove(id);
-            self.owners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(id);
+            self.owners().map.remove(id);
             Ok(closed?)
         }
 
