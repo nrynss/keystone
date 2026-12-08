@@ -13,7 +13,11 @@ function server() {
   const handlers = {
     concepts: () => json(conceptsFixture),
     answers: () => json(answersFixture),
-    concept: () => json(detailFixture)
+    concept: () => json(detailFixture),
+    panels: () => json({
+      study: [], risk: [], total_risk: 0, warnings: [], total_load_bearing: 0, due: [],
+      total_due: 0, questions: [], history: [], why: null, timezone: "UTC"
+    })
   };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -23,6 +27,7 @@ function server() {
       return new Response(stream, { headers: { "content-type": "text/event-stream" } });
     }
     calls.push(url);
+    if (url.includes("/panels")) return handlers.panels();
     if (url.includes("/answers")) return handlers.answers();
     if (url.includes("/concepts/")) return handlers.concept();
     return handlers.concepts();
@@ -89,7 +94,7 @@ describe("createLive", () => {
     await until(() => snapshots.length === 2);
     await new Promise((r) => setTimeout(r, 60));
     expect(snapshots).toHaveLength(2);
-    expect(s.calls.length - before).toBe(2); // concepts + answers, once
+    expect(s.calls.length - before).toBe(3); // concepts + answers + panels, once
     stop();
   });
 

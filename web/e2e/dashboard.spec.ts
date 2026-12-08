@@ -46,6 +46,9 @@ test("loads a student's data and updates without a reload after an answer", asyn
   await expect(page.getByTestId("concept-fractions")).toContainText("Fractions");
   await expect(page.getByTestId("concept-ratios")).toContainText("not started");
   await expect(page.getByTestId("count-not_started")).toHaveText("2");
+  await expect(page.getByRole("heading", { name: "Study next" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "At risk and due" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Progress over time" })).toBeVisible();
   await expect(page.getByTestId("answers-total")).toHaveText("0");
   await expect(page.getByRole("status")).toContainText("Live");
 
@@ -55,6 +58,7 @@ test("loads a student's data and updates without a reload after an answer", asyn
   submitAnswer();
   await expect(page.getByTestId("answers-total")).toHaveText("1");
   await expect(page.getByTestId("answer-a1")).toContainText("0.4");
+  await expect(page.getByTestId("answer-a1")).toContainText("keystone");
   await expect(page.getByTestId("answer-a1")).toContainText("incorrect");
 
   submitAnswer();
@@ -71,6 +75,8 @@ test("selecting a concept shows its prerequisites, and a client route survives a
   await expect(page).toHaveURL(/concept=ratios/);
   await expect(page.getByRole("heading", { name: "Ratios", level: 2 })).toBeVisible();
   await expect(page.getByText("Rests on", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Why this status" })).toBeVisible();
+  await expect(page.getByText(/distinct questions/)).toBeVisible();
   await expect(page.getByRole("link", { name: "Fractions" }).nth(1)).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Ratios", level: 2 })).toBeVisible();

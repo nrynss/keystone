@@ -33,7 +33,9 @@
   // The first read does not wait for the stream: if the stream is refused (an unknown student)
   // there is no catch-up, and the page must still say why. A newer refresh supersedes this one.
   void live.refresh();
-  onDestroy(() => live.dispose());
+  // Time alone can make a review due, without a write or an SSE event.
+  const clockRefresh = setInterval(() => void live.refresh(), 60_000);
+  onDestroy(() => { clearInterval(clockRefresh); live.dispose(); });
   const stream = reactive(live.stream);
 
   // Read the detail again when another concept is chosen (the stream's own open covers the first).
@@ -49,6 +51,23 @@
   const counts = $derived(countByStatus(snapshot?.concepts.concepts ?? []));
   const connection = $derived(stream.connection);
   const detail = $derived(snapshot?.detail ?? null);
+  const panels = $derived(snapshot?.panels);
+  const progress = $derived.by(() => {
+    const days = new Map<string, { mastered: number; lost: number }>();
+    for (const h of panels?.history ?? []) {
+      const gained = h.to === "mastered" && h.from !== "due";
+      const lost = h.to === "slipped" && (h.from === "mastered" || h.from === "due");
+      if (!gained && !lost) continue;
+      const day = h.day;
+      const counts = days.get(day) ?? { mastered: 0, lost: 0 };
+      if (gained) counts.mastered++;
+      if (lost) counts.lost++;
+      days.set(day, counts);
+    }
+    return [...days].sort(([a], [b]) => a.localeCompare(b));
+  });
+  const prompts = $derived(new Map((panels?.questions ?? []).map(q => [q.id, q.prompt])));
+  const latest = $derived(panels?.history.filter(h => h.concept_id === selected).at(-1));
   const names = $derived(
     new Map((snapshot?.concepts.concepts ?? []).map((c) => [c.id, c.name] as const))
   );
@@ -154,6 +173,19 @@
           </ul>
         {/if}
 
+        <h3>Why this status</h3>
+        {#if panels?.why}
+          {@const g = panels.why.gates}
+          <ul>
+            <li>{g.distinct_days.met ? "Met" : "Not met"}: distinct days {g.distinct_days.current} / {g.distinct_days.required}</li>
+            <li>{g.distinct_questions.met ? "Met" : "Not met"}: distinct questions {g.distinct_questions.current} / {g.distinct_questions.required}</li>
+            <li>{g.spread.met ? "Met" : "Not met"}: spread {g.spread.current_secs} / {g.spread.required_secs} seconds</li>
+            <li>{g.score.mastered_met ? "Met" : "Not met"}: mastery score {g.score.current} / {g.score.required_mastered}</li>
+            <li>{g.cooldown.in_cooldown ? `Cooldown until ${when(g.cooldown.cooldown_until)}` : "No active cooldown"}</li>
+          </ul>
+          {#each panels.why.blocking_chains as chain}<p>Blocked: {chain.map(nameOf).join(" → ")}</p>{/each}
+        {/if}
+        {#if latest}<p>At the latest status change: score {latest.score}, {latest.distinct_questions} distinct questions, {latest.distinct_days} distinct days, spread {latest.spread_met ? "met" : "not met"}; cooldown until {when(latest.cooldown_until)}.</p>{/if}
         <h3>History</h3>
         {#if detail.history.length === 0}
           <p class="muted">No status changes yet.</p>
@@ -171,17 +203,96 @@
     </section>
   </div>
 
+  {#if panels}
+    <div class="grid">
+      <section class="panel" aria-labelledby="study-h">
+        <h2 id="study-h">Study next</h2>
+        {#if !panels.study.length}
+          <p class="muted">Nothing to study right now.</p>
+        {:else}
+          <ol>
+            {#each panels.study as item}
+              <li>
+                <a href={href(item.concept_id)}>{item.name}</a> — {item.explanation}
+                {#if item.rests_on_path.length}
+                  <p>Path: {item.rests_on_path.join(" → ")}</p>
+                {/if}
+              </li>
+            {/each}
+          </ol>
+        {/if}
+      </section>
+      <section class="panel" aria-labelledby="risk-h">
+        <h2 id="risk-h">At risk and due</h2>
+        <h3>At risk ({panels.total_risk})</h3>
+        {#if !panels.risk.length}
+          <p class="muted">No concepts at risk.</p>
+        {:else}
+          <ul>
+            {#each panels.risk as risk}
+              <li>
+                <a href={href(risk.concept_id)}>{risk.name}</a>
+                {#each risk.slipped_prerequisites as cause}
+                  <p>{cause.path.map(nameOf).join(" → ")}</p>
+                {/each}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if panels.risk.length < panels.total_risk}
+          <p class="muted">Showing {panels.risk.length} of {panels.total_risk} at-risk concepts.</p>
+        {/if}
+        {#if panels.warnings.length}
+          <h3>Load-bearing warnings ({panels.total_load_bearing})</h3>
+        {/if}
+        {#each panels.warnings as warning}
+          <p><a href={href(warning.concept_id)}>{warning.name}</a>
+            ({statusLabel(warning.status)}): {warning.message}</p>
+        {/each}
+        {#if panels.warnings.length < panels.total_load_bearing}
+          <p class="muted">Showing {panels.warnings.length} of {panels.total_load_bearing} warnings.</p>
+        {/if}
+        <h3>Due for review ({panels.total_due})</h3>
+        {#if !panels.due.length}
+          <p class="muted">Nothing due.</p>
+        {:else}
+          <ul>
+            {#each panels.due as due}
+              <li><a href={href(due.concept_id)}>{due.name}</a> — {when(due.due_at)}</li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+      <section class="panel" aria-labelledby="progress-h">
+        <h2 id="progress-h">Progress over time</h2>
+        <p class="muted">Mastery gains and slips by study day ({panels.timezone}).</p>
+        {#if !progress.length}
+          <p class="muted">No mastery gained or lost yet.</p>
+        {:else}
+          <table>
+            <thead><tr><th scope="col">Local date</th><th scope="col">Mastered</th><th scope="col">Mastery lost</th></tr></thead>
+            <tbody>
+              {#each progress as [day, counts]}
+                <tr><th scope="row">{day}</th><td>{counts.mastered}</td><td>{counts.lost}</td></tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      </section>
+    </div>
+  {/if}
   <section aria-labelledby="answers-h" class="panel answers">
     <h2 id="answers-h">
-      Answers <span class="muted num" data-testid="answers-total">{snapshot.answers.total}</span>
+      Evidence <span class="muted num" data-testid="answers-total">{snapshot.answers.total}</span>
     </h2>
+    {#if snapshot.answers.total > snapshot.answers.answers.length}<p class="muted">Showing the latest {snapshot.answers.answers.length} of {snapshot.answers.total} answers.</p>{/if}
     {#if snapshot.answers.answers.length === 0}
       <p class="muted">No answers yet.</p>
     {:else}
       <table data-testid="answers">
         <thead>
           <tr>
-            <th scope="col">When</th><th scope="col">Concept</th><th scope="col">Answer</th><th scope="col">Result</th>
+            <th scope="col">When</th><th scope="col">Concept</th><th scope="col">Question</th><th scope="col">Answer</th><th scope="col">Grader</th><th scope="col">Result</th>
           </tr>
         </thead>
         <tbody>
@@ -189,7 +300,9 @@
             <tr data-testid={`answer-${a.id}`}>
               <td><time datetime={a.answered_at}>{when(a.answered_at)}</time></td>
               <td>{nameOf(a.concept_id)}</td>
+              <td>{prompts.get(a.question_id) ?? a.question_id}</td>
               <td class="verbatim">{a.verbatim}</td>
+              <td>{a.grader}</td>
               <td data-verdict={verdict(a.correct)}>{verdict(a.correct)}</td>
             </tr>
           {/each}

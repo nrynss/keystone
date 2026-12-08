@@ -298,6 +298,7 @@ fn build(state: AppState) -> Router {
         .route("/api/students/{id}/concepts", get(concepts))
         .route("/api/students/{id}/concepts/{cid}", get(concept))
         .route("/api/students/{id}/answers", get(answers))
+        .route("/api/students/{id}/panels", get(panels))
         .route("/api/students/{id}/events", get(events))
         .fallback(page)
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -739,6 +740,148 @@ async fn answers(
     Ok(axum::Json(
         json!({ "student": student, "total": total, "answers": rows }),
     ))
+}
+
+// Read all panels at one timestamp. Pending reviews are projected, never applied here.
+async fn panels(
+    State(st): State<AppState>,
+    viewer: Option<Extension<Viewer>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult {
+    st.check_viewer(viewer.as_ref(), &id)?;
+    let selected = q.get("concept").cloned();
+    let student = id.clone();
+    let body = read(&st, id, move |conn| {
+        let now = crate::time::now_utc();
+        let pending = crate::mastery::list_due_for_review(conn, &now)?;
+        let ids: Vec<String> = pending.iter().map(|d| d.id.clone()).collect();
+        let items = crate::study::next_to_study_projected(conn, &now, 5, &ids)?;
+        let items: Vec<Json> = items
+            .iter()
+            .map(|i| {
+                json!({"concept_id": i.id,
+                    "name": i.name,
+                    "status": i.status.as_str(),
+                    "dependents": i.dependents,
+                    "evidence_count": i.evidence_count,
+                    "last_practiced_at": i.last_practiced_at,
+                    "days_since_last_practice": i.days_since_last_practice,
+                    "rests_on_path": i.rests_on_path,
+                    "explanation": i.explanation})
+            })
+            .collect();
+        let risk = crate::study::at_risk(conn)?;
+        let total_risk = risk.len();
+        let risk: Vec<Json> = risk
+            .iter()
+            .take(20)
+            .map(|c| {
+                json!({"concept_id": c.id,
+                    "name": c.name,
+                    "dependents": c.dependents,
+                    "slipped_prerequisites": c.slipped_prerequisites.iter()
+            .map(|s| json!({"id":s.id,
+                    "name":s.name,
+                    "path":s.path,
+                    "slipped_at":s.slipped_at})).collect::<Vec<_>>()})
+            })
+            .collect();
+        let warnings = crate::study::load_bearing_warnings(conn)?;
+        let total_load_bearing = warnings.len();
+        let warnings: Vec<Json> = warnings
+            .iter()
+            .take(20)
+            .map(|w| {
+                json!({"concept_id":w.id,
+                    "name":w.name,
+                    "status":w.status.as_str(),
+                    "dependents":w.dependents,
+                    "message":w.message})
+            })
+            .collect();
+        let concepts = json::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+        let mut due = Vec::new();
+        let timezone = crate::schema::meta(conn)?.timezone;
+        let mut history = json::rows(&queries::MASTERY_TIMELINE.run(conn, Default::default())?);
+        for change in &mut history {
+            let at = change["at"].as_str().unwrap_or_default();
+            change["day"] = json!(crate::time::local_day(at, &timezone)?);
+        }
+        for c in &concepts {
+            let cid = c["id"].as_str().unwrap_or_default();
+            if c["status"] == "due" {
+                let r = crate::mastery::evaluate_concept(conn, cid, &now)?;
+                due.push(json!({"concept_id":cid,
+                    "name":c["name"],
+                    "dependents":c["dependents"],
+                    "review_interval_days":r.review_interval_days,
+                    "due_at":r.due_at}));
+            }
+        }
+        for d in &pending {
+            due.push(json!({"concept_id":d.id,
+                    "name":d.name,
+                    "dependents":d.dependents,
+                    "review_interval_days":d.review_interval_days,
+                    "due_at":d.due_at}));
+        }
+        due.sort_by(|a, b| {
+            b["dependents"]
+                .as_i64()
+                .cmp(&a["dependents"].as_i64())
+                .then_with(|| a["concept_id"].as_str().cmp(&b["concept_id"].as_str()))
+        });
+        let total_due = due.len();
+        due.truncate(20);
+        let why = if let Some(cid) = selected {
+            match crate::study::why(conn, &cid, &now) {
+                Ok(r) => {
+                    let g = r.gates;
+                    Some(json!({"concept_id":r.id,
+                    "gates":{"distinct_days":{"current":g.distinct_days.current,
+                    "required":g.distinct_days.required,
+                    "met":g.distinct_days.met},
+                    "distinct_questions":{"current":g.distinct_questions.current,
+                    "required":g.distinct_questions.required,
+                    "met":g.distinct_questions.met},
+                    "spread":{"current_secs":g.spread.current_secs,
+                    "required_secs":g.spread.required_secs,
+                    "met":g.spread.met},
+                    "score":{"current":g.score.current,
+                    "required_practising":g.score.required_practising,
+                    "required_mastered":g.score.required_mastered,
+                    "practising_met":g.score.practising_met,
+                    "mastered_met":g.score.mastered_met,
+                    "slips":g.score.slips},
+                    "cooldown":{"in_cooldown":g.cooldown.in_cooldown,
+                    "cooldown_until":g.cooldown.cooldown_until,
+                    "required_hours":g.cooldown.required_hours}},
+                    "blocking_chains":r.blocking_chains}))
+                }
+                Err(crate::Error::UnknownConcept(_)) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let questions = json::rows(&queries::LIST_QUESTIONS.run(conn, Default::default())?);
+        Ok(json!({"student":student,
+                    "at":now,
+                    "study":items,
+                    "risk":risk,
+                    "total_risk":total_risk,
+                    "warnings":warnings,
+                    "total_load_bearing":total_load_bearing,
+                    "due":due,
+                    "total_due":total_due,
+                    "history":history,
+                    "timezone":timezone,
+                    "why":why,
+                    "questions":questions}))
+    })
+    .await?;
+    Ok(axum::Json(body))
 }
 
 struct UntilShutdown<S> {

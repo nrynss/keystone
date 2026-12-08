@@ -79,3 +79,17 @@ export interface AnswersResponse {
 export interface StudentsResponse {
   students: string[];
 }
+
+export interface Panels {
+  timezone: string;
+  study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[] }[];
+  risk: { concept_id: string; name: string; slipped_prerequisites: {name: string; path: string[]}[] }[];
+  total_risk: number;
+  warnings: { concept_id: string; name: string; status: Status; dependents: number; message: string }[];
+  total_load_bearing: number;
+  due: { concept_id: string; name: string; due_at: string | null }[]; total_due: number;
+  questions: { id: string; prompt: string }[];
+  history: { id: string; concept_id: string; name: string; seq: number; from: Status; to: Status; at: string; day: string; score: number; distinct_questions: number; distinct_days: number; spread_met: boolean; cooldown_until: string | null }[];
+  why: null | { gates: { distinct_days: Gate; distinct_questions: Gate; spread: {current_secs: number; required_secs: number; met: boolean}; score: {current: number; required_mastered: number; mastered_met: boolean}; cooldown: {in_cooldown: boolean; cooldown_until: string | null; required_hours: number} }; blocking_chains: string[][] };
+}
+interface Gate { current: number; required: number; met: boolean }

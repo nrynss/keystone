@@ -365,6 +365,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
                 ("rrf_k", Value::Float(60.0)),
                 ("now", s(NOW)),
             ]),
+            "next_to_study_projected" => params([("due", str_list(["k"]))]),
             _ => Params::new(),
         }
     };

@@ -158,6 +158,33 @@ pub fn next_to_study(conn: &mut Connection, now: &str, limit: usize) -> Result<V
         return Ok(Vec::new());
     }
     let res = queries::NEXT_TO_STUDY.run(conn, Default::default())?;
+    study_items(conn, now_ts, limit, res)
+}
+
+/// The same frontier after projecting elapsed reviews to due without writing them.
+pub fn next_to_study_projected(
+    conn: &mut Connection,
+    now: &str,
+    limit: usize,
+    due: &[String],
+) -> Result<Vec<StudyItem>> {
+    if due.is_empty() {
+        return next_to_study(conn, now, limit);
+    }
+    let now_ts = parse_utc_now(now)?;
+    let res = queries::NEXT_TO_STUDY_PROJECTED.run(
+        conn,
+        params([("due", str_list(due.iter().map(String::as_str)))]),
+    )?;
+    study_items(conn, now_ts, limit, res)
+}
+
+fn study_items(
+    conn: &mut Connection,
+    now_ts: Timestamp,
+    limit: usize,
+    res: QueryResult,
+) -> Result<Vec<StudyItem>> {
     let take = res.rows.len().min(limit);
     if take == 0 {
         return Ok(Vec::new());
