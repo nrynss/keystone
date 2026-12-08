@@ -84,6 +84,7 @@ export interface Panels {
   timezone: string;
   study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[] }[];
   risk: { concept_id: string; name: string; slipped_prerequisites: {name: string; path: string[]}[] }[];
+  risk_ids: string[];
   total_risk: number;
   warnings: { concept_id: string; name: string; status: Status; dependents: number; message: string }[];
   total_load_bearing: number;

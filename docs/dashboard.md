@@ -131,6 +131,12 @@ cargo build --release
 
 Dashboard GETs project elapsed reviews as due. The resulting study frontier matches MCP after it
 applies those reviews. The risk and load-bearing lists show up to 20 entries each and report their
-full totals. The progress table groups recorded mastery gains and slips by study day in the store
-timezone. Keystone has no persisted study-session IDs, and MCP `progress` reports current totals.
+full totals. The panels response provides every at-risk concept ID in `risk_ids` for the graph.
+Prerequisites appear to the left, node size reflects transitive dependents, and labels identify
+each rung and at-risk node. The browser test records a wrong answer for Fractions and checks
+that both its direct and transitive dependents become marked without a reload.
+[Screenshot after the simulated slip](media/concept-graph-slip.png)
+
+The progress table groups recorded mastery gains and slips by study day in the store timezone.
+Keystone has no persisted study-session IDs, and MCP `progress` reports current totals.
 The page refreshes on change events and once a minute so newly due reviews appear.

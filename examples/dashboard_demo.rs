@@ -60,14 +60,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })?;
 
+    // Independent graph fixture; the slip uses the normal mastery write path below.
+    manager.with_connection("graph-demo", |conn| {
+        let concept = |id: &str, name: &str, pre: Vec<String>| NewConcept {
+            id: id.into(),
+            name: name.into(),
+            description: format!("About {name}."),
+            prerequisites: pre,
+            materials: vec![],
+        };
+        graph::add_concepts(
+            conn,
+            &[],
+            &[
+                concept("fractions", "Fractions", vec![]),
+                concept("ratios", "Ratios", vec!["fractions".into()]),
+                concept("decimals", "Decimals", vec!["fractions".into()]),
+                concept("rates", "Rates", vec!["ratios".into()]),
+            ],
+            NOW,
+        )?;
+        grade::create_question(
+            conn,
+            &NewQuestion {
+                id: "graph-q".into(),
+                concept_id: "fractions".into(),
+                prompt: "What is 1/2 as a decimal?".into(),
+                choices: vec![],
+                key: Key::ShortExact {
+                    accepted: vec!["0.5".into()],
+                    case_sensitive: false,
+                },
+            },
+            NOW,
+        )?;
+        conn.query("MATCH (c:Concept) SET c.status = 'mastered'")?;
+        Ok(())
+    })?;
+
     let feed = ChangeFeed::new();
     let writer = {
         let (manager, feed) = (manager.clone(), feed.clone());
         std::thread::spawn(move || {
             let mut n = 0;
             for line in std::io::stdin().lock().lines() {
-                if line.is_err() {
-                    break;
+                let Ok(line) = line else { break };
+                if line == "slip" {
+                    let result = manager.with_connection("graph-demo", |conn| {
+                        keystone::mastery::submit_and_evaluate(
+                            conn,
+                            "graph-q",
+                            "slip-answer",
+                            "0.4",
+                            "2026-12-09T10:00:00Z",
+                            "slip-change",
+                        )?;
+                        Ok(())
+                    });
+                    match result {
+                        Ok(()) => feed.publish("graph-demo", ChangeKind::Answer),
+                        Err(e) => eprintln!("slip failed: {e}"),
+                    }
+                    continue;
                 }
                 n += 1;
                 // Odd answers are wrong, even ones right ("0.5").

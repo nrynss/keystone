@@ -4,6 +4,7 @@
   import { attach, reactive } from "@nrynss/chaaya/svelte";
   import { createLive, type Snapshot } from "./live";
   import { countByStatus, statusLabel, verdict, when } from "./format";
+  import ConceptGraph from "./ConceptGraph.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import { STATUSES } from "./types";
 
@@ -106,6 +107,11 @@
         <span class="l">{statusLabel(status)}</span>
       </div>
     {/each}
+  </section>
+
+  <section class="panel graph-panel" aria-labelledby="graph-h">
+    <h2 id="graph-h">Concept graph</h2>
+    <ConceptGraph concepts={snapshot.concepts.concepts} edges={snapshot.concepts.edges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
   </section>
 
   <div class="grid">
@@ -379,6 +385,7 @@
     padding: 1rem 1.1rem;
     min-width: 0;
   }
+  .graph-panel { margin-bottom: 1rem; }
   .panel h2 {
     font-size: 1.05rem;
     margin-bottom: 0.7rem;
