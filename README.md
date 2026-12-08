@@ -1,25 +1,102 @@
 # Keystone
 
-A study guide where mastery has to be earned. The student studies in the AI chat they already use, over MCP; Keystone keeps the study record in a Relate graph, decides what is really mastered, and shows it on a dashboard that reads the store directly.
+Keystone is an AI-chat study guide that uses a Relate graph to track what a student has mastered and what they should study next.
 
-Work is tracked on the project board: one milestone per phase, one issue per task.
+## Use case
 
-The read-only dashboard (`keystone serve`, `web/`) is described in `docs/dashboard.md`.
+A student studies a chapter with their AI chat client over MCP. The client uses Keystone's tools
+to turn the material into concepts and questions, record answers, and suggest what to study next.
+Keystone grades multiple-choice, numeric, and short exact answers. The chat model grades free-text
+answers, and Keystone records those separately from mastery evidence. When a student slips on a
+prerequisite, Keystone can show which concepts depend on it and explain what to review.
 
-The MCP server (`keystone serve --stdio --student ID` for one student on stdin/stdout, or `keystone serve --http` for every student over streamable HTTP at `http://127.0.0.1:7878/students/{student}/mcp`, `src/mcp/`, `src/serve.rs`), its study tools and error codes are described in `docs/mcp.md`.
+Keystone is being built for the Relate by Neo4j Hackathon. [Organisers’ README template](https://relate.devpost.com/#requirements)
 
-Hosted mode (`keystone serve --http --public-host keystone.nryn.dev`, off by default) puts the same server on the internet: students sign in with GitHub through OAuth (Keystone is the MCP authorization server), MCP is at `https://keystone.nryn.dev/mcp` for claude.ai custom connectors, and each student sees only their own store. Sign-up is open unless an allowlist (`--allow-github-id`, `--allow-github-login`) is set. Setup, configuration, abuse limits and the threat model are in `docs/mcp.md` (*Hosted: public mode*) and `docs/graph-model.md`.
+## How it uses Relate
+
+Keystone embeds Relate 1.6 in Rust and uses **single-file mode**. Each student has an independent
+`.rl` guide that can be moved or inspected with the Relate CLI. The graph connects study material
+to concepts, prerequisite concepts to each other, questions to the concepts they test, and answers
+to the mastery changes they support.
+
+Named Cypher queries read and update the graph. Transactions commit grading and its mastery
+updates together. Recall uses Relate full-text search, adds vector search when embeddings
+are enabled, and follows prerequisite links to explain results. [Graph model and query details](docs/graph-model.md)
+
+## Setup and run
+
+Use a current Rust toolchain with a native linker, Node.js 24 or later, and npm. The walkthrough
+was verified with Rust 1.99.1 and Node.js 26.14.0. From the repository root, build the web assets
+first so the Rust binary embeds the dashboard. The example serves a writable copy of the sample
+from a new temporary directory.
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+cargo build --locked -j 2 --bin keystone
+demo_data=$(mktemp -d)
+cp samples/algebra.rl "$demo_data/demo.rl"
+target/debug/keystone serve --http --data "$demo_data" --embedder none
+```
+
+Open the demo student. The guide has 13 concepts and 276 recorded answers. Select **Decimals**
+to see **Fractions** among its prerequisites. The same dashboard shows study recommendations,
+mastery history, and the evidence log. Stop the local server with Ctrl-C. [Open the demo dashboard](http://127.0.0.1:7878/students/demo)
+
+The sample walkthrough runs on loopback with local data and needs no AI account or API key.
+To study in chat, connect an MCP-capable client to `http://127.0.0.1:7878/students/demo/mcp`.
+Configure the AI provider, model, and any credentials in that client. [MCP setup](docs/mcp.md)
+
+## Where the data lives
+
+The persistent sample is [`samples/algebra.rl`](samples/algebra.rl). It contains 56 days of
+synthetic algebra study and its answer keys. The walkthrough opens the copy at
+`$demo_data/demo.rl`. During normal use, Keystone stores one `<student-id>.rl` under
+`--data`, which defaults to `data/`.
+
+| Mode or file location | Answer-key access |
+| --- | --- |
+| Committed sample or a guide shared with someone | Anyone who can open the raw file can read its keys. |
+| Local MCP on a student's machine | The student and tools with local file access can read keys directly. MCP returns a key after the corresponding answer is recorded. |
+| Local multi-student `--http` | The loopback server has no sign-in. A local MCP client can choose any student ID and receives keys after answers are recorded. The server's study files also hold raw keys. |
+| Hosted public mode | A signed-in student can use MCP with their own guide and receives keys after answers are recorded. The operator and readers of the server's study files or backups can read the raw keys. |
+| Dashboard | The dashboard serves study data and answer history. Key access is through the raw file or MCP after an answer, as described above. |
+
+Hosted mode stores authentication data separately in `<data>/.auth/auth.rl` by default.
+[Key access by mode](docs/graph-model.md#who-can-read-the-answer-keys) · [Hosted MCP setup](docs/mcp.md#hosted-public-mode)
+
+To share the sample without its stored keys, export a copy. The copy keeps the study history,
+including verbatim answers, and Keystone disables grading for it.
+
+```sh
+export_dir=$(mktemp -d)
+target/debug/keystone export --without-keys samples/algebra.rl "$export_dir/algebra-without-keys.rl"
+```
+
+## Capabilities and disclosures
+
+- **Open-source libraries.** Relate provides embedded graph storage and queries. The server uses
+  rmcp for MCP, Tokio for async I/O, and Axum for HTTP. The frontend uses SvelteKit and Chaaya.
+  [Rust dependencies](Cargo.toml) · [Frontend dependencies](web/package.json) · [Apache-2.0 license](LICENSE)
+- **Optional services and models.** FastEmbed and ONNX Runtime run the local
+  `BAAI/bge-small-en-v1.5` embedding model, downloaded from Hugging Face when enabled. Hosted
+  sign-in uses a GitHub OAuth app configured by the operator. [Embedding setup](docs/mcp.md#embeddings) · [Hosted configuration](docs/mcp.md#hosted-public-mode)
+- **Significant AI use.** Codex assisted with implementation, review, and tests for the Relate
+  upgrade, synthetic sample, keyless export, dashboard panels, benchmark, and documentation.
+  Claude Code assisted with the reproduction of the upstream optional-walk performance issue.
+  [Relate issue #1424](https://github.com/relatedb/relate/issues/1424)
+
+Work is tracked on the [Keystone project board](https://github.com/users/nrynss/projects/1).
 
 ## Sample guide
 
-[`samples/algebra.rl`](samples/algebra.rl) is a synthetic 56-day algebra study history
-generated with `keystone simulate`. To inspect it directly, install Relate 1.6 and run these
-commands from the repository root.
+Run these queries from the repository root with the Relate 1.6 CLI to inspect the committed sample.
+[Relate installation](https://relatedb.ai/docs/get-started/install/)
 
 ```sh
-relate query --database samples/algebra.rl "MATCH (c:Concept) RETURN c.status AS status, count(*) AS concepts ORDER BY status"
-relate query --database samples/algebra.rl "MATCH (c:Concept) RETURN count(*) AS concepts"
-relate query --database samples/algebra.rl "MATCH (a:Answer) RETURN a.grader AS grader, count(*) AS answers ORDER BY grader"
+relate query --read-only --database samples/algebra.rl "MATCH (c:Concept) RETURN c.status AS status, count(*) AS concepts ORDER BY status"
+relate query --read-only --database samples/algebra.rl "MATCH (c:Concept) RETURN count(*) AS concepts"
+relate query --read-only --database samples/algebra.rl "MATCH (a:Answer) RETURN a.grader AS grader, count(*) AS answers ORDER BY grader"
 ```
 
 The first query returns six status rows: `due` 1, `mastered` 7, `not_started` 1,
@@ -30,7 +107,8 @@ responses. Mastery calculations use only Keystone-graded answers.
 To regenerate the guide, run this command.
 
 ```sh
-keystone simulate --out /tmp/algebra.rl --seed 27 --days 56 --timezone UTC
+sample_dir=$(mktemp -d)
+target/debug/keystone simulate --out "$sample_dir/algebra.rl" --seed 27 --days 56 --timezone UTC
 ```
 
 The simulation starts at a fixed date. The store's `Meta.created_at` records the generation
