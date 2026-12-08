@@ -470,6 +470,15 @@ fn no_embedder_and_the_hash_embedder_both_work() {
 }
 
 #[test]
+fn keyword_recall_handles_fulltext_syntax_as_plain_words() {
+    let (_dir, _db, mut conn) = store();
+    for text in ["\"rates\"", "rates*", "name:rates", "(rates)"] {
+        let result = run(&mut conn, None, text, 10, 0);
+        assert!(ids(&result).contains(&"rates"), "{text:?}: {result:?}");
+    }
+}
+
+#[test]
 fn a_concept_with_no_vector_is_found_by_keyword() {
     let (_dir, _db, mut conn) = store();
     // Added without an embedder (graph::add_concepts alone): no vector yet.

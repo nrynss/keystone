@@ -408,7 +408,7 @@ and check that it reports a count corrupted on purpose.
 count, so recomputing just those looks cheaper, but counting them still needs every concept above
 them, and the prerequisite and dependents walks to find both sets cost one query per layer. A
 one-off experiment compared the two (affected only: prerequisite walk from the edge's target,
-dependents walk from that set, the same count and write; release build, one run on a machine
+dependents walk from that set, the same count and write; Relate 1.5.0 release build, one run on a machine
 shared with another build, so ±30%). Per change, including the edge write, for three edges (near
 the top, middle and bottom of the store):
 
@@ -436,20 +436,18 @@ never used (it enumerates paths: 10 s on the 4 × 9 diamond).
 
 | Store | 1-id frontier | 100-id frontier | 100-deep walk |
 |---|---|---|---|
-| chain, 10,000 concepts | 19.1 ms → 0.28 ms | 21.1 ms → 1.8 ms | 2.5 s → 12.8 ms |
-| random, 10,000 concepts | 1.3 ms → 0.14 ms | 1.3 ms → 2.6 ms | |
-| random, 2,000 concepts | 0.36 ms → 0.14 ms | 1.1 ms → 1.8 ms | |
-| random, 200 concepts | 0.14 ms → 0.18 ms | 1.1 ms → 1.9 ms | |
+| chain, 10,000 concepts | 14.4 ms → 0.148 ms | 12.7 ms → 1.0 ms | 1.2 s → 14.1 ms |
+| random, 10,000 concepts | 0.891 ms → 0.138 ms | 0.987 ms → 1.5 ms | |
+| random, 2,000 concepts | 0.226 ms → 0.099 ms | 0.890 ms → 1.2 ms | |
+| random, 200 concepts | 0.107 ms → 0.089 ms | 0.900 ms → 1.2 ms | |
 
-The old form's cost depended on which end the planner expanded from (from the prerequisite side
-on the chain, 19 ms per layer; from the concept side on the random graph, a 1.3 ms scan), but was
-always proportional to the store. The seek costs about 20–25 µs per frontier id whatever the store
-size, so it is slower only for frontiers of more than about 50 ids in a store of thousands, which
-a study guide's walks don't reach. Kept: the seek.
+These are Relate 1.6.0 release-build measurements; the old benchmark query now returns `via`
+so it can be used by the current walk. The old form scans edges, while the seek cost grows with
+the frontier; the seek remains faster for the small frontiers typical of a guide.
 
-The bench also prints the recompute cost per change on those stores (random 200: 3–5 ms; 2,000:
-25–30 ms; 10,000: 0.17–0.19 s) and a recompute that writes every count (10,000 concepts: 0.5–0.8
-s), the worst case, which only a bulk load reaches.
+The same run measured whole-store recomputation per change at 2.4–2.9 ms for random 200,
+18.4–19.4 ms for 2,000, and 107–117 ms for 10,000 concepts. Recomputing and writing every
+count at 10,000 concepts took 554 ms for the random graph and 546 ms for the chain.
 
 ## Embeddings and search
 
@@ -691,15 +689,15 @@ set; the test looks where fastembed will).
   `limit`-th largest lower bound is dropped first. This is exact: it never drops a result.
 
 Measured on a release build (`recall_timing_at_2000_concepts`, `tests/recall.rs`, `#[ignore]`d),
-2,000 concepts with 6 prerequisites each (11,979 `REQUIRES` edges), a tenth of them mastered or
+Relate 1.6.0, 2,000 concepts with 6 prerequisites each (11,979 `REQUIRES` edges), a tenth of them mastered or
 slipped, on a 12-thread desktop, 7 runs each after a warm-up:
 
 | Search | Results (hits) | Median | Min | Max |
 |---|---|---|---|---|
-| limit 10, depth 2, hash vectors | 10 (8) | 34.4 ms | 32.9 ms | 37.2 ms |
-| limit 10, depth 2, keyword only | 10 (8) | 84.8 ms | 58.4 ms | 122.6 ms |
-| limit 50, depth 4, hash vectors | 50 (47) | 189.7 ms | 176.1 ms | 210.1 ms |
-| limit 50, depth 4, keyword only | 50 (42) | 227.7 ms | 210.3 ms | 258.1 ms |
+| limit 10, depth 2, hash vectors | 10 (8) | 24.1 ms | 23.6 ms | 25.3 ms |
+| limit 10, depth 2, keyword only | 10 (8) | 26.2 ms | 25.5 ms | 26.6 ms |
+| limit 50, depth 4, hash vectors | 50 (47) | 113.0 ms | 112.1 ms | 115.3 ms |
+| limit 50, depth 4, keyword only | 50 (42) | 140.1 ms | 138.2 ms | 147.7 ms |
 
 Fine for a tool call; a guide of tens of thousands of concepts would want a set-valued `visited`
 or a per-layer frontier cap.
@@ -717,28 +715,39 @@ that fails on the search text (`VectorHalf::Failed`) fall back the same way; the
 which in its `note`. A concept with no vector yet, or a stale one (renamed since it was embedded),
 is still found by its words through the keyword half.
 
-### What Relate 1.5.0 lacks (for a Relate report)
+### Relate 1.6.0 upgrade checks
+
+A student store created with Relate 1.5.0 reopened under 1.6.0 through `schema::open`: its
+schema version 5, embedded concept vector, `Answer`, and `MasteryChange` remained readable.
+A 1.5.0-created `auth.rl` with an account and session also opened through `AuthStore::open`;
+the session resolved to the expected account. Both fixtures opened without a format migration.
+The full-text changes were checked with the T5.3 tests and direct recall searches containing quotes,
+`*`, `:`, and parentheses; the input is reduced to content words before full-text search.
+
+The [Relate #1424](https://github.com/relatedb/relate/issues/1424) reproduction was rerun on
+1.6.0 in a native release build. Each student has the same 30-concept tree and an index on `Concept(student)`;
+the six upstream queries were warmed up, then timed over 50 runs (mean milliseconds). Fixture
+creation used collected node references to build the same tree more quickly.
+
+| Students | Nodes | Unbounded OPTIONAL | Bounded OPTIONAL | Plain unbounded MATCH |
+|---|---:|---:|---:|---:|
+| 50 | 1,500 | 0.72 ms | 0.76 ms | 0.77 ms |
+| 800 | 24,000 | 0.48 ms | 0.48 ms | 0.45 ms |
+| 3,200 | 96,000 | 0.51 ms | 0.47 ms | 0.50 ms |
+
+The all-nodes unbounded OPTIONAL form is flat here. The single-start unbounded OPTIONAL form
+measured 0.25, 0.56, and 1.60 ms respectively; the plain single-start variants also took about
+1.5 ms at 96,000 nodes. Keystone retains its `*1..12` walk bounds.
+
+### What Relate 1.6.0 lacks (for a Relate report)
 
 The query is one statement, so nothing here blocked it; these are the workarounds it carries.
 
-1. **Vector plus full-text in one `SEARCH` is behind a preview gate.** `COMBINE (...) USING WRRF`
-   parses, but without `RELATE_PREVIEW=hybrid-search` (an environment variable, process-wide; the
-   preview registry calls it "reserved; lands later") it is refused:
-
-   ```cypher
-   MATCH (c:Concept)
-   SEARCH c IN (COMBINE (
-       VECTOR INDEX concept_embedding FOR vector($embedding, $dim, FLOAT32) LIMIT 10,
-       FULLTEXT INDEX concept_text FOR $text LIMIT 10) USING WRRF) SCORE AS s
-   RETURN c.id, s
-   ```
-
-   `semantic error: SemanticError: preview feature 'hybrid-search' is not enabled: set
-   RELATE_PREVIEW=hybrid-search`. With the variable set it runs, but `SCORE AS` is then only the
-   fused score: there is no way to read each source's own score (the cosine, the BM25) or to put
-   a floor on one source's score, and a fused rank is relative (the best of ten poor matches
-   still ranks first), while recall needs each half's absolute signal. Workaround: two
-   searching `CALL` subqueries in one statement, fused in Cypher.
+1. **Vector plus full-text in one `SEARCH` is unsupported.** `COMBINE (...) USING WRRF`
+   parses, but 1.6.0 returns ``SemanticError: the `COMBINE` search source is not supported``.
+   The old `RELATE_PREVIEW=hybrid-search` gate is no longer recognised; setting it causes an
+   invalid-preview error. Per-source scores are therefore unavailable through this form.
+   Recall retains two searching `CALL` subqueries in one statement, fused in Cypher.
 2. **A variable-length bound cannot be a parameter.**
    `MATCH (c:Concept {id: 'rates'})-[:REQUIRES*1..$depth]->(p) RETURN p.id` fails with
    `syntax error: InvalidParameterUse: a parameter may not be used as a relationship predicate

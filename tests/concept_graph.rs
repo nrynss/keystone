@@ -794,8 +794,8 @@ const T1_1_PREREQUISITE_LAYER: queries::Query = queries::Query {
     name: "prerequisite_layer_t1_1",
     text: "MATCH (c:Concept)-[:REQUIRES]->(p:Concept)\n\
            WHERE c.id IN $frontier\n\
-           RETURN DISTINCT p.id AS id, p.name AS name, p.status AS status\n\
-           ORDER BY id",
+           RETURN DISTINCT p.id AS id, p.name AS name, p.status AS status, c.id AS via\n\
+           ORDER BY id, via",
 };
 
 fn map(pairs: [(&str, Value); 2]) -> Value {
