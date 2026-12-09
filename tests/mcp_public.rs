@@ -3324,21 +3324,27 @@ async fn the_dashboard_signs_in_by_email() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_expired_reused_and_sixth_codes_are_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (p, r) = start_email(dir.path(), |c| c.lifetimes.email_code = 120).await;
+    let (p, r) = start_email(dir.path(), |c| {
+        c.lifetimes.email_code = 120;
+        c.limits.email_sends_per_flow = 20;
+        c.limits.email_sends_per_address = Rate::new(100, Duration::from_millis(1));
+    })
+    .await;
     let login = format!("{}/auth/login", p.base);
     let other = |code: &str| {
         let n: u32 = code.parse().unwrap();
         format!("{:06}", (n + 1) % 1_000_000)
     };
+    let wrong = auth::email::WRONG_CODE;
 
-    // Wrong, then right: a wrong code costs an attempt and says how many are left.
+    // Wrong, then right: a wrong code is refused (and costs an attempt); spaces are ignored.
     let b = Browser::new(&p);
     let before = r.count();
     let (csrf, _) = ask_code(&p, &b, &login, "cat@uni.example").await;
     let code = r.code_for("cat@uni.example", before).await;
     let res = enter_code(&p, &b, &csrf, &other(&code)).await;
     assert_eq!(res.status(), 400);
-    assert!(res.text().await.unwrap().contains("4 attempts left"));
+    assert!(res.text().await.unwrap().contains(wrong));
     let res = enter_code(&p, &b, &csrf, "12a456").await;
     assert_eq!(res.status(), 400, "not six digits");
     let res = enter_code(&p, &b, &csrf, &format!("{} {}", &code[..3], &code[3..])).await;
@@ -3349,32 +3355,50 @@ async fn wrong_expired_reused_and_sixth_codes_are_refused() {
     let res = enter_code(&p, &b, &csrf, &code).await;
     assert_eq!(res.status(), 400);
     assert!(!b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
-    // ... and in a new flow for the same address, the old code is refused too.
+
+    // Single use, raced: the right code sent twice at once signs in exactly once.
+    let b = Browser::new(&p);
     let before = r.count();
     let (csrf, _) = ask_code(&p, &b, &login, "cat@uni.example").await;
-    let fresh = r.code_for("cat@uni.example", before).await;
-    if fresh != code {
-        let res = enter_code(&p, &b, &csrf, &code).await;
-        assert_eq!(res.status(), 400, "a used code is gone");
-    }
-    // A new code replaces the old one.
+    let code = r.code_for("cat@uni.example", before).await;
+    let (x, y) = tokio::join!(
+        enter_code(&p, &b, &csrf, &code),
+        enter_code(&p, &b, &csrf, &code)
+    );
+    let found = [x.status(), y.status()]
+        .iter()
+        .filter(|s| **s == StatusCode::FOUND)
+        .count();
+    assert_eq!(found, 1, "{} {}", x.status(), y.status());
+
+    // A new code replaces the flow's old one: ask again in the same flow until the new code
+    // differs, then the old one is refused and the new one works.
+    let b = Browser::new(&p);
     let before = r.count();
-    let res = b
-        .post_form(
-            &format!("{}/auth/email", p.base),
-            &[("csrf", &csrf), ("email", "cat@uni.example")],
-            Some(&p.base),
-        )
-        .await;
-    assert_eq!(res.status(), 200);
-    let newest = r.code_for("cat@uni.example", before).await;
-    if newest != fresh {
-        assert_eq!(
-            enter_code(&p, &b, &csrf, &fresh).await.status(),
-            400,
-            "replaced"
-        );
+    let (csrf, _) = ask_code(&p, &b, &login, "cat@uni.example").await;
+    let old = r.code_for("cat@uni.example", before).await;
+    let mut newest = old.clone();
+    for _ in 0..10 {
+        let before = r.count();
+        let res = b
+            .post_form(
+                &format!("{}/auth/email", p.base),
+                &[("csrf", &csrf), ("email", "cat@uni.example")],
+                Some(&p.base),
+            )
+            .await;
+        assert_eq!(res.status(), 200);
+        newest = r.code_for("cat@uni.example", before).await;
+        if newest != old {
+            break;
+        }
     }
+    assert_ne!(newest, old, "ten new codes all equal to the old one");
+    assert_eq!(
+        enter_code(&p, &b, &csrf, &old).await.status(),
+        400,
+        "replaced"
+    );
     let res = enter_code(&p, &b, &csrf, &newest).await;
     assert_eq!(res.status(), StatusCode::FOUND);
     assert_ne!(b.jar.lock().unwrap()[auth::SESSION_COOKIE], session);
@@ -3387,29 +3411,18 @@ async fn wrong_expired_reused_and_sixth_codes_are_refused() {
     p.advance(121);
     let res = enter_code(&p, &b, &csrf, &code).await;
     assert_eq!(res.status(), 400);
-    assert!(res.text().await.unwrap().contains("expired"));
+    assert!(res.text().await.unwrap().contains(wrong));
 
     // The sixth attempt: five wrong codes burn it, and then even the right one is refused.
     let b = Browser::new(&p);
     let before = r.count();
     let (csrf, _) = ask_code(&p, &b, &login, "eve@uni.example").await;
     let code = r.code_for("eve@uni.example", before).await;
-    for left in [4, 3, 2, 1] {
+    for _ in 0..5 {
         let res = enter_code(&p, &b, &csrf, &other(&code)).await;
         assert_eq!(res.status(), 400);
-        let text = res.text().await.unwrap();
-        let want = if left == 1 {
-            "1 attempt left".to_string()
-        } else {
-            format!("{left} attempts left")
-        };
-        assert!(text.contains(&want), "{text}");
+        assert!(res.text().await.unwrap().contains(wrong));
     }
-    let res = enter_code(&p, &b, &csrf, &other(&code)).await;
-    assert!(
-        res.text().await.unwrap().contains("used up"),
-        "the fifth wrong guess burns it"
-    );
     let res = enter_code(&p, &b, &csrf, &code).await;
     assert_eq!(res.status(), 400, "the sixth attempt, with the right code");
     assert!(!b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
@@ -3486,6 +3499,25 @@ async fn email_send_limits_hold_per_address_per_ip_and_per_day() {
     assert_eq!(send("10.3.0.3", "h2@uni.example").await.0, 200);
     r.settles_at(7).await;
     p.server.shutdown().await.unwrap();
+}
+
+/// A response's status, headers (but the date, length and cookies) and body with the CSRF
+/// token and the address blanked: what may not differ between two addresses.
+async fn snapshot(
+    res: reqwest::Response,
+    csrf: &str,
+    address: &str,
+) -> (StatusCode, Vec<(String, String)>, String) {
+    let status = res.status();
+    let mut headers: Vec<(String, String)> = res
+        .headers()
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "date" | "content-length" | "set-cookie"))
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+        .collect();
+    headers.sort();
+    let body = res.text().await.unwrap();
+    (status, headers, blank(&body, csrf, address))
 }
 
 /// The parts of the code page that depend on the request, blanked: the CSRF token and the
@@ -3589,6 +3621,32 @@ async fn the_allowlist_admits_email_addresses_and_domains() {
         r.sent_to("carol@school.edu") + r.sent_to("dan@sub.uni.example"),
         0
     );
+    // Wrong codes: the full verify response is the same for an allowed address (eve, who got
+    // a code) and one that is not (carol, who got none), after one wrong code, after the fifth
+    // (which burns the code) and after the sixth.
+    let (be, bc) = (Browser::new(&p), Browser::new(&p));
+    let before = r.count();
+    let (csrf_e, _) = ask_code(&p, &be, &login, "eve@uni.example").await;
+    let real = r.code_for("eve@uni.example", before).await;
+    let guess = format!("{:06}", (real.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let (csrf_c, _) = ask_code(&p, &bc, &login, "carol@school.edu").await;
+    for attempt in 1..=6 {
+        let e = snapshot(
+            enter_code(&p, &be, &csrf_e, &guess).await,
+            &csrf_e,
+            "eve@uni.example",
+        )
+        .await;
+        let c = snapshot(
+            enter_code(&p, &bc, &csrf_c, &guess).await,
+            &csrf_c,
+            "carol@school.edu",
+        )
+        .await;
+        assert_eq!(e.0, StatusCode::BAD_REQUEST, "attempt {attempt}");
+        assert_eq!(e, c, "attempt {attempt}");
+    }
+    r.settles_at(4).await;
     // GitHub through the choice page: id 100 is listed, id 200 is not.
     for (id, status) in [(100, StatusCode::FOUND), (200, StatusCode::FORBIDDEN)] {
         let b = Browser::new(&p);
@@ -3685,52 +3743,176 @@ fn the_email_code_store_is_single_use_and_bounded() {
     use auth::store::EmailCheck;
     let dir = tempfile::tempdir().unwrap();
     let store = AuthStore::open(dir.path().join("auth.rl"), 1000).unwrap();
+    let check = |flow: &str, account: &str, h: &str, now: i64| {
+        store.check_email_code(flow, account, h, 5, now).unwrap()
+    };
+    assert_eq!(check("f1", "em-a", "h1", 1000), EmailCheck::NoCode);
+    store
+        .put_email_code("f1", "em-a", "h1", 1600, 1000)
+        .unwrap();
+    assert_eq!(check("f1", "em-a", "h1", 1001), EmailCheck::Ok);
     assert_eq!(
-        store.check_email_code("em-a", "h1", 5, 1000).unwrap(),
-        EmailCheck::NoCode
-    );
-    store.put_email_code("em-a", "h1", 1600, 1000).unwrap();
-    assert!(store.has_email_code("em-a").unwrap());
-    assert_eq!(
-        store.check_email_code("em-a", "h1", 5, 1001).unwrap(),
-        EmailCheck::Ok
-    );
-    assert_eq!(
-        store.check_email_code("em-a", "h1", 5, 1002).unwrap(),
+        check("f1", "em-a", "h1", 1002),
         EmailCheck::NoCode,
         "reused"
     );
-    store.put_email_code("em-a", "h2", 1600, 1000).unwrap();
-    store.put_email_code("em-a", "h3", 1600, 1000).unwrap();
+    // Two flows for one account: each has its own code, and neither can replace or burn the
+    // other's.
+    store
+        .put_email_code("f1", "em-a", "h1", 1600, 1000)
+        .unwrap();
+    store
+        .put_email_code("f2", "em-a", "h2", 1600, 1000)
+        .unwrap();
     assert_eq!(
-        store.check_email_code("em-a", "h2", 5, 1001).unwrap(),
+        check("f2", "em-a", "h1", 1001),
+        EmailCheck::Wrong { left: 4 },
+        "f1's code does not work in f2"
+    );
+    for left in [3, 2, 1] {
+        assert_eq!(check("f2", "em-a", "x", 1001), EmailCheck::Wrong { left });
+    }
+    assert_eq!(check("f2", "em-a", "x", 1001), EmailCheck::Burned);
+    assert_eq!(check("f2", "em-a", "h2", 1001), EmailCheck::NoCode, "sixth");
+    assert_eq!(
+        check("f1", "em-a", "h1", 1001),
+        EmailCheck::Ok,
+        "f1 untouched"
+    );
+    // A new code replaces the flow's old one; the right hash for another account is refused.
+    store
+        .put_email_code("f3", "em-a", "h2", 1600, 1000)
+        .unwrap();
+    store
+        .put_email_code("f3", "em-a", "h3", 1600, 1000)
+        .unwrap();
+    assert_eq!(
+        check("f3", "em-a", "h2", 1001),
         EmailCheck::Wrong { left: 4 },
         "replaced"
     );
-    for left in [3, 2, 1] {
-        assert_eq!(
-            store.check_email_code("em-a", "x", 5, 1001).unwrap(),
-            EmailCheck::Wrong { left }
-        );
-    }
     assert_eq!(
-        store.check_email_code("em-a", "x", 5, 1001).unwrap(),
-        EmailCheck::Burned
+        check("f3", "em-b", "h3", 1001),
+        EmailCheck::Wrong { left: 3 }
     );
-    assert_eq!(
-        store.check_email_code("em-a", "h3", 5, 1001).unwrap(),
-        EmailCheck::NoCode,
-        "sixth"
-    );
-    store.put_email_code("em-b", "h", 1600, 1000).unwrap();
-    assert_eq!(
-        store.check_email_code("em-b", "h", 5, 1600).unwrap(),
-        EmailCheck::Expired
-    );
-    store.put_email_code("em-c", "h", 1600, 1000).unwrap();
+    assert_eq!(check("f3", "em-a", "h3", 1001), EmailCheck::Ok);
+    store.put_email_code("f4", "em-b", "h", 1600, 1000).unwrap();
+    assert_eq!(check("f4", "em-b", "h", 1600), EmailCheck::Expired);
+    store.put_email_code("f5", "em-c", "h", 1600, 1000).unwrap();
     assert_eq!(store.cleanup(1601, 3600).unwrap().email_codes, 1);
     store
         .upsert_email_account("em-c", "c@uni.example", 1000)
         .unwrap();
     store.checkpoint().unwrap();
+}
+
+/// Review round 1: pending codes belong to their flow. Two flows for one address (a student
+/// and someone typing their address): neither replaces, guesses at or burns the other's code,
+/// and each verifies only its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_flow_cannot_replace_or_burn_another_flows_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |_| {}).await;
+    let login = format!("{}/auth/login", p.base);
+    let (student, other) = (Browser::at(&p, "10.9.0.1"), Browser::at(&p, "10.9.0.2"));
+    let before = r.count();
+    let (csrf_s, _) = ask_code(&p, &student, &login, "kim@uni.example").await;
+    let mine = r.code_for("kim@uni.example", before).await;
+    // The other flow asks for the same address: a code of its own, sent to the same inbox.
+    let before = r.count();
+    let (csrf_o, _) = ask_code(&p, &other, &login, "kim@uni.example").await;
+    let theirs = r.code_for("kim@uni.example", before).await;
+    // The student's code does not work in the other flow (and costs that flow an attempt) ...
+    assert_eq!(enter_code(&p, &other, &csrf_o, &mine).await.status(), 400);
+    // ... and five wrong guesses there burn only that flow's code.
+    let wrong = |c: &str| format!("{:06}", (c.parse::<u32>().unwrap() + 7) % 1_000_000);
+    let mut guess = wrong(&theirs);
+    if guess == mine {
+        guess = wrong(&guess);
+    }
+    for _ in 0..4 {
+        assert_eq!(enter_code(&p, &other, &csrf_o, &guess).await.status(), 400);
+    }
+    assert_eq!(
+        enter_code(&p, &other, &csrf_o, &theirs).await.status(),
+        400,
+        "the other flow's code is burned"
+    );
+    // The other flow's code does not work in the student's flow either; the student's own code
+    // still does, after everything the other flow did.
+    // (Two independent 6-digit codes are equal one time in a million.)
+    assert_ne!(theirs, mine);
+    assert_eq!(
+        enter_code(&p, &student, &csrf_s, &theirs).await.status(),
+        400
+    );
+    let res = enter_code(&p, &student, &csrf_s, &mine).await;
+    assert_eq!(location(&res), format!("{}/", p.base));
+    let me: Json = student
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["student"], em("kim@uni.example"));
+    p.server.shutdown().await.unwrap();
+}
+
+/// Review round 1: case variants of an address are one student with one send budget; a flow
+/// asks for at most a few codes.
+#[tokio::test(flavor = "multi_thread")]
+async fn case_variants_are_one_account_with_one_send_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| {
+        c.limits.email_sends_per_address = Rate::new(2, Duration::from_secs(3600));
+    })
+    .await;
+    let login = format!("{}/auth/login", p.base);
+    assert_eq!(em("Lee@Uni.example"), em("lee@uni.example"));
+    assert_eq!(em("LEE@UNI.EXAMPLE"), em("lee@uni.example"));
+    assert_ne!(
+        em("lee+maths@uni.example"),
+        em("lee@uni.example"),
+        "+tags are kept"
+    );
+    // Two variants sign in as one student; the email goes to the address as typed.
+    let mut students = Vec::new();
+    for (i, typed) in ["Lee@Uni.example", "lEE@uni.EXAMPLE"].iter().enumerate() {
+        let b = Browser::at(&p, &format!("10.8.0.{i}"));
+        let res = email_leg(&p, &r, &b, &login, typed).await;
+        assert_eq!(res.status(), StatusCode::FOUND, "{typed}");
+        let me: Json = b
+            .get(&format!("{}/auth/me", p.base))
+            .await
+            .json()
+            .await
+            .unwrap();
+        students.push(me["student"].as_str().unwrap().to_string());
+    }
+    assert_eq!(students, [em("lee@uni.example"), em("lee@uni.example")]);
+    assert_eq!(
+        r.sent_to("Lee@uni.example") + r.sent_to("lEE@uni.example"),
+        2
+    );
+    // The budget is shared: a third variant gets the usual page and no email.
+    let (_, res) = ask_code(&p, &Browser::at(&p, "10.8.0.9"), &login, "LEE@uni.example").await;
+    assert_eq!(res.status(), 200);
+    r.settles_at(2).await;
+
+    // Per flow: three codes, then the flow is done.
+    let b = Browser::at(&p, "10.8.1.1");
+    let (csrf, res) = ask_code(&p, &b, &login, "max@uni.example").await;
+    assert_eq!(res.status(), 200);
+    for n in 2..=4 {
+        let res = b
+            .post_form(
+                &format!("{}/auth/email", p.base),
+                &[("csrf", &csrf), ("email", "max@uni.example")],
+                Some(&p.base),
+            )
+            .await;
+        let want = if n <= 3 { 200 } else { 429 };
+        assert_eq!(res.status(), want, "ask {n} in one flow");
+    }
+    p.server.shutdown().await.unwrap();
 }

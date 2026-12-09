@@ -199,9 +199,11 @@ pub struct Limits {
     pub read_timeout: Duration,
     /// Open connections in all; past it, new ones wait in the listen backlog.
     pub max_connections: usize,
-    /// Sign-in codes emailed to one address (a send past it is silently skipped, so the page
-    /// does not tell which addresses are in use).
+    /// Sign-in codes emailed to one address, compared lower-cased (a send past it is silently
+    /// skipped, so the page does not tell which addresses are in use).
     pub email_sends_per_address: Rate,
+    /// Sign-in codes asked for in one sign-in flow (then the student starts again).
+    pub email_sends_per_flow: usize,
     /// Sign-in codes requested per client address (429).
     pub email_sends_per_ip: Rate,
     /// Sign-in codes emailed per UTC day, server-wide (protects the sending domain's
@@ -243,8 +245,9 @@ impl Default for Limits {
             sessions_per_account: 10,
             read_timeout: Duration::from_secs(20),
             max_connections: 4096,
-            // 3 at once, then one every 20 minutes (3 an hour).
-            email_sends_per_address: Rate::new(3, Duration::from_secs(1200)),
+            // 5 at once, then one every 12 minutes (5 an hour).
+            email_sends_per_address: Rate::new(5, Duration::from_secs(720)),
+            email_sends_per_flow: 3,
             // 10 at once, then one every 6 minutes (10 an hour).
             email_sends_per_ip: Rate::new(10, Duration::from_secs(360)),
             // Resend's free plan sends 100 a day.
@@ -262,7 +265,8 @@ pub const LIMIT_NAMES: &str = "flows, register, calls, account_signins, mcp_init
      (BURST/PERIOD, such as 10/6s), flows_per_client, max_flows, max_unused_clients, \
      unused_client_s, streams_per_account, grants_per_account, mcp_sessions_per_account, \
      sessions_per_account, max_stores, store_bytes, store_concepts, store_questions, \
-     store_answers, max_connections, email_sends_per_day, email_code_attempts (counts), \
+     store_answers, max_connections, email_sends_per_day, email_sends_per_flow, \
+     email_code_attempts (counts), \
      read_timeout, mcp_initialize_timeout (durations, such as 20s)";
 
 /// The largest `max_connections` (a semaphore's permits; tokio's own maximum is far above).
@@ -316,6 +320,7 @@ impl Limits {
             "email_checks" => self.email_checks = rate()?,
             "email_checks_per_flow" => self.email_checks_per_flow = rate()?,
             "email_sends_per_day" => self.email_sends_per_day = count()?,
+            "email_sends_per_flow" => self.email_sends_per_flow = count()?,
             "email_code_attempts" => self.email_code_attempts = count()?,
             "max_stores" => self.max_stores = count()?,
             "store_bytes" => self.store_bytes = count()?,
@@ -385,6 +390,7 @@ impl Limits {
             &mut self.mcp_sessions_per_account,
             &mut self.sessions_per_account,
             &mut self.email_sends_per_day,
+            &mut self.email_sends_per_flow,
             &mut self.email_code_attempts,
         ] {
             *n = (*n).max(1);
@@ -435,7 +441,7 @@ pub struct Allowlist {
     /// GitHub logins, compared without case. A login can be renamed and then claimed by someone
     /// else, so ids are the safer entry.
     pub logins: Vec<String>,
-    /// Normalised email addresses (`--allow-email ann@school.edu`).
+    /// Email addresses, normalised and lower-cased (`--allow-email ann@school.edu`).
     pub emails: Vec<String>,
     /// Lower-case address domains (`--allow-email @school.edu`): any address at exactly that
     /// domain (not its subdomains).
@@ -499,7 +505,8 @@ impl Allowlist {
         Ok(())
     }
 
-    /// One email entry: an address (normalised as at sign-in) or `@domain`.
+    /// One email entry: an address (normalised as at sign-in, compared lower-cased) or
+    /// `@domain`.
     pub fn add_email(&mut self, entry: &str) -> Result<(), String> {
         let entry = entry.trim();
         if let Some(domain) = entry.strip_prefix('@') {
@@ -509,16 +516,18 @@ impl Allowlist {
         } else {
             let a = email::normalize(entry)
                 .map_err(|_| format!("`{entry}` is not an email address or @domain"))?;
-            self.emails.push(a);
+            self.emails.push(email::canonical(&a));
         }
         Ok(())
     }
 
-    /// Whether this normalised address may sign in (always, when the list is empty).
+    /// Whether this normalised address may sign in (always, when the list is empty). Compared
+    /// lower-cased, like the account id.
     pub fn allows_email(&self, address: &str) -> bool {
-        let domain = email::domain_of(address);
+        let address = email::canonical(address);
+        let domain = email::domain_of(&address);
         self.is_empty()
-            || self.emails.iter().any(|a| a == address)
+            || self.emails.iter().any(|a| *a == address)
             || self.domains.iter().any(|d| d == domain)
     }
 
@@ -789,8 +798,10 @@ struct Flow {
     expires_s: i64,
     /// Set once the upstream (GitHub, or a correct emailed code) has said who it is.
     user: Option<Identity>,
-    /// The normalised address a code was sent to (the email leg).
+    /// The normalised address a code was asked for (the email leg).
     email: Option<String>,
+    /// Codes asked for in this flow ([`Limits::email_sends_per_flow`]).
+    email_sends: usize,
     /// GitHub's code is being exchanged right now (a second callback must not exchange again).
     exchanging: bool,
     /// The consent form's CSRF token.
@@ -811,6 +822,7 @@ impl Flow {
             expires_s,
             user: None,
             email: None,
+            email_sends: 0,
             exchanging: false,
             csrf: random_token(""),
             client,
@@ -915,6 +927,21 @@ impl Flows {
         ExchangeGuard {
             flows: self,
             id: id.to_string(),
+        }
+    }
+
+    /// Records who signed in on a flow, once: `false` if the flow is gone or someone already
+    /// signed in on it (a second, racing completion is refused).
+    fn claim_user(&self, id: &str, user: Identity, until: i64) -> bool {
+        let mut t = self.lock();
+        match t.map.get_mut(&hash(id)) {
+            Some(f) if f.user.is_none() => {
+                f.user = Some(user);
+                f.exchanging = false;
+                f.expires_s = until;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1628,6 +1655,7 @@ mod tests {
             expires_s: 100,
             user: None,
             email: None,
+            email_sends: 0,
             exchanging: false,
             csrf: "c".into(),
             client: ClientKey::new("10.0.0.1".parse().unwrap()),
@@ -1674,6 +1702,7 @@ mod tests {
         assert_eq!(l.mcp_sessions_per_account, 2);
         l.set_all(
             "email_sends_per_address=2/30m, email_sends_per_ip=5/1m, email_sends_per_day=50, \
+             email_sends_per_flow=7, \
              email_checks=10/1s, email_checks_per_flow=3/10s, email_code_attempts=3",
         )
         .unwrap();
@@ -1689,6 +1718,7 @@ mod tests {
             Rate::new(3, Duration::from_secs(10))
         );
         assert_eq!(l.email_code_attempts, 3);
+        assert_eq!(l.email_sends_per_flow, 7);
         assert!(Limits::default().set("email_code_attempts=0").is_err());
         let wild = Limits {
             max_connections: usize::MAX,
@@ -1732,13 +1762,10 @@ mod tests {
         // Email entries: addresses (normalised) and @domains (exact).
         assert!(Allowlist::default().allows_email("anyone@x.example"));
         a.add_emails(" Ann@School.EDU , @Uni.Example").unwrap();
-        assert_eq!(a.emails, ["Ann@school.edu"]);
+        assert_eq!(a.emails, ["ann@school.edu"]);
         assert_eq!(a.domains, ["uni.example"]);
         assert!(a.allows_email("Ann@school.edu"));
-        assert!(
-            !a.allows_email("ann@school.edu"),
-            "the local part keeps its case"
-        );
+        assert!(a.allows_email("aNN@school.edu"), "compared lower-cased");
         assert!(a.allows_email("bob@uni.example"));
         assert!(!a.allows_email("bob@sub.uni.example"));
         assert!(!a.allows(999, Some("nobody")));

@@ -14,7 +14,7 @@
 //!                         -[:ISSUED]-> (:RefreshToken {hash, expires_s, used})
 //!     -[:SIGNED_IN]-> (:Session {hash, expires_s})
 //! (:Client {id, name, redirect_uris, kind})          (:Code {hash, ..., used, grant})
-//! (:EmailCode {account, hash, expires_s, attempts})  (one pending email code per address)
+//! (:EmailCode {flow, account, hash, expires_s, attempts})  (one pending email code per flow)
 //! ```
 //!
 //! A `Grant` is one token family: the tokens of one consent, rotated from one another. Revoking
@@ -67,7 +67,7 @@ auth_queries! {
     AUTH_SCHEMA_ACCESS_HASH_UNIQUE => "auth_schema_access_hash_unique",
     AUTH_SCHEMA_REFRESH_HASH_UNIQUE => "auth_schema_refresh_hash_unique",
     AUTH_SCHEMA_SESSION_HASH_UNIQUE => "auth_schema_session_hash_unique",
-    AUTH_SCHEMA_EMAIL_CODE_ACCOUNT_UNIQUE => "auth_schema_email_code_account_unique",
+    AUTH_SCHEMA_EMAIL_CODE_FLOW_UNIQUE => "auth_schema_email_code_flow_unique",
     AUTH_META_INIT => "auth_meta_init",
     AUTH_ACCOUNT_UPSERT => "auth_account_upsert",
     AUTH_EMAIL_ACCOUNT_UPSERT => "auth_email_account_upsert",
@@ -117,7 +117,7 @@ pub const SCHEMA: &[Query] = &[
     AUTH_SCHEMA_ACCESS_HASH_UNIQUE,
     AUTH_SCHEMA_REFRESH_HASH_UNIQUE,
     AUTH_SCHEMA_SESSION_HASH_UNIQUE,
-    AUTH_SCHEMA_EMAIL_CODE_ACCOUNT_UNIQUE,
+    AUTH_SCHEMA_EMAIL_CODE_FLOW_UNIQUE,
 ];
 
 /// Version of the auth store's graph, on its `AuthMeta` node.
@@ -258,7 +258,7 @@ pub enum EmailCheck {
     Burned,
     /// Past its lifetime: the code is gone.
     Expired,
-    /// No code is pending (never sent, already used, burned or replaced and cleaned up).
+    /// No code is pending for this flow (none asked for, or already used, burned or expired).
     NoCode,
 }
 
@@ -446,9 +446,12 @@ impl AuthStore {
 
     // Email codes ----------------------------------------------------------------------------
 
-    /// Stores the hash of a new email code for `account`, replacing any earlier one.
+    /// Stores the pending code of the flow whose cookie hashes to `flow`, for `account`,
+    /// replacing the flow's earlier code and its attempts. Other flows' codes, for the same
+    /// address or not, are never touched.
     pub fn put_email_code(
         &self,
+        flow: &str,
         account: &str,
         code_hash: &str,
         expires_s: i64,
@@ -458,6 +461,7 @@ impl AuthStore {
             AUTH_EMAIL_CODE_PUT.run(
                 conn,
                 p([
+                    ("flow", s(flow)),
                     ("account", s(account)),
                     ("hash", s(code_hash)),
                     ("expires_s", int(expires_s)),
@@ -468,32 +472,25 @@ impl AuthStore {
         })
     }
 
-    /// Whether `account` has a pending email code (a read with the same cost as a lookup; the
-    /// send path of an address that gets no code runs it, so both paths take similar time).
-    pub fn has_email_code(&self, account: &str) -> Result<bool> {
-        self.read(|conn| {
-            let r = AUTH_EMAIL_CODE_READ.run(conn, p([("account", s(account))]))?;
-            Ok(first(&r).is_some())
-        })
-    }
-
-    /// Checks an email code, in one transaction: a match within its lifetime and its attempts
-    /// is used up (single use); a wrong guess counts one attempt, and the last one burns the
-    /// code. Hashes are compared in constant time.
+    /// Checks the code of the flow whose cookie hashes to `flow`, in one transaction: a match
+    /// for `account` within its lifetime and its attempts is used up (single use); a wrong
+    /// guess counts one attempt, and the last one burns the code. Only this flow's row is read
+    /// or written. Hashes are compared in constant time.
     pub fn check_email_code(
         &self,
+        flow: &str,
         account: &str,
         code_hash: &str,
         max_attempts: i64,
         now_s: i64,
     ) -> Result<EmailCheck> {
         self.write_plain(|conn| {
-            let r = AUTH_EMAIL_CODE_READ.run(conn, p([("account", s(account))]))?;
+            let r = AUTH_EMAIL_CODE_READ.run(conn, p([("flow", s(flow))]))?;
             let Some(row) = first(&r) else {
                 return Ok(EmailCheck::NoCode);
             };
             let gone = |conn: &mut Connection| -> Result<()> {
-                AUTH_EMAIL_CODE_DELETE.run(conn, p([("account", s(account))]))?;
+                AUTH_EMAIL_CODE_DELETE.run(conn, p([("flow", s(flow))]))?;
                 Ok(())
             };
             if num(&row, "expires_s") <= now_s {
@@ -504,13 +501,13 @@ impl AuthStore {
                 gone(conn)?;
                 return Ok(EmailCheck::Burned);
             }
-            if ct_eq(&text(&row, "hash"), code_hash) {
+            if ct_eq(&text(&row, "account"), account) && ct_eq(&text(&row, "hash"), code_hash) {
                 gone(conn)?;
                 return Ok(EmailCheck::Ok);
             }
             let attempts = match AUTH_EMAIL_CODE_ATTEMPT.run(
                 conn,
-                p([("account", s(account)), ("max_attempts", int(max_attempts))]),
+                p([("flow", s(flow)), ("max_attempts", int(max_attempts))]),
             ) {
                 Ok(r) => first(&r).map_or(max_attempts, |row| num(&row, "attempts")),
                 Err(Error::NotApplied { .. }) => max_attempts,

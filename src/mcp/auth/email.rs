@@ -7,17 +7,21 @@
 //!   /auth/email/verify` checks it. Both need the flow's `__Host-` cookie, its CSRF token and
 //!   (when the browser sends one) this server's own `Origin`. A correct code leads to the same
 //!   consent page as GitHub (MCP) or straight to a dashboard session; nothing after that differs.
-//! * **Codes.** 6 digits, 10 minutes, single use, at most 5 attempts (then burned); a new code
-//!   replaces the old one. Only a hash is stored (in `auth.rl`), and it is a hash of the code
-//!   *and the flow's cookie*, so a copy of the store cannot be brute-forced over the million
-//!   codes and a code only works in the browser that asked for it. Compared in constant time.
-//! * **Identity.** The address is normalised (trimmed, NFC, domain part lower-cased) and the
-//!   account is `em-<first 32 hex digits of SHA-256 of the normalised address>`. The address is
-//!   stored on the account once a sign-in completes (for a deletion confirmation, T7.4). An
-//!   email account is never linked to a GitHub account.
-//! * **Not telling.** Sending answers with the same page whether the address has an account,
-//!   is on the allowlist or has hit its own send limit; the email goes out in the background, so
-//!   the response time does not depend on Resend either.
+//! * **Codes.** 6 digits, 10 minutes, single use, at most 5 attempts (then burned). A pending
+//!   code belongs to **one flow** (keyed by a hash of the flow's cookie): a new code replaces
+//!   that flow's old one, and no flow can replace, guess at or burn another's. Only a hash is
+//!   stored (in `auth.rl`), a hash of the code *and the flow's cookie*, so a copy of the store
+//!   cannot be brute-forced over the million codes. Compared in constant time.
+//! * **Identity.** The address is normalised (trimmed, NFC, domain part lower-cased; that is
+//!   where the email goes) and compared wholly lower-cased ([`canonical`]): the account is
+//!   `em-<first 32 hex digits of SHA-256 of the lower-cased address>`. The address is stored
+//!   on the account once a sign-in completes (for a deletion confirmation, T7.4). An email
+//!   account is never linked to a GitHub account.
+//! * **Not telling.** Every accepted request writes the flow's pending code (a random,
+//!   unmatchable hash when no email goes out) and gets the same page, whether the address has
+//!   an account, is on the allowlist or has hit its own send limit; every wrong code gets the
+//!   same refusal and costs the same attempt. The email goes out in the background, so the
+//!   response time does not depend on Resend either.
 
 use std::fmt;
 use std::sync::Arc;
@@ -132,9 +136,46 @@ pub fn check_from(from: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Normalises an address: trimmed, NFC, the domain part lower-cased. Refuses anything that is
-/// not one `local@domain` of reasonable shape (no spaces, controls or address-list punctuation,
-/// a dot in the domain).
+/// Unicode format characters (general category Cf): zero-width characters, bidi controls and
+/// marks, invisible operators, tags. They change how an address displays without changing what
+/// it looks like, so no address may carry one.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// The message for an international (non-ASCII) domain.
+pub const ASCII_DOMAIN: &str = "write the address's domain in ASCII (for an international domain, \
+     its xn-- form)";
+
+/// Normalises an address as typed: trimmed, NFC, the domain part lower-cased. This is the
+/// address a code is sent to. Refuses anything that is not one `local@domain` of reasonable
+/// shape: no spaces, controls, Unicode format characters (zero-width, bidi) or address-list
+/// punctuation; a domain of ASCII labels (letters, digits and inner hyphens, at most 63 each,
+/// at least two labels). A non-ASCII domain is refused with [`ASCII_DOMAIN`] rather than
+/// converted: its `xn--` form works everywhere.
 pub fn normalize(raw: &str) -> Result<String, &'static str> {
     let s: String = raw.trim().nfc().collect();
     let bad = "enter an email address such as ann@school.edu";
@@ -142,21 +183,35 @@ pub fn normalize(raw: &str) -> Result<String, &'static str> {
         return Err(bad);
     }
     let (local, domain) = s.rsplit_once('@').ok_or(bad)?;
-    let forbidden = |c: char| c.is_whitespace() || c.is_control() || "<>()[]\\,;:\"@".contains(c);
-    if local.is_empty()
-        || local.len() > 64
-        || local.chars().any(forbidden)
-        || domain.is_empty()
-        || domain.len() > 253
-        || domain.chars().any(forbidden)
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain.contains("..")
-    {
+    let forbidden = |c: char| {
+        c.is_whitespace() || c.is_control() || is_format(c) || "<>()[]\\,;:\"@".contains(c)
+    };
+    if local.is_empty() || local.len() > 64 || local.chars().any(forbidden) {
         return Err(bad);
     }
-    Ok(format!("{local}@{}", domain.to_lowercase()))
+    if !domain.is_ascii() {
+        return Err(ASCII_DOMAIN);
+    }
+    let domain = domain.to_ascii_lowercase();
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if domain.len() > 253 || domain.split('.').count() < 2 || !domain.split('.').all(label_ok) {
+        return Err(bad);
+    }
+    Ok(format!("{local}@{domain}"))
+}
+
+/// The form an address is compared in: the normalised address, wholly lower-cased. The
+/// account id, the allowlist and the per-address send limit all use it, so `Ann@x.edu` and
+/// `ann@x.edu` are one student with one send budget (stricter than "lower-case the domain only":
+/// almost every mail server treats the local part without case). `+tags` are kept.
+pub fn canonical(address: &str) -> String {
+    address.to_lowercase()
 }
 
 /// The domain of a normalised address.
@@ -164,9 +219,10 @@ pub fn domain_of(address: &str) -> &str {
     address.rsplit_once('@').map_or("", |(_, d)| d)
 }
 
-/// The store id of a normalised address: `em-` and the first 128 bits of its SHA-256, hex.
+/// The store id of a normalised address: `em-` and the first 128 bits of the SHA-256 of its
+/// [`canonical`] (lower-cased) form, hex.
 pub fn store_id(address: &str) -> String {
-    let d = Sha256::digest(address.as_bytes());
+    let d = Sha256::digest(canonical(address).as_bytes());
     let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("{ACCOUNT_PREFIX}{hex}")
 }
@@ -400,9 +456,17 @@ pub async fn choose_github(
     super::oauth::found(&url)
 }
 
-/// `POST /auth/email`: sends a code to the address (or, for an address that may not sign in or
-/// has used up its own sends, nothing) and shows the code page. Every address gets the same
-/// page; the per-address and daily limits never say which addresses exist.
+/// The one refusal for a code that is wrong, expired, used up or burned, whatever the address:
+/// the same words and the same attempt counting for an address that got an email and one that
+/// did not, so the code page never tells them apart.
+pub const WRONG_CODE: &str = "that code is not right, has expired or has been used up; \
+     check the email, or ask for a new code";
+
+/// `POST /auth/email`: records a pending code for this flow and shows the code page. Only an
+/// allowed address under its send limit gets an email; for any other, the flow's pending code
+/// is a random hash that no code matches. Either way the same store write is made and the same
+/// page shown, so neither the response nor its timing says which addresses exist or are
+/// allowed.
 pub async fn send(
     State(auth): State<Arc<Auth>>,
     Extension(client): Extension<ClientKey>,
@@ -437,6 +501,22 @@ pub async fn send(
         tracing::info!(client = %client.ip(), "email code refused: too many from this address");
         return pages::too_many(wait, "too many sign-in codes from your network");
     }
+    // Per flow: a few codes per sign-in, then start again (says nothing about the address).
+    let mut over = false;
+    let per_flow = auth.limits.email_sends_per_flow;
+    auth.flows.update(&flow_id, |f| {
+        if f.email_sends >= per_flow {
+            over = true;
+        } else {
+            f.email_sends += 1;
+        }
+    });
+    if over {
+        return pages::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many codes for this sign-in; start again from the app",
+        );
+    }
     let account = store_id(&address);
     let now = auth.now();
     let minutes = auth.settings.lifetimes.email_code / 60;
@@ -466,16 +546,20 @@ pub async fn send(
     }
     let store = auth.store.clone();
     let expires = now + auth.settings.lifetimes.email_code;
-    let acc = account.clone();
+    let (acc, flow_key) = (account.clone(), hash(&flow_id));
     let code = new_code();
-    let h = code_hash(&flow_id, &code);
-    let stored = if sends {
-        tokio::task::spawn_blocking(move || store.put_email_code(&acc, &h, expires, now)).await
+    // A suppressed send stores a hash no code can match: the same write, the same row, the
+    // same attempt counting at verify.
+    let h = if sends {
+        code_hash(&flow_id, &code)
     } else {
-        // The same kind of work as a send, so the two take similar time.
-        tokio::task::spawn_blocking(move || store.has_email_code(&acc).map(|_| ())).await
+        hash(&super::random_token("unmatchable\0"))
     };
-    match stored {
+    match tokio::task::spawn_blocking(move || {
+        store.put_email_code(&flow_key, &acc, &h, expires, now)
+    })
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             tracing::error!(error = %e, "email code store failed");
@@ -511,8 +595,9 @@ pub async fn send(
     pages::code_entry(&auth.settings, &flow.csrf, &address, minutes, None)
 }
 
-/// `POST /auth/email/verify`: checks the code. A correct one signs the student in as
-/// `em-<hash>`; an MCP sign-in goes on to the consent page, a dashboard one to its session.
+/// `POST /auth/email/verify`: checks the code against this flow's pending code only. A correct
+/// one signs the student in as `em-<hash>`; an MCP sign-in goes on to the consent page, a
+/// dashboard one to its session. Every refusal is [`WRONG_CODE`] and costs one attempt.
 pub async fn verify(
     State(auth): State<Arc<Auth>>,
     Extension(client): Extension<ClientKey>,
@@ -527,7 +612,10 @@ pub async fn verify(
         Err(res) => return res,
     };
     let Some(address) = flow.email.clone() else {
-        return pages::error(StatusCode::BAD_REQUEST, "no code was sent for this sign-in");
+        return pages::error(
+            StatusCode::BAD_REQUEST,
+            "no code was asked for in this sign-in",
+        );
     };
     if let Err(wait) = auth.email_check_ip_limit.check(client) {
         return pages::too_many(wait, "too many code attempts from your network");
@@ -536,50 +624,48 @@ pub async fn verify(
         return pages::too_many(wait, "too many code attempts for this sign-in");
     }
     let minutes = auth.settings.lifetimes.email_code / 60;
-    let code: String = form.code.chars().filter(|c| !c.is_whitespace()).collect();
+    // Spaces are ignored; anything else that is not the code is simply a wrong guess.
+    let code: String = form
+        .code
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(32)
+        .collect();
     let account = store_id(&address);
     let now = auth.now();
-    let outcome = if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
-        let store = auth.store.clone();
-        let h = code_hash(&flow_id, &code);
-        let acc = account.clone();
-        let max = i64::try_from(auth.limits.email_code_attempts).unwrap_or(i64::MAX);
-        match tokio::task::spawn_blocking(move || store.check_email_code(&acc, &h, max, now)).await
-        {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, "email code check failed");
-                return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "email code task failed");
-                return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-            }
+    let store = auth.store.clone();
+    let h = code_hash(&flow_id, &code);
+    let (acc, flow_key) = (account.clone(), hash(&flow_id));
+    let max = i64::try_from(auth.limits.email_code_attempts).unwrap_or(i64::MAX);
+    let outcome = match tokio::task::spawn_blocking(move || {
+        store.check_email_code(&flow_key, &acc, &h, max, now)
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "email code check failed");
+            return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
-    } else {
-        EmailCheck::Wrong { left: -1 }
-    };
-    let why = match outcome {
-        EmailCheck::Ok => None,
-        EmailCheck::Wrong { left } if left < 0 => {
-            Some("the code is the 6 digits from the email".into())
-        }
-        EmailCheck::Wrong { left } => Some(format!(
-            "that code is not right; {left} attempt{} left",
-            if left == 1 { "" } else { "s" }
-        )),
-        EmailCheck::Burned | EmailCheck::Expired | EmailCheck::NoCode => {
-            Some("that code is wrong, expired or used up; ask for a new one".to_string())
+        Err(e) => {
+            tracing::error!(error = %e, "email code task failed");
+            return pages::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
     };
-    if let Some(why) = why {
+    if outcome != EmailCheck::Ok {
         tracing::info!(account = %account, ?outcome, "email code refused");
-        let mut res = pages::code_entry(&auth.settings, &flow.csrf, &address, minutes, Some(&why));
+        let mut res = pages::code_entry(
+            &auth.settings,
+            &flow.csrf,
+            &address,
+            minutes,
+            Some(WRONG_CODE),
+        );
         *res.status_mut() = StatusCode::BAD_REQUEST;
         return res;
     }
-    // A code goes out only to allowed addresses; the check again covers a restart between the
-    // send and now with a changed allowlist.
+    // A matching code exists only for an allowed address; the check again covers a restart
+    // between the send and now with a changed allowlist.
     let user = EmailUser { address };
     if !auth.allows_email(&user.address) {
         auth.flows.remove(&flow_id);
@@ -642,7 +728,11 @@ mod tests {
             store_id(&normalize("Ann@School.edu").unwrap()),
             store_id("Ann@school.edu")
         );
-        assert_ne!(store_id("ann@school.edu"), store_id("Ann@school.edu"));
+        // The id is of the wholly lower-cased address; `+tags` are kept.
+        assert_eq!(store_id("ann@school.edu"), store_id("Ann@school.edu"));
+        assert_eq!(store_id("ann@school.edu"), store_id("aNN@school.edu"));
+        assert_ne!(store_id("ann@school.edu"), store_id("ann+k@school.edu"));
+        assert_eq!(canonical("Ann+K@school.edu"), "ann+k@school.edu");
         for bad in [
             "",
             "ann",
@@ -655,10 +745,30 @@ mod tests {
             "a@.x.edu",
             "a,b@x.edu",
             "<a@x.edu>",
+            "a@-x.edu",
+            "a@x-.edu",
+            "a@x_y.edu",
+            "a@x.edu.",
+            "a\u{200b}b@x.edu",
+            "a\u{202e}b@x.edu",
+            "a\u{2066}@x.edu",
+            "a\u{feff}@x.edu",
+            "a\u{e0041}@x.edu",
         ] {
             assert!(normalize(bad).is_err(), "{bad:?}");
         }
         assert!(normalize("a\n@x.edu").is_err());
+        // A non-ASCII domain is refused with a message naming its xn-- form; a non-ASCII
+        // local part is fine.
+        assert_eq!(normalize("a@bücher.example"), Err(ASCII_DOMAIN));
+        assert_eq!(
+            normalize("a@xn--bcher-kva.example").unwrap(),
+            "a@xn--bcher-kva.example"
+        );
+        assert_eq!(
+            normalize("jos\u{e9}@x.example").unwrap(),
+            "jos\u{e9}@x.example"
+        );
     }
 
     #[test]

@@ -129,7 +129,8 @@ pub fn choose(
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label for=\"email\">Your email address</label>\
          <input id=\"email\" name=\"email\" type=\"email\" value=\"{email}\" maxlength=\"254\" \
-         autocomplete=\"email\" required>{problem}\
+         autocomplete=\"email\" autocapitalize=\"off\" spellcheck=\"false\" required>\
+         {problem}\
          <div class=\"actions\"><button type=\"submit\">Email me a code</button></div></form>\
          <p>A GitHub account and an email address are separate students here, each with its own \
          study record.</p>",

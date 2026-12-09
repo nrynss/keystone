@@ -788,11 +788,10 @@ pub(super) async fn signed_in(
     match flow.kind {
         FlowKind::Mcp(req) => {
             let until = now + auth.settings.lifetimes.flow;
-            auth.flows.update(flow_id, |f| {
-                f.user = Some(user.clone());
-                f.exchanging = false;
-                f.expires_s = until;
-            });
+            // Only once per flow: a second completion racing this one is refused.
+            if !auth.flows.claim_user(flow_id, user.clone(), until) {
+                return already_completed();
+            }
             pages::consent(
                 &auth.settings,
                 &req,
@@ -803,10 +802,23 @@ pub(super) async fn signed_in(
             )
         }
         FlowKind::Dashboard { next } => {
-            auth.flows.remove(flow_id);
+            // Taking the flow out is the claim: a second completion finds it gone.
+            match auth.flows.remove(flow_id) {
+                Some(f) if f.user.is_none() => {}
+                _ => return already_completed(),
+            }
             super::session::start_session(auth, &account, &next).await
         }
     }
+}
+
+/// A second completion of one flow (the cookie is left alone: the first one, in this same
+/// browser, still needs it for the consent form).
+fn already_completed() -> Response {
+    pages::error(
+        StatusCode::CONFLICT,
+        "this sign-in was already completed; start again",
+    )
 }
 
 #[derive(Deserialize)]
