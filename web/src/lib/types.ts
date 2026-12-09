@@ -81,6 +81,9 @@ export interface StudentsResponse {
 }
 
 export interface Panels {
+  at: string;
+  projected_due_ids: string[];
+  queries: Record<string, string>;
   timezone: string;
   study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[] }[];
   risk: { concept_id: string; name: string; slipped_prerequisites: {name: string; path: string[]}[] }[];
