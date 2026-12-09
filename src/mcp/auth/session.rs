@@ -254,6 +254,10 @@ impl SignIn for Auth {
         })
     }
 
+    fn check_request(&self, account: &str) -> Result<(), u64> {
+        self.check_account_request(account)
+    }
+
     fn streams_per_account(&self) -> usize {
         self.limits.streams_per_account
     }

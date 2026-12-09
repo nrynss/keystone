@@ -293,8 +293,20 @@ impl McpHttp {
 
     /// The endpoint for public mode: `/mcp`, the student from the access token that `auth`
     /// checks. `rmcp`'s own `Host` and `Origin` checks are set to the public host and origin.
+    /// Configure this before opening any stores, including background embedding work. Existing
+    /// disk stores are supported, but already opened handles cannot acquire a logical byte cap.
+    /// Repeating the same configuration is harmless; conflicting or late setup returns an error.
     /// Panics if `opts.max_sessions` is 0.
-    pub fn public(tools: Arc<Tools>, auth: Arc<Auth>, opts: HttpOptions) -> Self {
+    pub fn public(tools: Arc<Tools>, auth: Arc<Auth>, opts: HttpOptions) -> Result<Self, String> {
+        let limits = auth.limits();
+        tools
+            .manager()
+            .set_quotas(limits.max_stores, limits.store_bytes)?;
+        tools.set_quotas(
+            limits.store_concepts,
+            limits.store_questions,
+            limits.store_answers,
+        )?;
         let s = auth.settings();
         // rmcp matches an origin entry without a port on any port: give it the explicit one.
         let origin = match url::Url::parse(&s.base) {
@@ -306,7 +318,7 @@ impl McpHttp {
         let config = StreamableHttpServerConfig::default()
             .with_allowed_hosts([s.host.clone()])
             .with_allowed_origins([origin]);
-        Self::build(tools, opts, config, Mode::Public(auth))
+        Ok(Self::build(tools, opts, config, Mode::Public(auth)))
     }
 
     fn build(
@@ -510,6 +522,9 @@ async fn handle_public(
         Ok(t) => t,
         Err(res) => return res,
     };
+    if let Err(wait) = auth.check_account_request(&token.account) {
+        return crate::mcp::auth::limits::too_many(wait, false);
+    }
     let query_tz = match parse_query(query.as_deref()) {
         Ok(tz) => tz,
         Err(why) => return refuse(StatusCode::BAD_REQUEST, "bad_query", why),
@@ -668,8 +683,14 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
             .headers()
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
+        && let Mode::Public(auth) = &st.mode
     {
-        st.sessions.set_owner(id, owner);
+        st.sessions.set_owner(
+            id,
+            owner,
+            auth.limits().mcp_initialize_timeout,
+            st.cancel.clone(),
+        );
     }
     drop(account_lock);
     // Lost the race for the server's last place to another account (or, in loopback mode, to
@@ -714,8 +735,11 @@ mod sessions {
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
-    use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+    use rmcp::model::{
+        ClientJsonRpcMessage, ClientNotification, JsonRpcNotification, ServerJsonRpcMessage,
+    };
     use rmcp::transport::streamable_http_server::session::local::{
         LocalSessionManager, LocalSessionManagerError,
     };
@@ -757,7 +781,7 @@ mod sessions {
 
     #[derive(Debug, Default)]
     struct Owners {
-        map: HashMap<SessionId, (String, u64)>,
+        map: HashMap<SessionId, (String, u64, Option<CancellationToken>)>,
         seq: u64,
     }
 
@@ -792,17 +816,63 @@ mod sessions {
 
         /// The account that opened a session (public mode), if it is recorded.
         pub fn owner(&self, id: &str) -> Option<String> {
-            self.owners().map.get(id).map(|(a, _)| a.clone())
+            self.owners().map.get(id).map(|(a, _, _)| a.clone())
         }
 
-        /// Records the account that opened a live session.
-        pub fn set_owner(&self, id: &str, account: String) {
+        /// Record ownership and arm a cancellable deadline only for a still-live session.
+        pub fn set_owner(
+            self: &Arc<Self>,
+            id: &str,
+            account: String,
+            timeout: Duration,
+            shutdown: CancellationToken,
+        ) {
             let id: SessionId = id.into();
-            if lock(&self.slots).live.contains(&id) {
+            let slots = lock(&self.slots);
+            if slots.live.contains(&id) {
                 let mut o = self.owners();
                 o.seq += 1;
                 let seq = o.seq;
-                o.map.insert(id, (account, seq));
+                let pending = CancellationToken::new();
+                o.map
+                    .insert(id.clone(), (account, seq, Some(pending.clone())));
+                let sessions = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = pending.cancelled() => {},
+                        _ = shutdown.cancelled() => {},
+                        _ = tokio::time::sleep(timeout) => {
+                            if let Some(sessions) = sessions.upgrade() { sessions.expire_uninitialized(&id).await; }
+                        }
+                    }
+                });
+            }
+        }
+
+        pub fn mark_initialized(&self, id: &str) {
+            if let Some((_, _, pending)) = self.owners().map.get_mut(id)
+                && let Some(pending) = pending.take()
+            {
+                pending.cancel();
+            }
+        }
+
+        pub async fn expire_uninitialized(&self, id: &str) {
+            let should_close = {
+                let mut owners = self.owners();
+                if owners
+                    .map
+                    .get(id)
+                    .is_some_and(|(_, _, pending)| pending.is_some())
+                {
+                    owners.map.remove(id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_close {
+                let _ = SessionManager::close_session(self, &id.into()).await;
             }
         }
 
@@ -814,8 +884,8 @@ mod sessions {
                 let mut mine: Vec<(u64, SessionId)> = o
                     .map
                     .iter()
-                    .filter(|(_, (a, _))| a == account)
-                    .map(|(id, (_, seq))| (*seq, id.clone()))
+                    .filter(|(_, (a, _, _))| a == account)
+                    .map(|(id, (_, seq, _))| (*seq, id.clone()))
                     .collect();
                 mine.sort();
                 let n = mine.len().saturating_sub(keep);
@@ -874,7 +944,9 @@ mod sessions {
         async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
             let closed = self.inner.close_session(id).await;
             lock(&self.slots).live.remove(id);
-            self.owners().map.remove(id);
+            if let Some((_, _, Some(pending))) = self.owners().map.remove(id) {
+                pending.cancel();
+            }
             Ok(closed?)
         }
 
@@ -892,7 +964,18 @@ mod sessions {
             id: &SessionId,
             message: ClientJsonRpcMessage,
         ) -> Result<(), Self::Error> {
-            Ok(self.inner.accept_message(id, message).await?)
+            let initialized = matches!(
+                &message,
+                ClientJsonRpcMessage::Notification(JsonRpcNotification {
+                    notification: ClientNotification::InitializedNotification(_),
+                    ..
+                })
+            );
+            self.inner.accept_message(id, message).await?;
+            if initialized {
+                self.mark_initialized(id);
+            }
+            Ok(())
         }
 
         async fn create_standalone_stream(
@@ -914,6 +997,61 @@ mod sessions {
 
         fn event_store(&self) -> Option<Arc<dyn EventStore>> {
             self.inner.event_store()
+        }
+    }
+
+    #[cfg(test)]
+    mod quota_tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn pending_deadlines_cancel_on_completion_close_eviction_and_shutdown() {
+            let shutdown = CancellationToken::new();
+            let sessions = Arc::new(BoundedSessions::new(4, Duration::from_secs(3600)));
+            let ids: Vec<SessionId> = ["initialized", "deleted", "evicted", "shutdown"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            for id in &ids {
+                lock(&sessions.slots).live.insert(id.clone());
+            }
+            for id in &ids {
+                sessions.set_owner(id, "a".into(), Duration::from_secs(3600), shutdown.clone());
+            }
+            let tokens: Vec<_> = ids
+                .iter()
+                .map(|id| sessions.owners().map.get(id).unwrap().2.clone().unwrap())
+                .collect();
+            sessions.mark_initialized(&ids[0]);
+            assert!(tokens[0].is_cancelled());
+            let _ = SessionManager::close_session(&*sessions, &ids[1]).await;
+            assert!(tokens[1].is_cancelled());
+            sessions.close_excess("a", 1).await;
+            assert!(tokens[2].is_cancelled());
+            shutdown.cancel();
+            let weak = Arc::downgrade(&sessions);
+            drop(sessions);
+            tokio::task::yield_now().await;
+            assert!(
+                weak.upgrade().is_none(),
+                "pending timers must not retain the session manager"
+            );
+        }
+
+        #[tokio::test]
+        async fn expiry_releases_slot_and_owner() {
+            let sessions = Arc::new(BoundedSessions::new(1, Duration::from_secs(3600)));
+            let id: SessionId = "expired".into();
+            lock(&sessions.slots).live.insert(id.clone());
+            sessions.set_owner(
+                &id,
+                "a".into(),
+                Duration::from_millis(10),
+                CancellationToken::new(),
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(sessions.count(), 0);
+            assert!(sessions.owner(&id).is_none());
         }
     }
 }

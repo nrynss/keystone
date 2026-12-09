@@ -190,7 +190,7 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
     let c = &server.client;
 
     let tools = c.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
 
     // Add.
     call(

@@ -178,6 +178,10 @@ pub trait SignIn: Send + Sync + 'static {
     /// Resolves when the viewer's session ends (signed out, expired, no longer allowed): their
     /// open event streams end then.
     fn session_ended(self: Arc<Self>, viewer: Viewer) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Takes an authenticated request from this account’s shared budget.
+    fn check_request(&self, _account: &str) -> std::result::Result<(), u64> {
+        Ok(())
+    }
     /// Most event streams one account may hold open.
     fn streams_per_account(&self) -> usize;
 }
@@ -432,6 +436,9 @@ fn is_page_route(path: &str) -> bool {
 /// extension) hold no student data and are served to anyone; any other path is a 404.
 async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
     if let Some(viewer) = sign_in.viewer(req.headers()).await {
+        if is_api && let Err(wait) = sign_in.check_request(&viewer.student) {
+            return crate::mcp::auth::limits::too_many(wait, false);
+        }
         req.extensions_mut().insert(viewer);
         return next.run(req).await;
     }

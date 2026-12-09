@@ -90,9 +90,23 @@ impl Meta {
 /// `config` is recorded only when the store is new; an existing store keeps its own. Fails with
 /// [`Error::SchemaVersion`] if the store was written by a different schema version.
 pub fn open(path: impl AsRef<Path>, config: &StoreConfig) -> Result<(Database, Meta)> {
+    open_with_limit(path, config, None)
+}
+
+pub fn open_with_limit(
+    path: impl AsRef<Path>,
+    config: &StoreConfig,
+    limit: Option<u64>,
+) -> Result<(Database, Meta)> {
     time::check_timezone(&config.timezone)?;
     let path = path.as_ref().to_string_lossy();
-    let db = Database::open(path.as_ref())?;
+    let db = Database::open_with(
+        path.as_ref(),
+        relate::OpenOptions {
+            logical_graph_size_limit: limit,
+            ..Default::default()
+        },
+    )?;
     let meta = apply(&mut db.connect()?, config)?;
     Ok((db, meta))
 }
