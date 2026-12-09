@@ -890,7 +890,8 @@ fn check_destructive_writes(r: &mut Runner) {
         params([("concept_id", s("rates")), ("material_id", s("ch3"))]),
     );
     assert_eq!(res.rows.len(), 1);
-    // src/graph.rs re-points the prerequisite edges before the merge queries run.
+    // Like src/graph.rs, drop the source's REQUIRES edges first (merge_delete does not
+    // detach); production then recreates them on the target, which this test omits.
     for to in ["ratios", "division"] {
         let res = r.run(
             DELETE_REQUIRES,
