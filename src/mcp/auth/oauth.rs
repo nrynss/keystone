@@ -6,7 +6,7 @@
 //! | `GET /.well-known/oauth-protected-resource` | the same for the origin as the resource |
 //! | `GET /.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414) |
 //! | `POST /oauth/register` | Dynamic Client Registration (RFC 7591), public clients only |
-//! | `GET /oauth/authorize` | authorization request: PKCE S256 required, then GitHub |
+//! | `GET /oauth/authorize` | authorization request: PKCE S256 required, then GitHub (or the sign-in choice page when email sign-in is on, [`super::email`]) |
 //! | `GET /oauth/github/callback` | GitHub's redirect; then the consent page |
 //! | `POST /oauth/consent` | the consent form (CSRF token, `Origin` check); redirects with `code`, `state`, `iss` |
 //! | `POST /oauth/token` | `authorization_code` and `refresh_token` grants (form-encoded) |
@@ -24,8 +24,8 @@ use url::Url;
 
 use super::store::{ClientInfo, CodeGrant, GrantError, Redeem, TokenTtl, Tokens};
 use super::{
-    Auth, Callback, ClientKey, FLOW_COOKIE, Flow, FlowKind, SCOPE, SCOPES_ACCEPTED, cimd, cookie,
-    ct_eq, pages, random_token, set_cookie,
+    Auth, Callback, ClientKey, FLOW_COOKIE, Flow, FlowKind, Identity, SCOPE, SCOPES_ACCEPTED, cimd,
+    cookie, ct_eq, pages, random_token, set_cookie,
 };
 
 /// Most redirect URIs per client, and the longest one.
@@ -440,7 +440,7 @@ pub fn redirect_with(redirect_uri: &str, params: &[(&str, &str)]) -> String {
     url.to_string()
 }
 
-fn found(location: &str) -> Response {
+pub(super) fn found(location: &str) -> Response {
     match HeaderValue::from_str(location) {
         Ok(v) => (StatusCode::FOUND, [(header::LOCATION, v)]).into_response(),
         Err(_) => internal("unencodable redirect"),
@@ -583,27 +583,25 @@ pub async fn authorize(
         }
         Some(_) => {}
     }
-    start_upstream(&auth, client_key, FlowKind::Mcp(req))
+    super::email::begin(&auth, client_key, FlowKind::Mcp(req))
 }
 
 /// Starts the GitHub leg of a sign-in: stores the flow, sets its cookie, redirects to GitHub.
 /// The flow lives [`super::Lifetimes::flow_pending`] until GitHub sends the browser back.
 pub(super) fn start_upstream(auth: &Auth, client: ClientKey, kind: FlowKind) -> Response {
+    let Some(github) = &auth.github else {
+        return pages::error(
+            StatusCode::NOT_FOUND,
+            "GitHub sign-in is not available here",
+        );
+    };
     let now = auth.now();
     let upstream_state = random_token("");
-    let (url, verifier) = auth.github.authorize_url(&upstream_state);
+    let (url, verifier) = github.authorize_url(&upstream_state);
     let pending = auth.settings.lifetimes.flow_pending;
-    let flow = Flow {
-        kind,
-        upstream_state,
-        verifier,
-        expires_s: now + pending,
-        user: None,
-        exchanging: false,
-        csrf: random_token(""),
-        client,
-        seq: 0,
-    };
+    let mut flow = Flow::new(kind, client, now + pending);
+    flow.upstream_state = upstream_state;
+    flow.verifier = verifier;
     let id = auth.flows.insert(flow, now, &auth.limits);
     let mut res = found(&url);
     res.headers_mut().insert(
@@ -613,7 +611,7 @@ pub(super) fn start_upstream(auth: &Auth, client: ClientKey, kind: FlowKind) -> 
     res
 }
 
-fn clear_flow(res: &mut Response) {
+pub(super) fn clear_flow(res: &mut Response) {
     res.headers_mut()
         .append(header::SET_COOKIE, set_cookie(FLOW_COOKIE, "", 0));
 }
@@ -627,6 +625,12 @@ pub async fn github_callback(
     RawQuery(q): RawQuery,
 ) -> Response {
     let now = auth.now();
+    let Some(github) = &auth.github else {
+        return pages::error(
+            StatusCode::NOT_FOUND,
+            "GitHub sign-in is not available here",
+        );
+    };
     let Some(flow_id) = cookie(&headers, FLOW_COOKIE) else {
         return pages::error(
             StatusCode::BAD_REQUEST,
@@ -643,7 +647,10 @@ pub async fn github_callback(
         Ok(p) => p,
         Err(why) => return pages::error(StatusCode::BAD_REQUEST, &why),
     };
-    if !get(&p, "state").is_some_and(|s| ct_eq(s, &flow.upstream_state)) {
+    // An email flow, or one whose GitHub leg has not started, has no state to match.
+    if flow.upstream_state.is_empty()
+        || !get(&p, "state").is_some_and(|s| ct_eq(s, &flow.upstream_state))
+    {
         return pages::error(
             StatusCode::BAD_REQUEST,
             "the sign-in response does not match this browser's sign-in; start again",
@@ -707,7 +714,7 @@ pub async fn github_callback(
     // exchanging, so a later callback is not refused as busy.
     let _exchanging = auth.flows.exchange_guard(&flow_id);
     let code = get(&p, "code").unwrap_or_default();
-    let user = match auth.github.finish(code, &flow.verifier).await {
+    let user = match github.finish(code, &flow.verifier).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!(error = %e, "GitHub sign-in failed");
@@ -728,11 +735,26 @@ pub async fn github_callback(
         clear_flow(&mut res);
         return res;
     }
-    // Per account, now that GitHub has said who it is: one account cannot mint grants and
-    // sessions faster than this, whatever addresses it signs in from.
+    tracing::info!(account = %account, login = %user.login, "GitHub sign-in");
+    signed_in(&auth, &flow_id, flow, Identity::Github(user), now).await
+}
+
+/// The common end of both upstream legs, once GitHub or a correct emailed code has said who
+/// the student is (and the allowlist has let them in): the per-account limit, the account
+/// record, then the consent page (MCP) or a dashboard session.
+pub(super) async fn signed_in(
+    auth: &Auth,
+    flow_id: &str,
+    flow: Flow,
+    user: Identity,
+    now: i64,
+) -> Response {
+    let account = user.store_id();
+    // Per account, now that the upstream has said who it is: one account cannot mint grants
+    // and sessions faster than this, whatever addresses it signs in from.
     if let Err(wait) = auth.account_limit.check(account.clone()) {
         tracing::info!(account = %account, "sign-in refused: too many for this account");
-        auth.flows.remove(&flow_id);
+        auth.flows.remove(flow_id);
         let mut res = pages::error(
             StatusCode::TOO_MANY_REQUESTS,
             &format!("too many sign-ins for this account; try again in {wait} s"),
@@ -745,24 +767,28 @@ pub async fn github_callback(
     }
     {
         let store = auth.store.clone();
-        let (account, id, login) = (account.clone(), user.id, user.login.clone());
-        match blocking(move || store.upsert_account(&account, id, &login, now)).await {
+        let (acc, who) = (account.clone(), user.clone());
+        let saved = blocking(move || match &who {
+            Identity::Github(u) => store.upsert_account(&acc, u.id, &u.login, now),
+            Identity::Email(u) => store.upsert_email_account(&acc, &u.address, now),
+        })
+        .await;
+        match saved {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                auth.flows.remove(&flow_id);
+                auth.flows.remove(flow_id);
                 return internal(e);
             }
             Err(res) => {
-                auth.flows.remove(&flow_id);
+                auth.flows.remove(flow_id);
                 return res;
             }
         }
     }
-    tracing::info!(account = %account, login = %user.login, "GitHub sign-in");
     match flow.kind {
         FlowKind::Mcp(req) => {
             let until = now + auth.settings.lifetimes.flow;
-            auth.flows.update(&flow_id, |f| {
+            auth.flows.update(flow_id, |f| {
                 f.user = Some(user.clone());
                 f.exchanging = false;
                 f.expires_s = until;
@@ -777,8 +803,8 @@ pub async fn github_callback(
             )
         }
         FlowKind::Dashboard { next } => {
-            auth.flows.remove(&flow_id);
-            super::session::start_session(&auth, &account, &next).await
+            auth.flows.remove(flow_id);
+            super::session::start_session(auth, &account, &next).await
         }
     }
 }

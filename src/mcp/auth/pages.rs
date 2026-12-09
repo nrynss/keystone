@@ -1,5 +1,5 @@
-//! The few server-rendered pages of the sign-in: the consent page, error pages and the
-//! sign-out page. Every value is HTML-escaped; each page carries a CSP that allows only its own
+//! The few server-rendered pages of the sign-in: the sign-in choice page (GitHub or an emailed
+//! code), the code page, the consent page, error pages and the sign-out page. Every value is HTML-escaped; each page carries a CSP that allows only its own
 //! inline style and script (by hash) and only its own forms.
 
 use axum::http::{HeaderValue, StatusCode, header};
@@ -9,9 +9,9 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::Settings;
 use super::github::GithubUser;
 use super::oauth::AuthzRequest;
+use super::{Identity, Settings};
 
 const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;\
 padding:0 1rem;color:#1d1d1f}h1{font-size:1.4rem}code,.host{font-family:ui-monospace,monospace;\
@@ -85,6 +85,96 @@ pub fn error(status: StatusCode, message: &str) -> Response {
     )
 }
 
+/// 429 with `Retry-After`, as a page.
+pub fn too_many(wait: u64, what: &str) -> Response {
+    let mut res = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!("{what}; try again in {wait} s"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
+}
+
+/// The sign-in choice page: *Continue with GitHub* (when GitHub is configured) or an address
+/// to email a code to. `github_origin` is GitHub's authorize origin, which the GitHub button's
+/// redirect needs in `form-action`.
+pub fn choose(
+    settings: &Settings,
+    csrf: &str,
+    github: bool,
+    github_origin: Option<String>,
+    problem: Option<&str>,
+    email: &str,
+) -> Response {
+    let base = esc(&settings.base);
+    let csrf = esc(csrf);
+    let gh = if github {
+        format!(
+            "<form method=\"post\" action=\"{base}/auth/github\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <div class=\"actions\"><button type=\"submit\">Continue with GitHub</button></div>\
+             </form><p>or</p>"
+        )
+    } else {
+        String::new()
+    };
+    let problem = problem
+        .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Sign in to Keystone</h1>{gh}\
+         <form method=\"post\" action=\"{base}/auth/email\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label for=\"email\">Your email address</label>\
+         <input id=\"email\" name=\"email\" type=\"email\" value=\"{email}\" maxlength=\"254\" \
+         autocomplete=\"email\" required>{problem}\
+         <div class=\"actions\"><button type=\"submit\">Email me a code</button></div></form>\
+         <p>A GitHub account and an email address are separate students here, each with its own \
+         study record.</p>",
+        email = esc(email),
+    );
+    let action = match github_origin {
+        Some(o) if github => format!("'self' {o}"),
+        _ => "'self'".to_string(),
+    };
+    page(StatusCode::OK, "Sign in", &body, &action)
+}
+
+/// The page that takes the emailed code. It reads the same whether or not a code was really
+/// sent (an address that may not sign in, or that has used up its sends, gets this page too).
+pub fn code_entry(
+    settings: &Settings,
+    csrf: &str,
+    address: &str,
+    minutes: i64,
+    problem: Option<&str>,
+) -> Response {
+    let base = esc(&settings.base);
+    let csrf = esc(csrf);
+    let problem = problem
+        .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Check your email</h1>\
+         <p>If <strong>{address}</strong> may sign in here, a 6-digit code is on its way to it. \
+         The code works once, for {minutes} minutes, in this browser only.</p>\
+         <form method=\"post\" action=\"{base}/auth/email/verify\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label for=\"code\">Code</label>\
+         <input id=\"code\" name=\"code\" inputmode=\"numeric\" pattern=\"[0-9 ]*\" \
+         maxlength=\"12\" autocomplete=\"one-time-code\" required>{problem}\
+         <div class=\"actions\"><button type=\"submit\">Sign in</button></div></form>\
+         <form method=\"post\" action=\"{base}/auth/email\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <input type=\"hidden\" name=\"email\" value=\"{address}\">\
+         <div class=\"actions\"><button type=\"submit\">Send a new code</button></div></form>",
+        address = esc(address),
+    );
+    page(StatusCode::OK, "Enter your code", &body, "'self'")
+}
+
 /// The origin of a redirect URI as a CSP source (`https://claude.ai`, `http://localhost:3118`),
 /// or `None` when CSP cannot name it: an IPv6 address (host sources have no IPv6 syntax) or an
 /// opaque origin.
@@ -139,7 +229,7 @@ pub fn not_allowed(user: &GithubUser) -> Response {
 pub fn consent(
     settings: &Settings,
     req: &AuthzRequest,
-    user: &GithubUser,
+    user: &Identity,
     csrf: &str,
     tz: &str,
     problem: Option<&str>,
@@ -188,7 +278,7 @@ pub fn consent(
          <p><strong>{name}</strong>{kind} is asking to read and change your study record \
          (concepts, questions, answers and mastery) through Keystone's study tools.</p>\
          <p>If you allow it, you are sent back to <span class=\"host\">{host}</span>.</p>{warn}\
-         <p>Signed in with GitHub as <strong>@{login}</strong> (account <code>{account}</code>).</p>\
+         <p>Signed in with {via} as <strong>{login}</strong> (account <code>{account}</code>).</p>\
          <form method=\"post\" action=\"{base}/oauth/consent\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label for=\"tz\">Your time zone (used when your study record is created; an existing \
@@ -200,7 +290,11 @@ pub fn consent(
          </form>",
         name = esc(&req.client.name),
         host = esc(&shown_origin),
-        login = esc(&user.login),
+        via = match user {
+            Identity::Github(_) => "GitHub",
+            Identity::Email(_) => "email",
+        },
+        login = esc(&user.label()),
         account = esc(&user.store_id()),
         base = esc(&settings.base),
         csrf = esc(csrf),
@@ -217,8 +311,12 @@ pub fn consent(
 
 /// The sign-out page (a form, so signing out is a POST with a CSRF token).
 pub fn logout(settings: &Settings, login: Option<&str>, csrf: &str) -> Response {
+    // A GitHub login is shown as `@login`, an email account's label (its address) as it is.
     let who = login
-        .map(|l| format!(" as <strong>@{}</strong>", esc(l)))
+        .map(|l| {
+            let at = if l.contains('@') { "" } else { "@" };
+            format!(" as <strong>{at}{}</strong>", esc(l))
+        })
         .unwrap_or_default();
     page(
         StatusCode::OK,
