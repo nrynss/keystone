@@ -527,7 +527,7 @@ impl Allowlist {
         let address = email::canonical(address);
         let domain = email::domain_of(&address);
         self.is_empty()
-            || self.emails.iter().any(|a| *a == address)
+            || self.emails.contains(&address)
             || self.domains.iter().any(|d| d == domain)
     }
 
