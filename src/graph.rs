@@ -243,6 +243,74 @@ pub fn add_concepts(
     Ok(added)
 }
 
+/// Consolidate source into target while retaining questions, history, materials and edges.
+/// The target's identity and mastery fields remain authoritative.
+pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Result<usize> {
+    Ok(change(conn, |conn| {
+        check_concepts_exist(conn, [source, target])?;
+        if source == target {
+            return Err(Error::SelfRequires(source.into()));
+        }
+        let edges = queries::LIST_REQUIRES.run(conn, Default::default())?;
+        let mut moved = Vec::new();
+        for row in &edges.rows {
+            let (a, b) = (id_of(&row[0])?, id_of(&row[1])?);
+            if a == source || b == source {
+                let new_a = if a == source {
+                    target.to_string()
+                } else {
+                    a.clone()
+                };
+                let new_b = if b == source {
+                    target.to_string()
+                } else {
+                    b.clone()
+                };
+                moved.push((a, b, new_a, new_b));
+            }
+        }
+        for (a, b, _, _) in &moved {
+            queries::DELETE_REQUIRES.run_applied(conn, params([("from", s(a)), ("to", s(b))]))?;
+        }
+        for (_, _, a, b) in &moved {
+            if a != b {
+                create_requires(conn, a, b)?;
+            }
+        }
+        let args = || params([("source", s(source)), ("target", s(target))]);
+        for q in [
+            queries::MERGE_QUESTIONS,
+            queries::MERGE_HISTORY,
+            queries::MERGE_MATERIALS,
+            queries::MERGE_RELATED_OUT,
+            queries::MERGE_RELATED_IN,
+            queries::MERGE_RELATED_BETWEEN,
+        ] {
+            match q.run(conn, args()) {
+                Ok(_) | Err(Error::NotApplied { .. }) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        queries::MERGE_DELETE.run_applied(conn, params([("source", s(source))]))?;
+        Ok(())
+    })?
+    .1)
+}
+
+/// Link two distinct concepts without changing prerequisites or mastery.
+/// Callers must serialize this with other writers for the same store; MCP does so.
+pub fn link_concepts(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
+    check_concepts_exist(conn, [from, to])?;
+    if from == to {
+        return Err(Error::SelfRequires(from.into()));
+    }
+    let (from, to) = if from < to { (from, to) } else { (to, from) };
+    flag(
+        &queries::LINK_RELATED.run_applied(conn, params([("from", s(from)), ("to", s(to))]))?,
+        "created",
+    )
+}
+
 /// Adds `(from)-[:REQUIRES]->(to)` (`to` is a prerequisite of `from`) and recomputes
 /// `dependents`, in one transaction. Returns the number of concepts whose `dependents` changed.
 /// Refused with [`Error::UnknownConcept`], [`Error::SelfRequires`] or [`Error::Cycle`]; an edge

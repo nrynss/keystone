@@ -236,6 +236,8 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
             "due_for_review",
             "get_question",
             "grade_free_text",
+            "link_concepts",
+            "merge_concepts",
             "next_to_study",
             "progress",
             "recall",
@@ -2237,4 +2239,164 @@ async fn recall_with_another_models_embedder_is_keyword_and_graph_with_a_note() 
     assert_eq!(ids, ["ratios", "fractions"], "{r}");
     assert_eq!(r["results"][0]["signals"]["cosine"], Json::Null);
     fx.tools.syncer().stop(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn merge_and_link_are_available_through_mcp() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    ok(&fx, "add_questions", json!({"questions":[{"kind":"numeric", "id":"q-merge", "concept_id":"fractions", "prompt":"Number?", "value":1234.5678}]})).await;
+    ok(
+        &fx,
+        "submit_answer",
+        json!({"question_id":"q-merge", "answer":"1234.5678"}),
+    )
+    .await;
+    let linked = ok(
+        &fx,
+        "link_concepts",
+        json!({"source":"fractions", "target":"percentages"}),
+    )
+    .await;
+    assert_eq!(linked["created"], true);
+    let retry = ok(
+        &fx,
+        "link_concepts",
+        json!({"source":"percentages", "target":"fractions"}),
+    )
+    .await;
+    assert_eq!(retry["created"], false);
+    let merged = ok(
+        &fx,
+        "merge_concepts",
+        json!({"source":"fractions", "target":"ratios"}),
+    )
+    .await;
+    assert_eq!(merged["target"], "ratios");
+    assert!(!merged.to_string().contains("1234.5678"));
+    let question = ok(&fx, "get_question", json!({"question_id":"q-merge"})).await;
+    assert!(!question.to_string().contains("1234.5678"));
+    assert_eq!(question["concept_id"], "ratios");
+
+    let store = fx.manager.store("ann").unwrap();
+    let mut conn = store.connect().unwrap();
+    let n = conn.query("MATCH (:Concept) RETURN count(*)").unwrap();
+    assert_eq!(n.rows[0][0], keystone::relate::Value::Int(2));
+    let history = conn
+        .query("MATCH (:MasteryChange)-[:OF]->(:Concept {id:'ratios'}) RETURN count(*)")
+        .unwrap();
+    assert_eq!(history.rows[0][0], keystone::relate::Value::Int(1));
+    let evidence = conn.query("MATCH (:MasteryChange)-[:OF]->(:Concept {id:'ratios'}), (:MasteryChange)-[:EVIDENCE]->(:Answer) RETURN count(*)").unwrap();
+    assert_eq!(evidence.rows[0][0], keystone::relate::Value::Int(1));
+    let answers = conn.query("MATCH (:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(:Concept {id:'ratios'}) RETURN count(*)").unwrap();
+    assert_eq!(answers.rows[0][0], keystone::relate::Value::Int(1));
+    let links = conn
+        .query("MATCH (:Concept)-[:RELATED_TO]->(:Concept) RETURN count(*)")
+        .unwrap();
+    assert_eq!(links.rows[0][0], keystone::relate::Value::Int(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_concepts_suggests_duplicates_without_merging() {
+    let fx = fixture_with(hash_opts()).await;
+    ok(&fx, "add_concepts", json!({"concepts":[{"id":"a", "name":"Equivalent fractions", "description":"Parts of a whole"}]})).await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    let added = ok(&fx, "add_concepts", json!({"concepts":[{"id":"b", "name":"Equivalent fractions", "description":"Parts of a whole"}]})).await;
+    assert_eq!(added["duplicate_search"], "available");
+    assert_eq!(added["duplicate_candidates"][0]["candidate_id"], "a");
+    assert_eq!(added["duplicate_candidates"][0]["concept_id"], "b");
+    assert!(
+        added["duplicate_candidates"][0]["similarity"]
+            .as_f64()
+            .unwrap()
+            > 0.99
+    );
+    let store = fx.manager.store("ann").unwrap();
+    let mut conn = store.connect().unwrap();
+    assert_eq!(
+        conn.query("MATCH (:Concept) RETURN count(*)").unwrap().rows[0][0],
+        keystone::relate::Value::Int(2)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_lookup_does_not_block_committed_add_when_model_stalls() {
+    let hash = HashEmbedder::new(HASH_DIM);
+    let open = Arc::new(AtomicBool::new(true));
+    let fx = fixture_with(Opts {
+        contract: hash.contract().clone(),
+        syncer: Some(EmbedderSource::Ready(Arc::new(Gated {
+            inner: hash,
+            open: open.clone(),
+        }))),
+        ..Opts::default()
+    })
+    .await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts":[{"id":"a", "name":"Fractions"}]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    open.store(false, Ordering::SeqCst);
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        ok(
+            &fx,
+            "add_concepts",
+            json!({"concepts":[{"id":"b", "name":"Fractions"}]}),
+        ),
+    )
+    .await;
+    let retry = tokio::time::timeout(
+        Duration::from_secs(2),
+        ok(
+            &fx,
+            "add_concepts",
+            json!({"concepts":[{"id":"a", "name":"Fractions"}]}),
+        ),
+    )
+    .await;
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(
+        retry.expect("retry performed candidate inference")["duplicate_search"],
+        "available"
+    );
+    let result = result.expect("candidate inference held up the committed write");
+    assert_eq!(result["duplicate_search"], "unavailable");
+    assert_eq!(result["new_concepts"][0]["id"], "b");
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidates_are_filtered_before_result_limit() {
+    let fx = fixture_with(hash_opts()).await;
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts":[{"id":"old", "name":"Fractions"}]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    let concepts: Vec<_> = (0..25)
+        .map(|i| json!({"id":format!("new-{i}"), "name":"Fractions"}))
+        .collect();
+    let result = ok(&fx, "add_concepts", json!({"concepts":concepts})).await;
+    assert_eq!(result["duplicate_search"], "available");
+    assert!(
+        result["duplicate_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["concept_id"] == "new-0" && c["candidate_id"] == "old")
+    );
 }

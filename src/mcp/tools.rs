@@ -132,6 +132,18 @@ pub struct AddConceptsInput {
     pub concepts: Vec<ConceptInput>,
 }
 
+/// Two concept IDs for an explicit merge or related link.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConceptPairInput {
+    /// Source concept (removed by merge).
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub source: String,
+    /// Surviving concept for merge, or other endpoint for link.
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub target: String,
+}
+
 /// One option of a multiple-choice question.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -419,6 +431,7 @@ pub struct Tools {
     syncer: Syncer,
     gate: Gate,
     writers: WriterLocks,
+    duplicate_inference: Arc<Semaphore>,
 }
 
 /// One writer at a time per student.
@@ -497,6 +510,7 @@ impl Tools {
             syncer,
             gate: Gate::new(),
             writers: WriterLocks::default(),
+            duplicate_inference: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -698,6 +712,7 @@ impl Tools {
             });
         }
         let now = self.now()?;
+        let candidate_inputs = concepts.clone();
         // The graph change only; vectors are written by the background sync, never here
         // (a sync has no cap and holds the connection while the model runs).
         let added = self
@@ -708,7 +723,16 @@ impl Tools {
         if !added.new_concepts.is_empty() || !added.new_edges.is_empty() {
             self.feed.publish(student, ChangeKind::Graph);
         }
+        // Queue sync immediately; candidate matching is advisory, bounded and does not
+        // hold a connection during inference. Timed-out inference retains its single permit.
         self.syncer.request(student);
+        let (duplicates, duplicate_search) = self
+            .duplicate_candidates(
+                student,
+                candidate_inputs,
+                added.new_concepts.iter().cloned().collect(),
+            )
+            .await;
         let concept =
             |id: &String| self.with_links(json!({ "id": id }), self.concept_links(student, id));
         let edge = |(from, to): &(String, String)| json!({ "concept": from, "requires": to });
@@ -719,11 +743,102 @@ impl Tools {
                 "new_requires": added.new_edges.iter().map(edge).collect::<Vec<_>>(),
                 "existing_requires": added.existing_edges.iter().map(edge).collect::<Vec<_>>(),
                 "dependents_changed": added.dependents_changed,
+                "duplicate_candidates": duplicates,
+                "duplicate_search": duplicate_search,
                 "embedding": if self.syncer.enabled() { "queued" } else { "off" },
                 "note": "existing concepts keep their stored name and description",
             }),
             self.student_links(student),
         ))
+    }
+
+    /// Advisory vector matches: one bounded lookup at a time, with no store held during inference.
+    async fn duplicate_candidates(
+        &self,
+        student: &str,
+        candidate_inputs: Vec<NewConcept>,
+        new_ids: BTreeSet<String>,
+    ) -> (Vec<Json>, &'static str) {
+        let embedder = self.syncer.embedder();
+        if new_ids.is_empty() {
+            return (Vec::new(), "available");
+        }
+        let permit = match self.duplicate_inference.clone().try_acquire_owned() {
+            Ok(permit) => Arc::new(permit),
+            Err(_) => return (Vec::new(), "unavailable"),
+        };
+        if let Some(embedder) = embedder {
+            let result = tokio::time::timeout(Duration::from_millis(500), async {
+                let ids = new_ids.clone();
+                let check_embedder = embedder.clone();
+                let check_permit = permit.clone();
+                let eligible = self.with_store(student, move |conn| {
+                    let _permit = check_permit;
+                    crate::embed::check_contract(conn, &*check_embedder)?;
+                    let state = queries::VECTOR_EMBEDDING_STATE.run(conn, Default::default())?;
+                    Ok(state.rows.iter().any(|row| match (&row[0], &row[1], &row[2], &row[3], &row[4]) {
+                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Bool(true)) =>
+                            !ids.contains(id.as_ref()) && text.as_ref() == crate::embed::concept_text(name, desc),
+                        _ => false,
+                    }))
+                }).await?;
+                if !eligible || new_ids.is_empty() { return Ok::<_, ToolError>(Vec::new()); }
+                let selected: Vec<_> = candidate_inputs.into_iter().filter(|c| new_ids.contains(&c.id)).take(20).collect();
+                let texts: Vec<_> = selected.iter().map(|c| crate::embed::concept_text(&c.name, &c.description)).collect();
+                let model_permit = permit.clone();
+                let vectors = tokio::task::spawn_blocking(move || {
+                    let _permit = model_permit;
+                    crate::embed::embed(&*embedder, &texts)
+                }).await.map_err(|_| ToolError::internal())??;
+                let snapshot_permit = permit.clone();
+                self.with_store(student, move |conn| {
+                    let _permit = snapshot_permit;
+                    Ok(crate::embed::duplicate_matches(conn, &new_ids, &selected, &vectors)?
+                        .into_iter().map(|(concept_id, candidate_id, name, similarity)|
+                            json!({"concept_id": concept_id, "candidate_id": candidate_id, "name": name, "similarity": similarity})
+                        ).collect())
+                }).await
+            }).await;
+            match result {
+                Ok(Ok(candidates)) => (candidates, "available"),
+                _ => (Vec::new(), "unavailable"),
+            }
+        } else {
+            (Vec::new(), "unavailable")
+        }
+    }
+
+    /// Explicitly merge source into target; target retains its identity and mastery fields.
+    pub async fn merge_concepts(&self, student: &str, input: ConceptPairInput) -> ToolResult {
+        check_id("concept", &input.source)?;
+        check_id("concept", &input.target)?;
+        let source = input.source.clone();
+        let target = input.target.clone();
+        let changed = self
+            .with_writer(student, move |conn| {
+                Ok(graph::merge_concepts(conn, &source, &target)?)
+            })
+            .await?;
+        self.feed.publish(student, ChangeKind::Graph);
+        self.syncer.request(student);
+        Ok(json!({"source": input.source, "target": input.target, "dependents_changed": changed}))
+    }
+
+    /// Explicitly mark two concepts as related.
+    pub async fn link_concepts(&self, student: &str, input: ConceptPairInput) -> ToolResult {
+        check_id("concept", &input.source)?;
+        check_id("concept", &input.target)?;
+        let source = input.source.clone();
+        let target = input.target.clone();
+        let created = self
+            .with_writer(student, move |conn| {
+                Ok(graph::link_concepts(conn, &source, &target)?)
+            })
+            .await?;
+        if created {
+            self.feed.publish(student, ChangeKind::Graph);
+        }
+        Ok(json!({"source": input.source, "target": input.target, "created": created}))
     }
 
     // add_questions -----------------------------------------------------------------------------

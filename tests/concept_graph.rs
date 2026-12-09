@@ -739,10 +739,73 @@ fn only_graph_rs_writes_requires_edges() {
                     "src/{rel} mentions {name}: write REQUIRES edges through src/graph.rs"
                 );
             }
+            // Inspect ordinary Rust string literals too, so inline Cypher cannot bypass
+            // the named-query allowlist. Escaped characters remain inside the literal.
+            let mut chars = text.chars();
+            while let Some(ch) = chars.next() {
+                if ch != '"' {
+                    continue;
+                }
+                let mut literal = String::new();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next) = chars.next() {
+                            literal.push(next);
+                        }
+                        continue;
+                    }
+                    if ch == '"' {
+                        break;
+                    }
+                    literal.push(ch);
+                }
+                let literal = literal.to_lowercase();
+                let words: Vec<_> = literal
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .collect();
+                assert!(
+                    !(words.contains(&"requires")
+                        && ["create", "merge", "delete"]
+                            .iter()
+                            .any(|w| words.contains(w))),
+                    "inline REQUIRES write in src/{rel}"
+                );
+            }
             checked += 1;
         }
     }
     assert!(checked >= 4, "scanned {checked} files");
+    // Classify every query file, including unregistered additions: a new merge query
+    // must not silently become an unsanctioned REQUIRES writer.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let allowed = ["create_requires", "delete_requires"];
+    for entry in std::fs::read_dir(root.join("queries")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("cypher") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let q = queries::Query {
+            name: "audit",
+            text: Box::leak(text.into_boxed_str()),
+        };
+        let code = q.code().to_uppercase();
+        let words: Vec<_> = code
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .collect();
+        if q.is_write()
+            && words.contains(&"REQUIRES")
+            && ["CREATE", "MERGE", "DELETE"]
+                .iter()
+                .any(|w| words.contains(w))
+        {
+            assert!(
+                allowed.contains(&name),
+                "unreviewed REQUIRES writer: {name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -924,4 +987,116 @@ fn bench_layer_query_and_dependents_recompute() {
             edges.len()
         );
     }
+}
+
+#[test]
+fn merge_rewires_edges_and_related_links_atomically() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("a", &[], &[]),
+            concept("b", &["a"], &[]),
+            concept("c", &["b"], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    assert!(graph::link_concepts(&mut st.conn, "a", "c").unwrap());
+    assert!(!graph::link_concepts(&mut st.conn, "c", "a").unwrap());
+    graph::merge_concepts(&mut st.conn, "a", "b").unwrap();
+    assert_eq!(count(&mut st.conn, "MATCH (:Concept) RETURN count(*)"), 2);
+    assert_eq!(
+        count(
+            &mut st.conn,
+            "MATCH (:Concept)-[:RELATED_TO]->(:Concept) RETURN count(*)"
+        ),
+        1
+    );
+    assert_eq!(dependents(&mut st.conn), want(&[("b", 1), ("c", 0)]));
+    audit(&mut st.conn);
+}
+
+#[test]
+fn merge_refuses_indirect_cycle_and_rolls_back() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("a", &[], &[]),
+            concept("b", &["a"], &[]),
+            concept("c", &["b"], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    assert!(graph::merge_concepts(&mut st.conn, "a", "c").is_err());
+    assert_eq!(count(&mut st.conn, "MATCH (:Concept) RETURN count(*)"), 3);
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:REQUIRES]->() RETURN count(*)"),
+        2
+    );
+    audit(&mut st.conn);
+}
+
+#[test]
+fn merge_refuses_unknown_incident_edges() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[concept("a", &[], &[]), concept("b", &[], &[])],
+        NOW,
+    )
+    .unwrap();
+    st.conn
+        .query("MATCH (a:Concept {id:'a'}), (b:Concept {id:'b'}) CREATE (a)-[:FUTURE_KIND]->(b)")
+        .unwrap();
+    assert!(graph::merge_concepts(&mut st.conn, "a", "b").is_err());
+    assert_eq!(count(&mut st.conn, "MATCH (:Concept) RETURN count(*)"), 2);
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:FUTURE_KIND]->() RETURN count(*)"),
+        1
+    );
+}
+
+#[test]
+fn failed_merge_rolls_back_joined_transaction_including_prior_writes() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("a", &[], &[]),
+            concept("b", &["a"], &[]),
+            concept("c", &["b"], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    st.conn.begin().unwrap();
+    queries::CREATE_CONCEPT
+        .run_applied(
+            &mut st.conn,
+            params([
+                ("id", s("prior")),
+                ("name", s("prior")),
+                ("description", s("")),
+                ("now", s(NOW)),
+            ]),
+        )
+        .unwrap();
+    assert!(matches!(
+        graph::merge_concepts(&mut st.conn, "a", "c"),
+        Err(Error::RolledBack { .. })
+    ));
+    assert!(!st.conn.in_transaction());
+    assert_eq!(count(&mut st.conn, "MATCH (:Concept) RETURN count(*)"), 3);
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:REQUIRES]->() RETURN count(*)"),
+        2
+    );
+    audit(&mut st.conn);
 }

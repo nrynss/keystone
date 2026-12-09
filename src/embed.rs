@@ -642,6 +642,74 @@ pub fn search_concepts<E: Embedder + ?Sized>(
     Ok(out)
 }
 
+/// Finds advisory duplicates from a single current snapshot. The query vectors were embedded
+/// outside the store. Only unchanged source concepts and current vectors outside this batch
+/// participate; every eligible vector is ranked before truncation.
+pub fn duplicate_matches(
+    conn: &mut Connection,
+    new_ids: &std::collections::BTreeSet<String>,
+    sources: &[NewConcept],
+    vectors: &[Vec<f32>],
+) -> Result<Vec<(String, String, String, f64)>> {
+    let state = queries::DUPLICATE_VECTOR_STATE.run(conn, Default::default())?;
+    let mut current = std::collections::BTreeMap::new();
+    let mut candidates = Vec::new();
+    for row in state.rows {
+        if let (Value::String(id), Value::String(name), Value::String(desc)) =
+            (&row[0], &row[1], &row[2])
+        {
+            let text = concept_text(name, desc);
+            current.insert(id.to_string(), text.clone());
+            if new_ids.contains(id.as_ref()) {
+                continue;
+            }
+            if let (Value::String(indexed), Value::Vector { coords, .. }) = (&row[3], &row[4])
+                && indexed.as_ref() == text
+            {
+                let vector = coords.to_f64_vec();
+                let norm = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if norm > 0.0 && norm.is_finite() {
+                    candidates.push((id.to_string(), name.to_string(), vector, norm));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (source, vector) in sources.iter().zip(vectors) {
+        if current.get(&source.id) != Some(&concept_text(&source.name, &source.description)) {
+            continue;
+        }
+        let norm = vector
+            .iter()
+            .map(|x| f64::from(*x).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if norm == 0.0 || !norm.is_finite() {
+            continue;
+        }
+        let mut hits = Vec::new();
+        for (id, name, other, other_norm) in &candidates {
+            if other.len() != vector.len() {
+                continue;
+            }
+            let dot: f64 = vector
+                .iter()
+                .zip(other)
+                .map(|(a, b)| f64::from(*a) * b)
+                .sum();
+            let score = ((1.0 + dot / (norm * other_norm)) / 2.0).clamp(0.0, 1.0);
+            if score.is_finite() {
+                hits.push((score, id, name));
+            }
+        }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        for (score, id, name) in hits.into_iter().take(5) {
+            out.push((source.id.clone(), id.clone(), name.clone(), score));
+        }
+    }
+    Ok(out)
+}
+
 /// The concepts nearest to `text` by vector alone, most similar first, at most `limit` (capped
 /// at [`MAX_RESULTS`]); `score` is the similarity. For duplicate candidates: similar concepts
 /// score close to true duplicates, so the caller (the student's AI) decides. Concepts without a

@@ -451,6 +451,14 @@ queries! {
     RECORD_MASTERY_CHANGE => "record_mastery_change",
     MASTERY_TOUCH_TIMESTAMPS => "mastery_touch_timestamps",
     MASTERY_SET_REVIEW_INTERVAL => "mastery_set_review_interval",
+    MERGE_QUESTIONS => "merge_questions",
+    MERGE_HISTORY => "merge_history",
+    MERGE_MATERIALS => "merge_materials",
+    MERGE_RELATED_OUT => "merge_related_out",
+    MERGE_RELATED_IN => "merge_related_in",
+    MERGE_RELATED_BETWEEN => "merge_related_between",
+    MERGE_DELETE => "merge_delete",
+    LINK_RELATED => "link_related",
     // Reads.
     READ_CONCEPT => "read_concept",
     LIST_CONCEPTS => "list_concepts",
@@ -478,6 +486,7 @@ queries! {
     // `schema::apply` after the Meta node, sized from it, so it is not in `SCHEMA`.
     VECTOR_CONCEPT_INDEX => "vector_concept_index",
     VECTOR_INDEX_CONFIG => "vector_index_config",
+    DUPLICATE_VECTOR_STATE => "duplicate_vector_state",
     VECTOR_EMBEDDING_STATE => "vector_embedding_state",
     VECTOR_SET_EMBEDDINGS => "vector_set_embeddings",
     VECTOR_SEARCH_NEAREST => "vector_search_nearest",
