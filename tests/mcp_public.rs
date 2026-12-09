@@ -2898,3 +2898,124 @@ async fn mcp_session_starts_are_rate_limited_per_account() {
     assert_eq!(open_session(&p, &tb.access).await.0, 200, "per account");
     p.server.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_request_limit_isolated_and_refills() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.public.as_mut().unwrap().limits.account_requests =
+            Rate::new(1, Duration::from_millis(500));
+    })
+    .await;
+    let c = register(&p, CALLBACK).await;
+    let a = sign_in(&p, &c, (201, "accounta")).await;
+    let b = sign_in(&p, &c, (202, "accountb")).await;
+    assert_eq!(open_session(&p, &a.access).await.0, StatusCode::OK);
+    let res = post_mcp(&p, &[("authorization", &format!("Bearer {}", a.access))]).await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res.headers().contains_key("retry-after"));
+    assert_eq!(open_session(&p, &b.access).await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    assert_eq!(open_session(&p, &a.access).await.0, StatusCode::OK);
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unfinished_session_expires_but_initialized_session_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.public.as_mut().unwrap().limits.mcp_initialize_timeout = Duration::from_millis(200);
+    })
+    .await;
+    let c = register(&p, CALLBACK).await;
+    let a = sign_in(&p, &c, (203, "accountc")).await;
+    let (_, abandoned) = open_session(&p, &a.access).await;
+    let (_, initialized) = open_session(&p, &a.access).await;
+    let abandoned = abandoned.unwrap();
+    let initialized = initialized.unwrap();
+    assert!(
+        on_session(&p, reqwest::Method::POST, &a.access, &initialized)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        on_session(&p, reqwest::Method::POST, &a.access, &abandoned)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        on_session(&p, reqwest::Method::POST, &a.access, &initialized)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_public_constructor_sets_quotas_and_rejects_late_configuration() {
+    use keystone::dashboard::ChangeFeed;
+    use keystone::mcp::http::{HttpOptions, McpHttp};
+    use keystone::mcp::{Ids, Syncer, Tools};
+    use keystone::store::StoreManager;
+    let dir = tempfile::tempdir().unwrap();
+    let (gh_addr, _) = start_github().await;
+    let mut config = PublicConfig::new(HOST);
+    config.github = Some(github_config(gh_addr));
+    config.client_ip_header = Some(IP_HEADER.into());
+    config.limits.max_stores = 1;
+    config.limits.store_concepts = 1;
+    let auth = auth::Auth::start(&config, dir.path(), "UTC").unwrap();
+    let manager = Arc::new(StoreManager::new(dir.path(), 2, Default::default()).unwrap());
+    let tools = Arc::new(Tools::new(
+        manager.clone(),
+        ChangeFeed::new(),
+        Arc::new(|| "2026-12-01T00:00:00Z".into()),
+        Ids::new("test"),
+        None,
+        Syncer::disabled(),
+    ));
+    let http = McpHttp::public(tools.clone(), auth.clone(), HttpOptions::default()).unwrap();
+    // Repeating the identical configuration is allowed.
+    let second = McpHttp::public(tools.clone(), auth.clone(), HttpOptions::default()).unwrap();
+    tools.open_student("first", None).await.unwrap();
+    assert_eq!(
+        tools.open_student("second", None).await.unwrap_err().code,
+        "quota_exceeded"
+    );
+    let input = serde_json::from_value(json!({"concepts":[{"id":"a","name":"A"}]})).unwrap();
+    tools.add_concepts("first", input).await.unwrap();
+    let input = serde_json::from_value(json!({"concepts":[{"id":"b","name":"B"}]})).unwrap();
+    assert_eq!(
+        tools.add_concepts("first", input).await.unwrap_err().code,
+        "quota_exceeded"
+    );
+    http.close();
+    second.close();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Arc::new(StoreManager::new(other_dir.path(), 2, Default::default()).unwrap());
+    other.store("already-open").unwrap();
+    let other_tools = Arc::new(Tools::new(
+        other.clone(),
+        ChangeFeed::new(),
+        Arc::new(|| "2026-12-01T00:00:00Z".into()),
+        Ids::new("test"),
+        None,
+        Syncer::disabled(),
+    ));
+    let err = match McpHttp::public(other_tools, auth.clone(), HttpOptions::default()) {
+        Ok(_) => panic!("late configuration accepted"),
+        Err(e) => e,
+    };
+    assert!(err.contains("before opening"), "{err}");
+    auth.shutdown().await;
+}

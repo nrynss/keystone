@@ -2400,3 +2400,75 @@ async fn candidates_are_filtered_before_result_limit() {
             .any(|c| c["concept_id"] == "new-0" && c["candidate_id"] == "old")
     );
 }
+
+#[tokio::test]
+async fn per_store_quotas_preserve_existing_concepts_and_isolate_students() {
+    let fx = fixture().await;
+    fx.tools.set_quotas(1, 1, 1).unwrap();
+    let concept = json!({"concepts":[{"id":"one","name":"One"}]});
+    ok(&fx, "add_concepts", concept.clone()).await;
+    ok(&fx, "add_concepts", concept).await;
+    assert_eq!(
+        refused(
+            &fx,
+            "add_concepts",
+            json!({"concepts":[{"id":"two","name":"Two"}]})
+        )
+        .await
+        .0,
+        "quota_exceeded"
+    );
+    let question = json!({"questions":[{"kind":"free_text","id":"q1","concept_id":"one","prompt":"Explain","rubric":"Reason"}]});
+    ok(&fx, "add_questions", question).await;
+    assert_eq!(refused(&fx, "add_questions", json!({"questions":[{"kind":"free_text","id":"q2","concept_id":"one","prompt":"Explain","rubric":"Reason"}]})).await.0, "quota_exceeded");
+    ok(
+        &fx,
+        "submit_answer",
+        json!({"question_id":"q1","answer":"One"}),
+    )
+    .await;
+    assert_eq!(
+        refused(
+            &fx,
+            "submit_answer",
+            json!({"question_id":"q1","answer":"Two"})
+        )
+        .await
+        .0,
+        "quota_exceeded"
+    );
+    let other = connect(&fx.tools, "bob").await;
+    let result = call_raw(
+        &other,
+        "add_concepts",
+        json!({"concepts":[{"id":"other","name":"Other"}]}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false));
+}
+
+#[tokio::test]
+async fn logical_bytes_refuse_atomic_tool_batch_and_keep_reads_working() {
+    let fx = fixture().await;
+    fx.manager.set_quotas(10, 128 * 1024).unwrap();
+    ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts":[{"id":"seed","name":"Seed"}]}),
+    )
+    .await;
+    let batch: Vec<_> = (0..100).map(|n| json!({"id": format!("c{n}"), "name": format!("Concept {n}"), "description": "x".repeat(4000)})).collect();
+    let (code, _) = refused(&fx, "add_concepts", json!({"concepts": batch})).await;
+    assert_eq!(code, "quota_exceeded");
+    let count = fx
+        .tools
+        .with_store("ann", |conn| {
+            Ok(queries::LIST_CONCEPTS
+                .run(conn, Default::default())?
+                .rows
+                .len())
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "the rejected batch must leave the seed alone");
+}

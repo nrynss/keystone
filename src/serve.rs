@@ -153,12 +153,6 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
             })),
         ),
     };
-    if syncer.enabled() {
-        // Repair any backlog (concepts never embedded) in the background.
-        for student in manager.students()? {
-            syncer.request(&student);
-        }
-    }
     let tools = Arc::new(Tools::new(
         manager.clone(),
         feed.clone(),
@@ -182,7 +176,7 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
             (mcp, app)
         }
         Some(auth) => {
-            let mcp = McpHttp::public(tools.clone(), auth.clone(), cfg.http);
+            let mcp = McpHttp::public(tools.clone(), auth.clone(), cfg.http)?;
             let app = mcp
                 .router()
                 .merge(auth.router())
@@ -195,6 +189,12 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
             (mcp, app)
         }
     };
+    if syncer.enabled() {
+        // Repair any backlog (concepts never embedded) in the background.
+        for student in manager.students()? {
+            syncer.request(&student);
+        }
+    }
     let (stop_http, stopped) = oneshot::channel::<()>();
     let task = match &auth {
         None => tokio::spawn(async move {

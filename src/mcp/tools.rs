@@ -432,6 +432,7 @@ pub struct Tools {
     gate: Gate,
     writers: WriterLocks,
     duplicate_inference: Arc<Semaphore>,
+    quotas: std::sync::OnceLock<(usize, usize, usize)>,
 }
 
 /// One writer at a time per student.
@@ -511,6 +512,28 @@ impl Tools {
             gate: Gate::new(),
             writers: WriterLocks::default(),
             duplicate_inference: Arc::new(Semaphore::new(1)),
+            quotas: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn set_quotas(
+        &self,
+        concepts: usize,
+        questions: usize,
+        answers: usize,
+    ) -> Result<(), String> {
+        let values = (concepts, questions, answers);
+        if let Some(current) = self.quotas.get() {
+            return if *current == values {
+                Ok(())
+            } else {
+                Err("tool quotas already configured differently".into())
+            };
+        }
+        match self.quotas.set(values) {
+            Ok(()) => Ok(()),
+            Err(_) if self.quotas.get() == Some(&values) => Ok(()),
+            Err(_) => Err("tool quotas already configured differently".into()),
         }
     }
 
@@ -713,10 +736,23 @@ impl Tools {
         }
         let now = self.now()?;
         let candidate_inputs = concepts.clone();
+        let cap = self.quotas.get().map(|q| q.0);
         // The graph change only; vectors are written by the background sync, never here
         // (a sync has no cap and holds the connection while the model runs).
         let added = self
             .with_writer(student, move |conn| {
+                if let Some(cap) = cap {
+                    let existing = crate::quota::count(conn, "concept")?;
+                    let mut new = 0usize;
+                    for concept in &concepts {
+                        if !crate::quota::concept_exists(conn, &concept.id)? {
+                            new += 1;
+                        }
+                    }
+                    if existing.saturating_add(new) > cap && new > 0 {
+                        return Err(ToolError::new("quota_exceeded", "concept quota reached"));
+                    }
+                }
                 Ok(graph::add_concepts(conn, &[], &concepts, &now)?)
             })
             .await?;
@@ -862,7 +898,12 @@ impl Tools {
             .iter()
             .map(|q| (q.id.clone(), q.concept_id.clone(), q.key.kind()))
             .collect();
+        let cap = self.quotas.get().map(|q| q.1);
         self.with_writer(student, move |conn| {
+            if let Some(cap) = cap {
+                let count = crate::quota::count(conn, "question")?;
+                if count.saturating_add(questions.len()) > cap { return Err(ToolError::new("quota_exceeded", "question quota reached")); }
+            }
             // One transaction: all or nothing.
             conn.begin().map_err(crate::Error::from)?;
             let result = (|| -> Result<(), ToolError> {
@@ -1025,8 +1066,15 @@ impl Tools {
         let change_id = self.ids.next("mc");
         let qid = input.question_id;
         let verbatim = input.answer;
+        let cap = self.quotas.get().map(|q| q.2);
         let (question, done) = self
             .with_writer(student, move |conn| {
+                if let Some(cap) = cap {
+                    let count = crate::quota::count(conn, "answer")?;
+                    if count >= cap {
+                        return Err(ToolError::new("quota_exceeded", "answer quota reached"));
+                    }
+                }
                 let question = grade::get_question(conn, &qid)?;
                 // Records the answer through grade::submit_answer and evaluates the ladder, in
                 // one transaction it commits itself (no transaction is open here).

@@ -575,6 +575,11 @@ within range rather than refused when extreme: durations (periods, `read_timeout
 | Completed sign-ins per account (MCP and dashboard), checked after GitHub | `account_signins` | `10/120s` (429 page with `Retry-After`; nothing is created) |
 | Live grants per account: a new sign-in revokes the oldest grant and all its tokens. **claude.ai registers a new client, and so makes a new grant, for every new connection** (and Claude Code for every `/mcp` sign-in), so an account's 21st connection silently signs out its oldest one, which then has to sign in again | `grants_per_account` | 20 |
 | Live MCP sessions per account: a new `initialize` closes the account's oldest session (its event stream ends and its place is freed), so one account cannot fill the server-wide `--max-sessions` cap | `mcp_sessions_per_account` | 8 |
+| Authenticated MCP HTTP requests and dashboard API requests share one account budget | `account_requests` | `120/500ms` (429 `rate_limited` with `Retry-After`) |
+| Time to send the initialized notification after opening an MCP session | `mcp_initialize_timeout` | `15s`; an unfinished session is closed |
+| Student stores, server-wide | `max_stores` | 10 000 |
+| Logical graph bytes per store | `store_bytes` | 64 MiB |
+| Concepts, questions, answers per store | `store_concepts`, `store_questions`, `store_answers` | 10 000, 50 000, 100 000 |
 | New MCP sessions (`initialize`) per account | `mcp_inits` | `20/3s` (429 `rate_limited` with `Retry-After`) |
 | Dashboard sessions per account: a new one ends the oldest (and its event streams) | `sessions_per_account` | 10 |
 | Dashboard event streams per account | `streams_per_account` | 4 (429 `too_many_streams`) |
@@ -582,6 +587,10 @@ within range rather than refused when extreme: durations (periods, `read_timeout
 | Open connections | `max_connections` | 4096 (at most 65 536) |
 | OAuth request bodies | (fixed) | 16 KiB (413); a registration 4 KiB |
 | CIMD fetches | (fixed) | single flight per URL, at most 8 at once; cached per `max-age` between 60 s and an hour; a failed fetch is cached for 30 s; the cache (256) forgets its least recently used entry |
+
+Embedders using `McpHttp::public` directly must construct it before opening any student store or queueing background sync. Its constructor configures the shared manager and tools from `Limits`, and returns an error if a store was already opened or conflicting limits were configured. Repeating the same configuration is supported.
+
+The storage limits apply in public mode. The byte limit is Relate’s logical graph and index size, including background embedding writes; it is not a physical disk, database file, or WAL size limit. Existing stores remain accessible at the store count limit. Growing writes beyond a quota are refused with `quota_exceeded`. The request budget covers all authenticated MCP verbs and dashboard API requests, including event stream openings; static assets and sign-in endpoints have their own controls. Clients receiving 429 should wait for `Retry-After` and retry, including during MCP initialization.
 
 **claude.ai users share a budget.** claude.ai makes registration, token and revocation calls
 from Anthropic's servers, which use a handful of addresses, so `register` and `calls` are in
@@ -774,6 +783,7 @@ refused call.
 | `not_applied` | `grade_free_text` for an answer that is unknown, not free text, or already graded |
 | `cycle` / `self_requires` | a prerequisite that would make the concept graph cyclic |
 | `conflict` | the change still overlapped another write after 5 backoff retries; nothing was applied, retry. Tool writes on one student are serialised, so this is rare: only a sustained race with the background embedding sync (or, later, another writer outside the tool layer) produces it |
+| `quota_exceeded` | the public store count, logical graph bytes, or per-store node limit was reached |
 | `embedding_mismatch` | the store was embedded with another model |
 | `shutting_down` | the server is shutting down |
 | `internal` | anything else; the cause is in the server log, not the response |

@@ -16,6 +16,7 @@ pub mod graph_walk;
 pub mod mastery;
 pub mod mcp;
 pub mod queries;
+mod quota;
 pub mod recall;
 pub mod schema;
 pub mod serve;
@@ -37,6 +38,8 @@ pub enum Error {
     BadStudentId { id: String, why: &'static str },
     #[error("the store manager has been shut down")]
     StoreManagerClosed,
+    #[error("the server has reached its store quota")]
+    StoreQuota,
     #[error("cannot create data directory {path}: {source}")]
     Io {
         path: String,

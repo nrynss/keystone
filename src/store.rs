@@ -164,6 +164,7 @@ struct Slot {
 
 #[derive(Default)]
 struct Inner {
+    opened: bool,
     slots: HashMap<String, (Arc<Slot>, u64)>,
     tick: u64,
 }
@@ -175,6 +176,8 @@ pub struct StoreManager {
     capacity: usize,
     inner: Mutex<Inner>,
     closed: AtomicBool,
+    quotas: std::sync::OnceLock<(usize, usize)>,
+    admission: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,7 +199,27 @@ impl StoreManager {
             capacity: capacity.max(1),
             inner: Mutex::new(Inner::default()),
             closed: AtomicBool::new(false),
+            quotas: std::sync::OnceLock::new(),
+            admission: Mutex::new(()),
         })
+    }
+
+    /// Configure public-mode store count and logical byte limits before opening stores.
+    pub fn set_quotas(&self, stores: usize, bytes: usize) -> std::result::Result<(), String> {
+        let inner = lock(&self.inner);
+        if let Some(current) = self.quotas.get() {
+            return if *current == (stores, bytes) {
+                Ok(())
+            } else {
+                Err("store quotas already configured differently".into())
+            };
+        }
+        if inner.opened {
+            return Err("configure public store quotas before opening any stores".into());
+        }
+        self.quotas
+            .set((stores, bytes))
+            .map_err(|_| "store quotas already configured".to_string())
     }
 
     /// The `.rl` path for a student, after validating the id. Does not open or create anything.
@@ -325,6 +348,7 @@ impl StoreManager {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Error::StoreManagerClosed);
             }
+            inner.opened = true;
             inner.tick += 1;
             let tick = inner.tick;
             let entry = inner
@@ -355,8 +379,27 @@ impl StoreManager {
             self.forget_if_idle(student, &slot); // do not leave an empty slot behind
             return Ok(None);
         }
+        // Only new stores contend for admission; retain the lock until creation finishes.
+        let _admission = if create && !is_regular_file(&path) && self.quotas.get().is_some() {
+            Some(lock(&self.admission))
+        } else {
+            None
+        };
+        if _admission.is_some()
+            && let Some((max, _)) = self.quotas.get()
+            && !is_regular_file(&path)
+            && self.students()?.len() >= *max
+        {
+            drop(guard);
+            self.forget_if_idle(student, &slot);
+            return Err(Error::StoreQuota);
+        }
         let existed = std::fs::symlink_metadata(&path).is_ok();
-        let (db, meta) = match schema::open(&path, config) {
+        let (db, meta) = match schema::open_with_limit(
+            &path,
+            config,
+            self.quotas.get().map(|(_, bytes)| *bytes as u64),
+        ) {
             Ok(opened) => opened,
             Err(e) => {
                 // Creation is all or nothing: a store this call began (the file did not exist)

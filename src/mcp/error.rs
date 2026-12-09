@@ -33,6 +33,7 @@ pub const CODES: &[&str] = &[
     "conflict",
     "embedding_mismatch",
     "shutting_down",
+    "quota_exceeded",
     "internal",
 ];
 
@@ -84,6 +85,11 @@ impl From<Error> for ToolError {
         match e {
             // A failure inside a joined transaction: the cause is what the client needs.
             Error::RolledBack { cause } => Self::from(*cause),
+            Error::StoreQuota
+            | Error::Relate(relate::Error::Capacity {
+                kind: relate::CapacityKind::Graph { .. },
+                ..
+            }) => Self::new("quota_exceeded", msg),
             Error::BadId { .. } | Error::BadStudentId { .. } => Self::new("invalid_id", msg),
             Error::BadTimestamp { .. } | Error::BadDay { .. } | Error::BadTimezone(_) => {
                 Self::new("invalid_input", msg)
