@@ -1463,6 +1463,14 @@ fn guarded_writes_never_refuse_silently() {
             "record_mastery_change",
             "mastery_touch_timestamps",
             "mastery_set_review_interval",
+            "merge_questions",
+            "merge_history",
+            "merge_materials",
+            "merge_related_out",
+            "merge_related_in",
+            "merge_related_between",
+            "merge_delete",
+            "link_related",
             "vector_set_embeddings",
         ]
     );

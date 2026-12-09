@@ -38,8 +38,9 @@ pub use sync::{EmbedderSource, SyncOptions, Syncer};
 pub use tools::{Clock, Ids, ToolResult, Tools, wall_clock};
 
 use tools::{
-    AddConceptsInput, AddMaterialInput, AddQuestionsInput, GetQuestionInput, GradeFreeTextInput,
-    ListInput, NextToStudyInput, ProgressInput, RecallInput, SubmitAnswerInput, WhyInput,
+    AddConceptsInput, AddMaterialInput, AddQuestionsInput, ConceptPairInput, GetQuestionInput,
+    GradeFreeTextInput, ListInput, NextToStudyInput, ProgressInput, RecallInput, SubmitAnswerInput,
+    WhyInput,
 };
 
 /// What the server tells the client about itself (`initialize`'s `instructions`).
@@ -161,13 +162,32 @@ impl StudyServer {
     #[tool(
         description = "Add concepts to the student's concept graph, each with the concepts it requires \
         (prerequisites) and the materials it comes from. All or nothing; cycles are refused. \
-        Existing concepts are kept as they are."
+        Existing concepts are kept as they are. Similarity candidates are advisory; ask the student \
+        to confirm before merging or linking."
     )]
     async fn add_concepts(
         &self,
         Parameters(input): Parameters<AddConceptsInput>,
     ) -> CallToolResult {
         to_call_result(self.tools.add_concepts(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state."
+    )]
+    async fn merge_concepts(
+        &self,
+        Parameters(input): Parameters<ConceptPairInput>,
+    ) -> CallToolResult {
+        to_call_result(self.tools.merge_concepts(&self.student, input).await)
+    }
+
+    #[tool(description = "Link two related concepts without merging or changing prerequisites.")]
+    async fn link_concepts(
+        &self,
+        Parameters(input): Parameters<ConceptPairInput>,
+    ) -> CallToolResult {
+        to_call_result(self.tools.link_concepts(&self.student, input).await)
     }
 
     #[tool(
