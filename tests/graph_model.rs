@@ -703,6 +703,270 @@ fn check_reads(r: &mut Runner) {
     assert_eq!(col(&res, 0, "last_practiced_at"), &Value::Null);
 }
 
+fn ids_of(res: &QueryResult) -> Vec<Value> {
+    (0..res.rows.len())
+        .map(|i| col(res, i, "id").clone())
+        .collect()
+}
+
+fn sorted_ids(res: &QueryResult) -> Vec<String> {
+    let mut ids: Vec<_> = ids_of(res)
+        .into_iter()
+        .map(|v| match v {
+            Value::String(s) => s.to_string(),
+            v => panic!("id {v:?}"),
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn tmp_mastery_change(r: &mut Runner, id: &str, concept_id: &str, to: &str) {
+    r.run(
+        queries::RECORD_MASTERY_CHANGE,
+        params([
+            ("id", s(id)),
+            ("concept_id", s(concept_id)),
+            ("to", s(to)),
+            ("at", s(NOW)),
+            ("reason", s("fixture check")),
+            ("evidence", queries::str_list([])),
+            ("score", Value::Int(8)),
+            ("distinct_questions", Value::Int(2)),
+            ("distinct_days", Value::Int(3)),
+            ("spread_met", Value::Bool(true)),
+            ("cooldown_until", Value::Null),
+        ]),
+    );
+}
+
+/// Read-only queries added after T1.1: the mastery timeline, the duplicate-matching snapshot,
+/// the projected frontier and the grading guard. The projected frontier is also checked inside
+/// a rolled-back transaction where prerequisites are mastered.
+fn check_later_reads(r: &mut Runner) {
+    use queries::*;
+    let res = r.run(MASTERY_TIMELINE, Params::new());
+    assert_eq!(ids_of(&res), ["m1", "m2", "m3", "m4"].map(s));
+    let seqs: Vec<_> = (0..res.rows.len())
+        .map(|i| col(&res, i, "seq").clone())
+        .collect();
+    assert_eq!(seqs, [5, 6, 7, 8].map(Value::Int));
+    for i in 0..res.rows.len() {
+        assert_eq!(col(&res, i, "concept_id"), &s("fractions"));
+        assert_eq!(col(&res, i, "name"), &s("Fractions"));
+    }
+    let moves: Vec<_> = (0..res.rows.len())
+        .map(|i| (col(&res, i, "from").clone(), col(&res, i, "to").clone()))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            ("not_started", "seen"),
+            ("seen", "practising"),
+            ("practising", "slipped"),
+            ("slipped", "seen"),
+        ]
+        .map(|(f, t)| (s(f), s(t)))
+    );
+    assert!(format!("{:?}", col(&res, 2, "cooldown_until")).contains("2026-12-05T10:00:00"));
+
+    // After the embedding sync every concept has a vector over its current text.
+    let res = r.run(DUPLICATE_VECTOR_STATE, Params::new());
+    assert_eq!(
+        ids_of(&res),
+        ["division", "fractions", "percent", "rates", "ratios"].map(s)
+    );
+    for i in 0..res.rows.len() {
+        let (Value::String(name), Value::String(desc)) =
+            (col(&res, i, "name"), col(&res, i, "description"))
+        else {
+            panic!("row {i}: name and description are strings");
+        };
+        assert_eq!(
+            col(&res, i, "embedding_text"),
+            &s(&embed::concept_text(name, desc)),
+            "row {i}"
+        );
+        assert!(
+            matches!(col(&res, i, "embedding"), Value::Vector { .. }),
+            "row {i}: {:?}",
+            col(&res, i, "embedding")
+        );
+    }
+    assert_eq!(
+        col(&res, 3, "embedding_text"),
+        &s("Rates: Ratios with units, such as speed")
+    );
+
+    // Projecting division as due moves it ahead of fractions (both have 3 dependents), where
+    // next_to_study puts the practised fractions first.
+    let res = r.run(
+        NEXT_TO_STUDY_PROJECTED,
+        params([("due", queries::str_list(["division"]))]),
+    );
+    assert_eq!(ids_of(&res), ["division", "fractions"].map(s));
+    assert_eq!(col(&res, 0, "status"), &s("due"));
+    assert_eq!(col(&res, 0, "evidence_count"), &Value::Int(0));
+    assert_eq!(col(&res, 1, "status"), &s("seen"));
+    assert_eq!(col(&res, 1, "evidence_count"), &Value::Int(3));
+    // With fractions and division mastered, ratios is the frontier; projecting division as due
+    // brings division back and blocks ratios again.
+    r.conn.begin().unwrap();
+    tmp_mastery_change(r, "m-tmp-proj-1", "fractions", "mastered");
+    tmp_mastery_change(r, "m-tmp-proj-2", "division", "mastered");
+    let res = r.run(NEXT_TO_STUDY, Params::new());
+    assert_eq!(ids_of(&res), [s("ratios")]);
+    let res = r.run(
+        NEXT_TO_STUDY_PROJECTED,
+        params([("due", queries::str_list(["division"]))]),
+    );
+    assert_eq!(ids_of(&res), [s("division")]);
+    assert_eq!(col(&res, 0, "status"), &s("due"));
+    assert_eq!(col(&res, 0, "dependents"), &Value::Int(3));
+    r.conn.rollback().unwrap();
+
+    let res = r.run(GRADE_ALLOWED, Params::new());
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(col(&res, 0, "keys_removed"), &Value::Bool(false));
+}
+
+fn count_related(r: &mut Runner) -> i64 {
+    count(
+        &mut r.conn,
+        "MATCH (:Concept)-[e:RELATED_TO]->(:Concept) RETURN count(e)",
+    )
+}
+
+/// The destructive queries, each in a transaction that is rolled back, so the later checks (and
+/// the read-only reopen) see the fixture unchanged.
+fn check_destructive_writes(r: &mut Runner) {
+    use queries::*;
+    let answer_keys = "MATCH (k:AnswerKey) RETURN count(k)";
+    let has_key = "MATCH (:Question)-[e:HAS_KEY]->(:AnswerKey) RETURN count(e)";
+    assert_eq!(count(&mut r.conn, answer_keys), 4);
+
+    // export_remove_keys strips every key and marks the store, which grade_allowed reports.
+    r.conn.begin().unwrap();
+    let res = r.run(EXPORT_REMOVE_KEYS, Params::new());
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(col(&res, 0, "keys_removed"), &Value::Bool(true));
+    assert_eq!(count(&mut r.conn, answer_keys), 0);
+    assert_eq!(count(&mut r.conn, has_key), 0);
+    assert_eq!(count(&mut r.conn, "MATCH (q:Question) RETURN count(q)"), 4);
+    let res = r.run(GRADE_ALLOWED, Params::new());
+    assert_eq!(col(&res, 0, "keys_removed"), &Value::Bool(true));
+    assert!(matches!(
+        grade::grade_free_text(&mut r.conn, "a4", true, NOW),
+        Err(Error::KeysRemoved)
+    ));
+    r.conn.rollback().unwrap();
+    assert_eq!(count(&mut r.conn, answer_keys), 4);
+    assert_eq!(count(&mut r.conn, has_key), 4);
+    let res = r.run(GRADE_ALLOWED, Params::new());
+    assert_eq!(col(&res, 0, "keys_removed"), &Value::Bool(false));
+
+    // link_related creates one undirected link once; a repeat (either way round) keeps it.
+    assert_eq!(count_related(r), 0);
+    r.conn.begin().unwrap();
+    let link = |r: &mut Runner, from: &str, to: &str| {
+        let res = r.run(LINK_RELATED, params([("from", s(from)), ("to", s(to))]));
+        assert_eq!(res.rows.len(), 1, "{from}-{to}");
+        col(&res, 0, "created").clone()
+    };
+    assert_eq!(link(r, "fractions", "rates"), Value::Bool(true));
+    assert_eq!(link(r, "fractions", "rates"), Value::Bool(false));
+    assert_eq!(link(r, "rates", "fractions"), Value::Bool(false));
+    assert_eq!(count_related(r), 1);
+    // Merge rates into percent: rates has a question, a history entry, a material, links out,
+    // in, to percent itself and to a concept percent already links to, and two prerequisites.
+    assert_eq!(link(r, "rates", "ratios"), Value::Bool(true));
+    assert_eq!(link(r, "percent", "rates"), Value::Bool(true));
+    assert_eq!(link(r, "division", "rates"), Value::Bool(true));
+    assert_eq!(link(r, "division", "percent"), Value::Bool(true));
+    assert_eq!(count_related(r), 5);
+    tmp_mastery_change(r, "m-tmp-merge", "rates", "seen");
+    let res = r.run(
+        LINK_CONCEPT_MATERIAL,
+        params([("concept_id", s("rates")), ("material_id", s("ch3"))]),
+    );
+    assert_eq!(res.rows.len(), 1);
+    // Like src/graph.rs, drop the source's REQUIRES edges first (merge_delete does not
+    // detach); production then recreates them on the target, which this test omits.
+    for to in ["ratios", "division"] {
+        let res = r.run(
+            DELETE_REQUIRES,
+            params([("from", s("rates")), ("to", s(to))]),
+        );
+        assert_eq!(res.rows.len(), 1, "rates->{to}");
+    }
+
+    let args = || params([("source", s("rates")), ("target", s("percent"))]);
+    let res = r.run(MERGE_QUESTIONS, args());
+    assert_eq!(ids_of(&res), [s("q-rate-1")]);
+    let res = r.run(GET_QUESTION, params([("id", s("q-rate-1"))]));
+    assert_eq!(col(&res, 0, "concept_id"), &s("percent"));
+    let res = r.run(MERGE_HISTORY, args());
+    assert_eq!(ids_of(&res), [s("m-tmp-merge")]);
+    let res = r.run(CONCEPT_HISTORY, params([("id", s("percent"))]));
+    assert_eq!(res.rows.len(), 1);
+    let res = r.run(MERGE_MATERIALS, args());
+    assert_eq!(ids_of(&res), [s("ch3")]);
+    // percent already came from ch3, so the merge keeps a single edge.
+    assert_eq!(
+        count(
+            &mut r.conn,
+            "MATCH (:Concept {id: 'percent'})-[e:FROM_MATERIAL]->(:Material {id: 'ch3'}) \
+             RETURN count(e)"
+        ),
+        1
+    );
+    // Out: rates->ratios becomes percent->ratios. In: fractions->rates becomes
+    // fractions->percent; division->rates is dropped, division->percent already existed.
+    let res = r.run(MERGE_RELATED_OUT, args());
+    assert_eq!(sorted_ids(&res), ["ratios"]);
+    let res = r.run(MERGE_RELATED_IN, args());
+    assert_eq!(sorted_ids(&res), ["division", "fractions"]);
+    let res = r.run(MERGE_RELATED_BETWEEN, args());
+    assert_eq!(ids_of(&res), [s("rates")]);
+    let pairs = r
+        .conn
+        .query(
+            "MATCH (a:Concept)-[:RELATED_TO]->(b:Concept) RETURN a.id AS a, b.id AS b \
+             ORDER BY a, b",
+        )
+        .unwrap();
+    assert_eq!(
+        pairs.rows,
+        [
+            ("division", "percent"),
+            ("fractions", "percent"),
+            ("percent", "ratios"),
+        ]
+        .map(|(a, b)| vec![s(a), s(b)])
+    );
+    let res = r.run(MERGE_DELETE, params([("source", s("rates"))]));
+    assert_eq!(ids_of(&res), [s("rates")]);
+    assert_eq!(
+        count(
+            &mut r.conn,
+            "MATCH (c:Concept {id: 'rates'}) RETURN count(c)"
+        ),
+        0
+    );
+    assert_eq!(count(&mut r.conn, "MATCH (c:Concept) RETURN count(c)"), 4);
+    r.conn.rollback().unwrap();
+
+    // Rolled back: rates, its question, edges and prerequisites are as seeded.
+    assert_eq!(count_related(r), 0);
+    assert_eq!(count(&mut r.conn, "MATCH (c:Concept) RETURN count(c)"), 5);
+    let res = r.run(GET_QUESTION, params([("id", s("q-rate-1"))]));
+    assert_eq!(col(&res, 0, "concept_id"), &s("rates"));
+    let res = r.run(LIST_REQUIRES, Params::new());
+    assert_eq!(res.rows.len(), 5);
+    let res = r.run(MASTERY_TIMELINE, Params::new());
+    assert_eq!(res.rows.len(), 4);
+}
+
 #[test]
 fn open_reopen_and_run_every_query_on_fixture_graph() {
     let dir = tempfile::tempdir().unwrap();
@@ -955,6 +1219,8 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         assert_eq!(col(&lb, 1, "status"), &s("slipped"));
         assert_eq!(col(&lb, 1, "dependents"), &Value::Int(3));
         r.conn.rollback().unwrap();
+        check_later_reads(&mut r);
+        check_destructive_writes(&mut r);
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
         }
