@@ -1,7 +1,10 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
+import type { AnswersResponse, ConceptDetail, ConceptsResponse, Panels } from "../src/lib/types";
 
 const demo = fileURLToPath(new URL("../../target/debug/examples/dashboard_demo", import.meta.url));
 const axeSource = readFileSync(fileURLToPath(new URL("../node_modules/axe-core/axe.min.js", import.meta.url)), "utf8");
@@ -173,4 +176,84 @@ test("graph remains usable on a narrow screen in both themes", async ({ page }) 
     await expect(page.getByTestId("graph-node-ratios")).toContainText("At risk");
     await expect(page.getByTestId("graph-node-fractions")).toContainText("slipped");
   }
+});
+
+
+test("each panel exposes its named reads with snapshot bindings", async ({ page }) => {
+  await page.goto(`${base}/students/ann?concept=fractions`);
+  await expect(page.getByRole("heading", { name: "Fractions", level: 2 })).toBeVisible();
+  for (const selector of ['section[aria-label="Summary"]', ...["graph-h", "concepts-h", "detail-h", "study-h", "risk-h", "progress-h", "answers-h"].map(id => `section[aria-labelledby="${id}"]`)]) {
+    const section = page.locator(selector);
+    for (const toggle of await section.locator("summary").all()) await toggle.click();
+    await expect(section.locator("pre").first()).toContainText("relate --database samples/algebra.rl --read-only --max-rows 0");
+  }
+  const detail = page.getByRole("region", { name: "Fractions", exact: true });
+  await expect(detail.locator("pre").first()).toContainText(`id="fractions"`);
+  await expect(page.getByRole("region", { name: "Study next" })).toContainText("due_for_review");
+});
+
+test("rendered queries reproduce the sample guide source rows", async ({ page, request }) => {
+  test.skip(!process.env.RELATE_CLI, "Set RELATE_CLI to the directory containing the Relate 1.6 executable");
+  await page.goto(`${base}/students/query-demo?concept=fractions`);
+  await expect(page.locator('section[aria-labelledby="detail-h"] h2')).toHaveText("Fractions");
+  for (const toggle of await page.locator("details summary").all()) await toggle.click();
+  const commands: Record<string, string> = {};
+  for (const heading of await page.locator("details[open] h4").all()) {
+    const name = await heading.innerText();
+    commands[name] ??= await heading.locator("+ pre code").innerText();
+  }
+  for (const heading of await page.locator('section[aria-labelledby="detail-h"] details h4').all()) {
+    commands[await heading.innerText()] = await heading.locator("+ pre code").innerText();
+  }
+  const copy = mkdtempSync(join(tmpdir(), "keystone-query-"));
+  try {
+    mkdirSync(join(copy, "samples"));
+    copyFileSync(fileURLToPath(new URL("../../samples/algebra.rl", import.meta.url)), join(copy, "samples/algebra.rl"));
+    const replayed = new Map<string, Record<string, unknown>[]>();
+    const execute = (command: string): Record<string, unknown>[] => {
+      const previous = replayed.get(command);
+      if (previous) return previous;
+      const result = spawnSync("/bin/sh", ["-c", command], {
+        cwd: copy,
+        env: { ...process.env, RELATE_AGENT_MODE: "0", PATH: `${process.env.RELATE_CLI}:${process.env.PATH}` },
+        encoding: "utf8"
+      });
+      expect(result.status, `${command}\n${result.stderr}`).toBe(0);
+      const parsed = result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      replayed.set(command, parsed);
+      return parsed;
+    };
+    const rows = (name: string) => {
+      expect(commands[name], name).toBeTruthy();
+      return execute(commands[name]);
+    };
+    for (const command of await page.locator("details[open] pre code").allTextContents()) {
+      execute(command);
+    }
+
+    const concepts: ConceptsResponse = await (await request.get(`${base}/api/students/query-demo/concepts`)).json();
+    const detail: ConceptDetail = await (await request.get(`${base}/api/students/query-demo/concepts/fractions`)).json();
+    const answers: AnswersResponse = await (await request.get(`${base}/api/students/query-demo/answers?limit=100`)).json();
+    const panels: Panels = await (await request.get(`${base}/api/students/query-demo/panels?concept=fractions`)).json();
+    expect(rows("list_concepts").map(r => r.id)).toEqual(concepts.concepts.map(r => r.id));
+    expect(rows("list_requires")).toEqual(concepts.edges);
+    expect(rows("read_concept")[0].id).toBe(detail.concept.id);
+    expect(rows("concept_history").map(r => r.id)).toEqual(detail.history.map(r => r.id));
+    expect(rows("due_for_review").map(r => r.id)).toEqual(panels.projected_due_ids);
+    const studyQuery = panels.projected_due_ids.length ? "next_to_study_projected" : "next_to_study";
+    expect(rows(studyQuery).slice(0, 5).map(r => [r.id, r.status])).toEqual(panels.study.map(r => [r.concept_id, r.status]));
+    expect(rows("load_bearing").slice(0, 20).map(r => r.id)).toEqual(panels.warnings.map(r => r.concept_id));
+    expect(rows("list_answers").slice(0, 100).map(r => r.id)).toEqual(answers.answers.map(r => r.id));
+    expect(rows("mastery_timeline").map(r => r.id)).toEqual(panels.history.map(r => r.id));
+
+    const riskSection = page.locator('section[aria-labelledby="risk-h"]');
+    for (const [label, status] of [["Show at-risk and warning queries", "slipped"], ["Show due queries", "due"]]) {
+      const disclosure = riskSection.getByText(label, { exact: true }).locator("..");
+      const command = await disclosure.getByRole("heading", { name: "read_concept", exact: true })
+        .locator("+ pre code").innerText();
+      const expected = concepts.concepts.find(row => row.status === status);
+      expect(expected).toBeDefined();
+      expect(execute(command)[0].id).toBe(expected?.id);
+    }
+  } finally { rmSync(copy, { recursive: true, force: true }); }
 });

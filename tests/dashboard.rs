@@ -746,6 +746,27 @@ async fn serve_stops_promptly_on_shutdown_with_open_sse_stream_and_closes_stores
 async fn panels_match_study_reads_and_do_not_write() {
     let f = fixture();
     let (status, body) = get_json(&f.app, "/api/students/ann/panels?concept=fractions").await;
+    let exposed = body["queries"].as_object().unwrap();
+    assert_eq!(
+        exposed["list_concepts"],
+        keystone::queries::LIST_CONCEPTS.text
+    );
+    assert_eq!(
+        exposed["next_to_study_projected"],
+        keystone::queries::NEXT_TO_STUDY_PROJECTED.text
+    );
+    for (name, text) in exposed {
+        let query = keystone::queries::get(name).unwrap();
+        assert_eq!(text, query.text);
+        assert!(!query.is_write(), "{name} must be read-only");
+        assert!(
+            !query.code().contains("AnswerKey"),
+            "{name} leaks answer keys"
+        );
+    }
+    assert!(body["at"].as_str().is_some());
+    assert!(body["projected_due_ids"].is_array());
+
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["study"][0]["concept_id"], "fractions");
     assert_eq!(body["questions"][0]["prompt"], "What is 1/2 as a decimal?");

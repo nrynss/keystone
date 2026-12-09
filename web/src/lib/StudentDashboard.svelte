@@ -6,6 +6,7 @@
   import { countByStatus, statusLabel, verdict, when } from "./format";
   import ConceptGraph from "./ConceptGraph.svelte";
   import StatusBadge from "./StatusBadge.svelte";
+  import QueryReveal from "./QueryReveal.svelte";
   import { STATUSES } from "./types";
 
   let { student }: { student: string } = $props();
@@ -53,6 +54,9 @@
   const connection = $derived(stream.connection);
   const detail = $derived(snapshot?.detail ?? null);
   const panels = $derived(snapshot?.panels);
+  const firstSlip = $derived(snapshot?.concepts.concepts.find(c => c.status === "slipped"));
+  const firstStoredDue = $derived(snapshot?.concepts.concepts.find(c => c.status === "due"));
+  const firstStudyItem = $derived(panels?.study[0]);
   const progress = $derived.by(() => {
     const days = new Map<string, { mastered: number; lost: number }>();
     for (const h of panels?.history ?? []) {
@@ -107,11 +111,23 @@
         <span class="l">{statusLabel(status)}</span>
       </div>
     {/each}
+    {#if panels}<div class="summary-query"><QueryReveal {panels} names={["list_concepts"]} note="Counts group the concept rows by stored status." /></div>{/if}
   </section>
 
   <section class="panel graph-panel" aria-labelledby="graph-h">
     <h2 id="graph-h">Concept graph</h2>
     <ConceptGraph concepts={snapshot.concepts.concepts} edges={snapshot.concepts.edges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
+    {#if panels}
+      <QueryReveal
+        {panels}
+        names={["list_concepts", "list_requires", ...(firstSlip ? ["load_bearing", "dependent_layer", "read_concept"] : [])]}
+        concept={firstSlip?.id}
+        frontier={firstSlip ? [firstSlip.id] : []}
+        note={firstSlip
+          ? "The first two reads supply the nodes and edges. The graph marks mastered concepts reached from slipped prerequisites. Start dependent_layer at the example slipped ID and repeat with each unvisited layer until empty. Use each slipped ID as a starting point to reproduce all risk markers."
+          : "The first two reads supply the nodes and edges. Risk markers appear when a mastered concept depends on a slipped prerequisite."}
+      />
+    {/if}
   </section>
 
   <div class="grid">
@@ -137,6 +153,7 @@
           </tbody>
         </table>
       {/if}
+      {#if panels}<QueryReveal {panels} names={["list_concepts"]} note="These are the displayed concept rows; dependents is the stored transitive count." />{/if}
     </section>
 
     <section aria-labelledby="detail-h" class="panel">
@@ -206,6 +223,15 @@
           </ol>
         {/if}
       {/if}
+      {#if panels && detail}
+        <QueryReveal
+          {panels}
+          concept={detail.concept.id}
+          frontier={[detail.concept.id]}
+          names={["read_concept", "concept_history", "prerequisite_layer", "dependent_layer", "why", "questions_evidence", "mastery_subject_start", "mastery_timeline"]}
+          note="The selected concept and its history come from direct reads. Repeat each layer query with newly reached, unvisited IDs and keep the first via per ID for shortest paths. Keystone calculates mastery gates and cooldown from evidence, history, subject start, and snapshot time. Blocking chains follow prerequisite links, and the latest status change comes from mastery_timeline."
+        />
+      {/if}
     </section>
   </div>
 
@@ -227,6 +253,16 @@
             {/each}
           </ol>
         {/if}
+        <QueryReveal
+          {panels}
+          frontier={firstStudyItem ? [firstStudyItem.concept_id] : []}
+          names={[
+            "due_for_review",
+            panels.projected_due_ids.length ? "next_to_study_projected" : "next_to_study",
+            ...(firstStudyItem ? ["list_dependents", "dependent_layer"] : [])
+          ]}
+          note="due_for_review supplies projected due IDs at the snapshot time. The panel takes the first five ordered study rows. To reproduce paths, walk dependent_layer from each displayed ID. Keystone uses list_dependents and the walk to choose a path and formats the explanation using the snapshot time."
+        />
       </section>
       <section class="panel" aria-labelledby="risk-h">
         <h2 id="risk-h">At risk and due</h2>
@@ -268,6 +304,25 @@
             {/each}
           </ul>
         {/if}
+        <QueryReveal
+          label="Show at-risk and warning queries"
+          {panels}
+          concept={firstSlip?.id}
+          frontier={firstSlip ? [firstSlip.id] : []}
+          names={["list_concepts", "load_bearing", ...(firstSlip ? ["dependent_layer", "read_concept"] : [])]}
+          note="Walk dependent_layer from each slipped concept with newly reached, unvisited IDs. Keystone groups mastered results and shortest paths, sorts by dependents then ID, and shows up to 20. The warnings come from load_bearing. read_concept supplies a missing slip timestamp."
+        />
+        <QueryReveal
+          label="Show due queries"
+          {panels}
+          concept={firstStoredDue?.id}
+          names={[
+            "list_concepts",
+            "due_for_review",
+            ...(firstStoredDue ? ["read_concept", "questions_evidence", "concept_history", "mastery_subject_start"] : [])
+          ]}
+          note="Keystone combines stored due concepts and elapsed reviews at the snapshot time, sorts them by dependents then ID, and shows up to 20. Stored due dates are evaluated from the concept, evidence, history, and subject start. For those reads, substitute the ID of each stored due concept."
+        />
       </section>
       <section class="panel" aria-labelledby="progress-h">
         <h2 id="progress-h">Progress over time</h2>
@@ -284,6 +339,7 @@
             </tbody>
           </table>
         {/if}
+        <QueryReveal {panels} names={["mastery_timeline", "meta_read"]} note="Convert each change timestamp to the store timezone, then group by local day. Count transitions to mastered except from due as gains, and transitions from mastered or due to slipped as losses." />
       </section>
     </div>
   {/if}
@@ -315,6 +371,7 @@
         </tbody>
       </table>
     {/if}
+    {#if panels}<QueryReveal {panels} names={["list_answers", "list_questions", "list_concepts"]} note="list_answers is newest first. The panel shows the latest 100 answers and reports the full count. It joins question prompts and concept names by ID from the other reads." />{/if}
   </section>
 {/if}
 
@@ -356,6 +413,7 @@
     gap: 0.6rem;
     margin-bottom: 1rem;
   }
+  .summary-query { grid-column: 1 / -1; }
   .tile {
     background: var(--surface);
     border: 1px solid var(--line);

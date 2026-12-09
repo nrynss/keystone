@@ -140,3 +140,13 @@ that both its direct and transitive dependents become marked without a reload.
 The progress table groups recorded mastery gains and slips by study day in the store timezone.
 Keystone has no persisted study-session IDs, and MCP `progress` reports current totals.
 The page refreshes on change events and once a minute so newly due reviews appear.
+
+Each panel's query disclosure shows the named read queries compiled from the query registry and
+POSIX-shell commands for Relate 1.6. The commands use the panel snapshot's time and elapsed-due
+IDs, and bind selected concept IDs as JSON parameters. For a different student store, replace
+`samples/algebra.rl` with the path to a copy of that store. If a writer holds the original file,
+close it first. The disclosure describes how each panel turns the source rows into its view,
+including traversal, sorting, limits, grouping, and time calculations. Graph walks repeat
+layer queries with the newly reached IDs as the next frontier. Replay against the same unchanged
+store to match the displayed snapshot. The student-scoped panels response exposes a fixed
+allowlist of read query texts.

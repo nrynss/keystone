@@ -742,6 +742,34 @@ async fn answers(
     ))
 }
 
+// Only these named reads are exposed; the registry remains the source of query text.
+fn dashboard_queries() -> Json {
+    let allowed = [
+        queries::LIST_CONCEPTS,
+        queries::LIST_REQUIRES,
+        queries::READ_CONCEPT,
+        queries::CONCEPT_HISTORY,
+        queries::PREREQUISITE_LAYER,
+        queries::DEPENDENT_LAYER,
+        queries::LIST_ANSWERS,
+        queries::LIST_QUESTIONS,
+        queries::MASTERY_TIMELINE,
+        queries::DUE_FOR_REVIEW,
+        queries::NEXT_TO_STUDY,
+        queries::NEXT_TO_STUDY_PROJECTED,
+        queries::LIST_DEPENDENTS,
+        queries::LOAD_BEARING,
+        queries::WHY,
+        queries::QUESTIONS_EVIDENCE,
+        queries::MASTERY_SUBJECT_START,
+        queries::META_READ,
+    ];
+    allowed
+        .into_iter()
+        .map(|q| (q.name.to_owned(), json!(q.text)))
+        .collect()
+}
+
 // Read all panels at one timestamp. Pending reviews are projected, never applied here.
 async fn panels(
     State(st): State<AppState>,
@@ -869,6 +897,8 @@ async fn panels(
         let questions = json::rows(&queries::LIST_QUESTIONS.run(conn, Default::default())?);
         Ok(json!({"student":student,
                     "at":now,
+                    "projected_due_ids":ids,
+                    "queries": dashboard_queries(),
                     "study":items,
                     "risk":risk,
                     "risk_ids":risk_ids,

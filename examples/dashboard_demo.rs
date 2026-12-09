@@ -25,6 +25,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:7878".into());
     let dir = tempfile::tempdir()?;
+    // A stable, read-only copy of the guide lets query replay tests compare the same rows.
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/samples/algebra.rl"),
+        dir.path().join("query-demo.rl"),
+    )?;
     let manager = Arc::new(StoreManager::new(dir.path(), 4, StoreConfig::default())?);
     manager.with_connection("ann", |conn| {
         let concept = |id: &str, name: &str, pre: &[&str]| NewConcept {
