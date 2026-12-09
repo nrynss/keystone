@@ -423,11 +423,17 @@ same flow: the same `__Host-keystone-flow` cookie and server-side flow, the same
 the leg between "who are you" and "here is who you are" differs.
 
 1. The choice page takes an address and posts it to `/auth/email`. The address is
-   **normalised**: trimmed, Unicode NFC, the domain part lower-cased (the local part keeps its
-   case, as SMTP allows). Anything that is not one `local@domain` with a dot in the domain and no
-   spaces, controls or address-list punctuation is refused on the page.
-2. Keystone makes a **6-digit code** (uniform, from the OS random source), stores its hash, and
-   has Resend email it (`POST https://api.resend.com/emails` with `from`, `to`, `subject`, `text`
+   **normalised**: trimmed, Unicode NFC, the domain part lower-cased; the email goes to this
+   form, local part as typed. For the account id, the allowlist and the per-address send limit
+   it is then compared **wholly lower-cased** (below). Refused on the page: anything that is not
+   one `local@domain`; spaces, controls, Unicode format characters (category Cf: zero-width
+   characters, bidi overrides and marks, tags) and address-list punctuation anywhere; and a
+   domain that is not ASCII labels of letters, digits and inner hyphens (at least two labels,
+   each at most 63). An **international domain** is refused with a message asking for its
+   ASCII `xn--` form rather than converted (no IDNA library is pulled in for it, and the `xn--`
+   form reaches the same mailbox). A non-ASCII local part is accepted.
+2. Keystone makes a **6-digit code** (uniform, from the OS random source), stores its hash as
+   this flow's pending code, and has Resend email it (`POST https://api.resend.com/emails` with `from`, `to`, `subject`, `text`
    and `html`). The email is plain text plus a minimal HTML part: the code, that it expires in 10
    minutes and works once, and "if you did not ask for this code, ignore it". No links (nothing
    in it signs anyone in by itself), no images, no tracking.
@@ -436,20 +442,42 @@ the leg between "who are you" and "here is who you are" differs.
    dashboard.
 
 **Codes**: 10 minutes, single use, at most **5 attempts** (the fifth wrong one burns the code,
-and a sixth attempt is refused even with the right code), and a new code for the same address
-replaces the old one. Only a hash is stored, in `auth.rl`: SHA-256 over a label, **the flow's
-cookie** and the code. So a copy of the auth store cannot be brute-forced over the million
-possible codes (the cookie is 256 random bits and is never stored), and a code only works in the
-browser that asked for it. The stored and computed hashes are compared in constant time
-(`subtle`). Code entries are also rate limited per flow and per client address.
+and a sixth attempt is refused even with the right code). A pending code belongs to **one sign-in
+flow**: it is keyed by a hash of the flow's cookie and carries the `em-` account it signs in
+to. Asking again in the same flow replaces that flow's code (and starts its attempts again);
+two flows for the same address (the student, and someone who typed their address) each have
+their own code, and verifying reads and counts attempts on **this flow's row only**, so nobody
+can replace, guess at or burn another browser's code. Only a hash is stored, in `auth.rl`:
+SHA-256 over a label, **the flow's cookie** and the code. So a copy of the auth store cannot be
+brute-forced over the million possible codes (the cookie is 256 random bits and is never
+stored), and a code only works in the browser that asked for it. The stored and computed hashes
+are compared in constant time (`subtle`). A flow may ask for at most 3 codes
+(`email_sends_per_flow`); code entries are also rate limited per flow and per client address.
 
-**Not revealing who has an account.** `/auth/email` answers every well-formed address with the
-same page ("if this address may sign in here, a code is on its way"), whether the address has
-an account, has none, is not on the allowlist, or has used up its own send limit. In the last two
-cases no email is sent and nothing is stored. The email goes out in a background task, so the
-response never waits for Resend, and both paths make one auth-store call of the same kind, so
-their timing is similar. Sign-up is open by default, so a new address and a known one are
-treated exactly alike; the account record is written only when a code is verified.
+**Not revealing who has an account, or who is allowed.** `/auth/email` answers every well-formed
+address with the same page ("if this address may sign in here, a code is on its way"), whether
+the address has an account, has none, is not on the allowlist, or has used up its own send
+limit. **Every accepted request writes the flow's pending-code row**; only an allowed address
+under its send limit also gets an email, and for any other the row holds a random hash that no
+code can match. So `/auth/email/verify` behaves identically too: every wrong, expired, used-up
+or burned code (and every code for an address that got no email) gets the **same refusal**
+("that code is not right, has expired or has been used up...") and costs the same attempt, and
+the fifth burns the row either way. The email is sent in a background task, so the response
+never waits for Resend, and every path makes the same one auth-store write, so the timing
+differs only by spawning that task. Sign-up is open by default, so a new address and a known
+one are treated exactly alike; the account record is written only when a code is verified, and
+the pending row never holds the address.
+
+**What can still be abused.** Anyone can type a student's address and so **spend that
+address's send budget** (`email_sends_per_address`, 5 an hour): the student then gets no email
+until the budget refills (they get the usual page, so nobody learns why). The per-client-address
+limit (`email_sends_per_ip`) and the daily cap bound how much of this one source can do. With
+open sign-up, anyone can likewise use up the **server-wide daily cap** (`email_sends_per_day`)
+by asking for codes for many addresses from many client addresses, which stops email sign-in
+for everyone until the next UTC day (GitHub sign-in still works); raise the cap with the Resend
+plan, or use an allowlist, if that matters. A send that Resend refuses or that fails in transit
+**still counts** against the daily cap (and the address's budget): the count is taken before
+the background send, which is not retried.
 
 **Configuration.** Email sign-in is **on only when both** an API key (`KEYSTONE_RESEND_API_KEY`,
 or a file named by `KEYSTONE_RESEND_API_KEY_FILE`) **and** `--email-from` (such as
@@ -470,11 +498,15 @@ then claimed by someone else). The store id is `gh-<id>`, so the GitHub user `an
 studies in `gh-1001.rl`. The login is shown on pages but never used to find a store.
 
 An email account's store id is **`em-<hash>`**: `em-` and the first 32 hex digits (128 bits) of
-the SHA-256 of the normalised address, so `ann@school.edu` studies in `em-` followed by 32 hex
-digits `.rl`. It meets the same store id rules as `gh-<id>` (lower-case letters, digits and `-`,
-at most 64 characters). Since the domain part is lower-cased and the local part is not,
-`Ann@school.edu` and `ann@school.edu` are two accounts (most mail servers treat them as one
-mailbox, but SMTP does not promise it, so Keystone does not merge them).
+the SHA-256 of the normalised address **wholly lower-cased**, so `ann@school.edu` studies in
+`em-` followed by 32 hex digits `.rl`. It meets the same store id rules as `gh-<id>` (lower-case
+letters, digits and `-`, at most 64 characters). `Ann@school.edu`, `ann@School.EDU` and
+`aNN@school.edu` are **one account** with one send budget. This deviates from the spec's
+"lower-case the domain part" in the safe direction: SMTP lets a server treat the local part's
+case as significant, but almost none do, and keeping it would let one mailbox hold many
+accounts and many send budgets. `+tags` are **not** stripped (`ann+maths@school.edu` is its own
+account), since what a tag means is up to each mail provider. The email itself goes to the
+address as typed.
 
 **GitHub and email accounts are not linked.** A student who signs in with GitHub once and by
 email another time is **two separate students** with two study records, even if the GitHub
@@ -486,8 +518,9 @@ last sign-in. For an email account: the **normalised address** (on the account, 
 its label on pages and in `/auth/me`), and first and last sign-in. The address is kept so that a
 deletion confirmation can be sent to it (T7.4); it is not used for anything else, and no
 mailing is ever sent. An address that asks for a code but never completes a sign-in is **not
-stored**: a pending code is keyed by the `em-` hash and holds only the code's hash, its expiry
-and its attempt count, and is deleted when used, burned, replaced or expired. Resend, as the
+stored**: a pending code is keyed by a hash of its flow's cookie and holds only the `em-` id,
+the code's hash, its expiry and its attempt count, and is deleted when used, burned or expired
+(the cleanup removes expired ones). Resend, as the
 sender, also sees each address a code goes to. The privacy note (T7.4) repeats this.
 
 `gh-<digits>` is also a valid loopback identity, so a loopback student named `gh-1001` would
@@ -626,8 +659,8 @@ forged and the per-address limits do not hold.
 **Without an allowlist, sign-up is open:** anyone with a GitHub account or an email address can
 sign in and get a store (as decided for launch, #31), and the server logs a warning at startup
 saying so. With one, only the listed accounts get in: GitHub ids and logins, email addresses
-(`--allow-email ann@school.edu`, normalised as at sign-in, so the domain's case does not matter
-but the local part's does) and email domains (`--allow-email @school.edu`: any address at
+(`--allow-email ann@school.edu`, normalised as at sign-in and compared wholly lower-cased, like
+the account id) and email domains (`--allow-email @school.edu`: any address at
 exactly that domain, not its subdomains). The list is one list: a server that lists only email
 entries admits no GitHub account, and the other way round. A GitHub account not on it sees the
 invitation-only page after GitHub, and nothing is created for it. An address not on it gets the
@@ -670,9 +703,10 @@ within range rather than refused when extreme: durations (periods, `read_timeout
 | New MCP sessions (`initialize`) per account | `mcp_inits` | `20/3s` (429 `rate_limited` with `Retry-After`) |
 | Dashboard sessions per account: a new one ends the oldest (and its event streams) | `sessions_per_account` | 10 |
 | Dashboard event streams per account | `streams_per_account` | 4 (429 `too_many_streams`) |
-| Sign-in codes emailed to one address. A request past it gets the same page as any other and sends nothing, so the limit reveals nothing about the address | `email_sends_per_address` | `3/20m` (3 an hour) |
+| Sign-in codes emailed to one address (compared lower-cased). A request past it gets the same page as any other and sends nothing, so the limit reveals nothing about the address. Anyone can spend an address's budget (*What can still be abused*, above) | `email_sends_per_address` | `5/12m` (5 an hour) |
+| Sign-in codes asked for in one sign-in flow; past it, a 429 page asks to start again | `email_sends_per_flow` | 3 |
 | Sign-in codes requested per client address | `email_sends_per_ip` | `10/6m` (10 an hour; 429 page with `Retry-After`) |
-| Sign-in codes emailed per UTC day, server-wide (protects the sending domain's reputation; Resend's free plan sends 100 a day). Counted in memory: a restart starts the day's count again | `email_sends_per_day` | 100 (503 page, for every address alike, so it does not reveal the allowlist) |
+| Sign-in codes emailed per UTC day, server-wide (protects the sending domain's reputation; Resend's free plan sends 100 a day). Counted in memory: a restart starts the day's count again | `email_sends_per_day` | 100 (503 page, for every address alike, so it does not reveal the allowlist). A failed send still counts; with open sign-up anyone can use it up |
 | Code entries per client address | `email_checks` | `30/2s` (429 page) |
 | Code entries per sign-in flow | `email_checks_per_flow` | `10/30s` (429 page) |
 | Wrong guesses one emailed code survives (the last burns it) | `email_code_attempts` | 5 |
