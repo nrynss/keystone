@@ -181,12 +181,18 @@ pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolRes
         obj.entry("dashboard_url")
             .or_insert_with(|| serde_json::Value::String(url.to_string()));
     }
-    // The URL the text line names: whatever the structured content carries, inserted or the
-    // tool's own. Nothing for a non-object, or a non-string value under that key.
-    let effective = value
-        .get("dashboard_url")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    // The URL the text line names, only when one was passed in: whatever the structured content
+    // then carries, inserted or the tool's own. Nothing for a non-object, a non-string value
+    // under that key, or a `None` argument (then a tool's own `dashboard_url`, if any, is left
+    // exactly as the plain result had it, with no line appended).
+    let effective = if dashboard_url.is_some() {
+        value
+            .get("dashboard_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let mut result = if error {
         CallToolResult::structured_error(value)
     } else {
@@ -448,6 +454,13 @@ mod tests {
         let v = r.structured_content.clone().unwrap();
         assert_eq!(v.get("dashboard_url"), None);
         assert_eq!(text(&r), v.to_string());
+        // Even a value that already carries a dashboard_url of its own: with `None` passed in,
+        // structured content and text are exactly the plain result — no line is appended.
+        let own = json!({"dashboard_url": "https://example.invalid/x", "a": 1});
+        let r = to_call_result(Ok(own.clone()), None);
+        assert_eq!(r.structured_content, Some(own.clone()));
+        assert_eq!(text(&r), own.to_string());
+        assert!(!text(&r).contains("\nDashboard:"), "{}", text(&r));
     }
 
     #[test]
