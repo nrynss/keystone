@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -242,3 +242,177 @@ test("the dashboard signs in through the choice page and signs out through its f
     { path: "/auth/logout", origin: base, site: "same-origin", status: 200 }
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// The styled pages (#52): axe in both themes, no request leaving the server's
+// own origin, and (only when asked) the screenshots under docs/media/signin/.
+// The pages follow the browser's colour scheme and load nothing external: their
+// style, script and brand mark are inline, which axe is injected past with
+// `bypassCSP`, as in dashboard.spec.ts.
+// ---------------------------------------------------------------------------
+
+const axeSource = readFileSync(fileURLToPath(new URL("../node_modules/axe-core/axe.min.js", import.meta.url)), "utf8");
+
+async function themedPage(scheme: "light" | "dark", width?: number): Promise<Page> {
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    colorScheme: scheme,
+    bypassCSP: true,
+    ...(width ? { viewport: { width, height: 900 } } : {})
+  });
+  return context.newPage();
+}
+
+async function expectNoSeriousAxe(page: Page) {
+  await page.addScriptTag({ content: axeSource });
+  const violations = await page.evaluate(async () => {
+    const axe = (window as unknown as { axe: { run: () => Promise<{ violations: { id: string; impact: string; nodes: unknown[] }[] }> } }).axe;
+    const result = await axe.run();
+    return result.violations
+      .filter((v) => v.impact === "serious" || v.impact === "critical")
+      .map((v) => `${v.id}: ${v.nodes.length} node(s)`);
+  });
+  expect(violations).toEqual([]);
+}
+
+for (const scheme of ["light", "dark"] as const) {
+  test(`axe finds no serious violation on the choice and consent pages (${scheme})`, async () => {
+    const page = await themedPage(scheme);
+    await page.goto(await authorizeUrl(`axe-${scheme}`));
+    await expect(page.getByRole("button", { name: "Continue with GitHub" })).toBeVisible();
+    await expectNoSeriousAxe(page);
+    await page.getByRole("button", { name: "Continue with GitHub" }).click();
+    await expect(page.getByRole("button", { name: "Allow" })).toBeVisible();
+    await expectNoSeriousAxe(page);
+  });
+}
+
+test("the choice and consent pages request nothing from another host", async () => {
+  const page = await newPage();
+  const requested: string[] = [];
+  page.on("request", (r) => requested.push(new URL(r.url()).host));
+  const onlyBase = () => {
+    expect(requested.length).toBeGreaterThan(0);
+    expect([...new Set(requested)]).toEqual([new URL(base).host]);
+  };
+  await page.goto(await authorizeUrl("local-state"));
+  await expect(page.getByRole("button", { name: "Continue with GitHub" })).toBeVisible();
+  onlyBase();
+  await page.getByRole("button", { name: "Continue with GitHub" }).click();
+  await expect(page.getByRole("button", { name: "Allow" })).toBeVisible();
+  // The GitHub leg is the one deliberate trip off-origin; reloading the consent
+  // page now (its callback again) shows the same page, and the reload is what
+  // this second check watches.
+  requested.length = 0;
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Allow" })).toBeVisible();
+  onlyBase();
+});
+
+/**
+ * Captures every sign-in page this harness can reach, in both themes at 1280px
+ * and 375px, under `docs/media/signin/` (#52). Skipped unless SIGNIN_SCREENSHOTS=1.
+ * One combination per invocation, because the demo server lives 120s:
+ * `SIGNIN_SCREENSHOTS=1 npx playwright test e2e/public.spec.ts -g "capture sign-in pages light-1280"`.
+ * `not_allowed` is not reachable here (the demo has no allowlist, so nobody is
+ * refused), and `too-many` has its own tests, asking for emailed codes until
+ * the per-network send limit answers with that page, since an early burst
+ * would refuse the flows the other pages need. The client's callback is held for a few seconds so the
+ * continue page (an instant refresh away) can be photographed.
+ */
+const shotsDir = fileURLToPath(new URL("../../docs/media/signin/", import.meta.url));
+
+const pace = () => new Promise((r) => setTimeout(r, 750));
+const shot = (page: Page, name: string) => page.screenshot({ path: join(shotsDir, name), fullPage: true });
+
+async function captureCombo(scheme: "light" | "dark", width: number) {
+  mkdirSync(shotsDir, { recursive: true });
+  const page = await themedPage(scheme, width);
+  const tag = `${scheme}-${width}`;
+
+      await page.goto(await authorizeUrl(`shots-${scheme}-${width}-a`));
+      await expect(page.getByRole("button", { name: "Continue with GitHub" })).toBeVisible();
+      await shot(page, `choose-${tag}.png`);
+      await page.getByLabel("Your email address").fill("student@keystone.test");
+      await page.getByRole("button", { name: "Email me a code" }).click();
+      await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
+      await shot(page, `code-entry-${tag}.png`);
+      await pace();
+
+      await page.goto(await authorizeUrl(`shots-${scheme}-${width}-b`));
+      await page.getByRole("button", { name: "Continue with GitHub" }).click();
+      await expect(page.getByRole("button", { name: "Allow" })).toBeVisible();
+      await shot(page, `consent-${tag}.png`);
+      // Hold the client's callback: the continue page refreshes on at once, so
+      // it is photographed (not waited for) while its refresh is still pending.
+      await page.route(/client\.example/, async (route) => {
+        await new Promise((r) => setTimeout(r, 5000));
+        await route.continue().catch(() => {});
+      });
+      await page.getByRole("button", { name: "Allow" }).click();
+      await page.waitForTimeout(750);
+      // A CDP shot, not a Playwright one: Playwright's screenshot waits for
+      // the held navigation to settle and would photograph the client, not
+      // this page, while CDP captures the surface that is actually on show.
+      const cdp = await page.context().newCDPSession(page);
+      const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+      await cdp.detach();
+      writeFileSync(join(shotsDir, `continue-to-${tag}.png`), Buffer.from(data, "base64"));
+      await pace();
+
+      await page.goto(`${base}/oauth/authorize`);
+      await expect(page.getByRole("heading", { name: "Keystone could not sign you in" })).toBeVisible();
+      await shot(page, `error-${tag}.png`);
+      await pace();
+
+      await page.goto(`${base}/auth/login`);
+      await page.getByRole("button", { name: "Continue with GitHub" }).click();
+      await page.goto(`${base}/auth/logout`);
+      await expect(page.getByRole("heading", { name: "Sign out of Keystone" })).toBeVisible();
+      await shot(page, `logout-${tag}.png`);
+      await page.getByRole("button", { name: "Sign out" }).click();
+      await expect(page.getByRole("heading", { name: "Signed out" })).toBeVisible();
+      await shot(page, `signed-out-${tag}.png`);
+  await page.context().close();
+}
+
+async function captureTooMany(scheme: "light" | "dark", width: number) {
+  mkdirSync(shotsDir, { recursive: true });
+  const page = await themedPage(scheme, width);
+  // The 429 page is the email send limit's (`too many sign-in codes from your
+  // network`): ask for codes, in fresh flows once a flow's own sends are spent,
+  // until the per-network limit answers. The middleware's flow-limit 429 is
+  // JSON, not this page.
+  for (let flow = 0; flow < 8; flow++) {
+    await page.goto(`${base}/auth/login`);
+    await page.getByLabel("Your email address").fill("student@keystone.test");
+    await page.getByRole("button", { name: "Email me a code" }).click();
+    await page.waitForTimeout(400);
+    if (await page.getByText(/try again in/).isVisible().catch(() => false)) break;
+    for (let send = 0; send < 3; send++) {
+      await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
+      await page.getByRole("button", { name: "Send a new code" }).click();
+      await page.waitForTimeout(400);
+      if (await page.getByText(/try again in/).isVisible().catch(() => false)) break;
+    }
+    if (await page.getByText(/try again in/).isVisible().catch(() => false)) break;
+  }
+  await expect(page.getByText(/try again in/)).toBeVisible();
+  await shot(page, `too-many-${scheme}-${width}.png`);
+  await page.context().close();
+}
+
+for (const scheme of ["light", "dark"] as const) {
+  for (const width of [1280, 375]) {
+    test(`capture sign-in pages ${scheme}-${width}`, async ({}, testInfo) => {
+      testInfo.setTimeout(180_000);
+      test.skip(!process.env.SIGNIN_SCREENSHOTS, "set SIGNIN_SCREENSHOTS=1 to capture docs/media/signin");
+      await captureCombo(scheme, width);
+    });
+    test(`capture too-many ${scheme}-${width}`, async ({}, testInfo) => {
+      testInfo.setTimeout(180_000);
+      test.skip(!process.env.SIGNIN_SCREENSHOTS, "set SIGNIN_SCREENSHOTS=1 to capture docs/media/signin");
+      await captureTooMany(scheme, width);
+    });
+  }
+}

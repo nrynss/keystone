@@ -1,6 +1,14 @@
 //! The few server-rendered pages of the sign-in: the sign-in choice page (GitHub or an emailed
 //! code), the code page, the consent page, error pages and the sign-out page. Every value is HTML-escaped; each page carries a CSP that allows only its own
 //! inline style and script (by hash) and only its own forms.
+//!
+//! The pages wear the dashboard's dress (`docs/design/landing-page.md`): the token values from
+//! `web/src/app.css`, copied here because a server-rendered page may load nothing from elsewhere,
+//! light and dark by the browser's own `prefers-color-scheme` (no theme switch of their own), and
+//! the brand mark from `web/src/routes/+layout.svelte`, inline. Only token pairs the dashboard's
+//! contrast gate measures (`web/src/lib/theme.test.ts`) are drawn: text on ground, surface and
+//! sunken; dim on surface and raised; accent on surface; `on-accent` on accent; warn on
+//! warn-soft; stop on surface.
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -13,12 +21,51 @@ use super::github::GithubUser;
 use super::oauth::AuthzRequest;
 use super::{Identity, Settings};
 
-const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;\
-padding:0 1rem;color:#1d1d1f}h1{font-size:1.4rem}code,.host{font-family:ui-monospace,monospace;\
-background:#f2f2f2;padding:0 .2em}.warn{background:#fff4e5;border-left:4px solid #e8a33d;\
-padding:.5rem .8rem}.err{color:#b00020}label{display:block;margin:1rem 0 .3rem}\
-input{font:inherit;padding:.3rem;width:100%;box-sizing:border-box}\
-.actions{margin-top:1.5rem;display:flex;gap:1rem}button{font:inherit;padding:.5rem 1.2rem}";
+const STYLE: &str = ":root{color-scheme:light;--ground:#f3efe7;--surface:#fffdf8;--raised:#faf6ee;\
+--sunken:#e9e3d6;--line:#cfc6b2;--text:#1f1b16;--dim:#5a5247;--accent:#8c3f12;\
+--on-accent:#ffffff;--warn:#7a5000;--warn-soft:#f2e5c6;--stop:#a73530;\
+--radius-control:6px;--radius-panel:10px;\
+--font-ui:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;\
+--font-numeric:ui-monospace,\"SFMono-Regular\",Menlo,Consolas,monospace}\
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--ground:#151310;--surface:#1d1a16;\
+--raised:#25211c;--sunken:#100e0c;--line:#3d362c;--text:#efe9dd;--dim:#b3a994;\
+--accent:#e39a62;--on-accent:#1a120b;--warn:#dcae52;--warn-soft:#3b2f17;--stop:#e8827a}}\
+*{box-sizing:border-box}body{margin:0;background:var(--ground);color:var(--text);\
+font-family:var(--font-ui);font-size:16px;line-height:1.5;padding:1rem .75rem}\
+.panel{max-width:36rem;margin:1.5rem auto;background:var(--surface);border:1px solid var(--line);\
+border-radius:var(--radius-panel);padding:1.5rem}\
+.brand{display:flex;align-items:center;gap:.5rem;font-weight:650;color:var(--text);margin:0 0 1rem}\
+.brand svg{color:var(--accent);flex:none}\
+h1{font-size:1.5rem;line-height:1.25;font-weight:650;margin:0 0 .75rem}\
+h2{font-size:1.05rem;line-height:1.3;font-weight:600;margin:1.25rem 0 .35rem}\
+p{margin:.6rem 0}a{color:var(--accent)}\
+.hint{color:var(--dim)}code,.host{font-family:var(--font-numeric);background:var(--sunken);\
+color:var(--text);padding:.1em .35em;border-radius:4px;overflow-wrap:anywhere}\
+.warn{background:var(--warn-soft);color:var(--warn);border:1px solid var(--line);\
+border-left:4px solid var(--warn);border-radius:var(--radius-control);padding:.7rem .9rem}\
+.err{color:var(--stop);font-weight:600;margin:.4rem 0 0}\
+label{display:block;font-weight:600;margin:1rem 0 .3rem}\
+input{font:inherit;color:var(--text);background:var(--sunken);border:1px solid var(--line);\
+border-radius:var(--radius-control);padding:.5rem .6rem;width:100%}\
+.actions{margin-top:1.25rem;display:flex;flex-wrap:wrap;gap:.75rem}\
+button{font:inherit;font-weight:600;padding:.55rem 1.2rem;border-radius:var(--radius-control);\
+border:1px solid var(--line);background:var(--raised);color:var(--dim);cursor:pointer}\
+button.primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\
+a.button{display:inline-block;font-weight:600;text-decoration:none;padding:.55rem 1.2rem;\
+border-radius:var(--radius-control);border:1px solid var(--accent);background:var(--accent);\
+color:var(--on-accent)}\
+.options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:1rem}\
+.option{border:1px solid var(--line);border-radius:var(--radius-panel);padding:1rem}\
+.option h2{margin-top:0}.option .actions{margin-top:1rem}\
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}\
+@media (max-width:480px){.panel{padding:1rem;margin:.5rem auto}}";
+
+/// The brand mark and name, as in the dashboard header (`web/src/routes/+layout.svelte`): the
+/// arch path inline, decorative, so it adds no heading and loads nothing.
+const BRAND: &str = "<p class=\"brand\"><svg viewBox=\"0 0 24 24\" width=\"22\" height=\"22\" \
+aria-hidden=\"true\" focusable=\"false\">\
+<path d=\"M3 21V12a9 9 0 0 1 18 0v9h-5v-8.5a4 4 0 0 0-8 0V21z\" fill=\"currentColor\"/></svg>\
+<span>Keystone</span></p>";
 
 /// Fills the zone field with the browser's zone when the page asks for it (`data-auto`).
 const SCRIPT: &str = "var t=document.getElementById('tz');if(t&&t.dataset.auto==='1'){try{\
@@ -48,7 +95,8 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{} - Keystone</title><style>{STYLE}</style></head><body>{body}\
+         <title>{} - Keystone</title><style>{STYLE}</style></head><body>\
+         <main class=\"panel\">{BRAND}{body}</main>\
          <script>{SCRIPT}</script></body></html>",
         esc(title)
     );
@@ -68,6 +116,12 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // `same-origin`, as the auth layer's headers give every HTML page: a form a page posts back
+    // here then carries the page's real `Origin` instead of `null` (see `dashboard::referrer_policy`).
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
     res
 }
 
@@ -98,8 +152,8 @@ pub fn too_many(wait: u64, what: &str) -> Response {
 }
 
 /// The sign-in choice page: *Continue with GitHub* (when GitHub is configured) or an address
-/// to email a code to. `github_origin` is GitHub's authorize origin, which the GitHub button's
-/// redirect needs in `form-action`.
+/// to email a code to, as two peer options. `github_origin` is GitHub's authorize origin, which
+/// the GitHub button's redirect needs in `form-action`.
 pub fn choose(
     settings: &Settings,
     csrf: &str,
@@ -112,28 +166,42 @@ pub fn choose(
     let csrf = esc(csrf);
     let gh = if github {
         format!(
-            "<form method=\"post\" action=\"{base}/auth/github\">\
+            "<section class=\"option\"><h2>GitHub</h2>\
+             <p class=\"hint\">Use your GitHub account.</p>\
+             <form method=\"post\" action=\"{base}/auth/github\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <div class=\"actions\"><button type=\"submit\">Continue with GitHub</button></div>\
-             </form><p>or</p>"
+             <div class=\"actions\"><button class=\"primary\" type=\"submit\">Continue with \
+             GitHub</button></div></form></section>"
         )
     } else {
         String::new()
     };
+    let described = if problem.is_some() {
+        " aria-describedby=\"email-error\""
+    } else {
+        ""
+    };
     let problem = problem
-        .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
+        .map(|p| {
+            format!(
+                "<p class=\"err\" id=\"email-error\" role=\"alert\">{}</p>",
+                esc(p)
+            )
+        })
         .unwrap_or_default();
     let body = format!(
-        "<h1>Sign in to Keystone</h1>{gh}\
+        "<h1>Sign in to Keystone</h1><div class=\"options\">{gh}<section class=\"option\">\
+         <h2>Email</h2>\
          <form method=\"post\" action=\"{base}/auth/email\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label for=\"email\">Your email address</label>\
          <input id=\"email\" name=\"email\" type=\"email\" value=\"{email}\" maxlength=\"254\" \
-         autocomplete=\"email\" autocapitalize=\"off\" spellcheck=\"false\" required>\
+         autocomplete=\"email\" autocapitalize=\"off\" spellcheck=\"false\" required{described}>\
          {problem}\
-         <div class=\"actions\"><button type=\"submit\">Email me a code</button></div></form>\
-         <p>A GitHub account and an email address are separate students here, each with its own \
-         study record.</p>",
+         <div class=\"actions\"><button class=\"primary\" type=\"submit\">Email me a \
+         code</button></div></form></section></div>\
+         <p class=\"hint\">A GitHub account and an email address are separate students here, \
+         each with its own study record.</p>",
         email = esc(email),
     );
     let action = match github_origin {
@@ -154,8 +222,18 @@ pub fn code_entry(
 ) -> Response {
     let base = esc(&settings.base);
     let csrf = esc(csrf);
+    let described = if problem.is_some() {
+        " aria-describedby=\"code-error\""
+    } else {
+        ""
+    };
     let problem = problem
-        .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
+        .map(|p| {
+            format!(
+                "<p class=\"err\" id=\"code-error\" role=\"alert\">{}</p>",
+                esc(p)
+            )
+        })
         .unwrap_or_default();
     let body = format!(
         "<h1>Check your email</h1>\
@@ -165,8 +243,9 @@ pub fn code_entry(
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label for=\"code\">Code</label>\
          <input id=\"code\" name=\"code\" inputmode=\"numeric\" pattern=\"[0-9 ]*\" \
-         maxlength=\"12\" autocomplete=\"one-time-code\" required>{problem}\
-         <div class=\"actions\"><button type=\"submit\">Sign in</button></div></form>\
+         maxlength=\"12\" autocomplete=\"one-time-code\" required{described}>{problem}\
+         <div class=\"actions\"><button class=\"primary\" type=\"submit\">Sign in</button>\
+         </div></form>\
          <form method=\"post\" action=\"{base}/auth/email\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <input type=\"hidden\" name=\"email\" value=\"{address}\">\
@@ -188,6 +267,29 @@ pub fn csp_source(redirect_uri: &str) -> Option<String> {
     (o != "null").then_some(o)
 }
 
+/// The return address shown on the consent page: the redirect URI's origin, without the scheme's
+/// default port (`https://claude.ai:443` shows as `https://claude.ai` and `http://[::1]:80` as
+/// `http://[::1]`, scheme-relative), while a non-default port stays. Path, query and userinfo
+/// are not shown, as before. Empty when the URI does not parse.
+fn display_origin(redirect_uri: &str) -> String {
+    let Ok(mut u) = Url::parse(redirect_uri) else {
+        return String::new();
+    };
+    // The scheme's own default port goes; any other port stays. (`port_or_known_default` would
+    // do the opposite: it reports the port that is there, default or not.)
+    let scheme_default = match u.scheme() {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    };
+    if matches!(u.port(), Some(p) if scheme_default == Some(p)) {
+        let _ = u.set_port(None);
+    }
+    let o = u.origin().ascii_serialization();
+    if o == "null" { String::new() } else { o }
+}
+
 /// The page that sends the browser on to `to` where a redirect cannot be used: after the
 /// consent form (whose `form-action` would also govern a redirect chain), and for a target CSP
 /// cannot name ([`csp_source`]). A refresh, and a link for when it is blocked.
@@ -196,7 +298,7 @@ pub fn continue_to(to: &str) -> Response {
         StatusCode::OK,
         "Returning to the app",
         &format!(
-            "<h1>Returning to the app</h1><p><a href=\"{to}\">Continue</a></p>",
+            "<h1>Returning to the app</h1><p><a class=\"button\" href=\"{to}\">Continue</a></p>",
             to = esc(to)
         ),
         "'none'",
@@ -224,10 +326,11 @@ pub fn not_allowed(user: &GithubUser) -> Response {
     )
 }
 
-/// The consent page: who is asking (client name; for a dynamically registered client, marked as
-/// self-declared and unverified), where the answer goes (the redirect URI's full origin, with a
-/// warning for a loopback address), who is signed in, and the time zone a new study record will
-/// use.
+/// The consent page, in the order a reader checks it: who is asking (the client name; for a
+/// dynamically registered client, a prominent warning that the name is self-declared and
+/// unverified), what it can do, where the answer goes (the redirect URI's origin, without the
+/// scheme's default port, with a warning for a loopback address), who is signed in, and the time
+/// zone a new study record will use.
 pub fn consent(
     settings: &Settings,
     req: &AuthzRequest,
@@ -236,19 +339,8 @@ pub fn consent(
     tz: &str,
     problem: Option<&str>,
 ) -> Response {
+    let shown_origin = display_origin(&req.redirect_uri);
     let target = Url::parse(&req.redirect_uri).ok();
-    let shown_origin = target
-        .as_ref()
-        .map(|u| match u.port() {
-            // The full origin, port included even when it is the scheme's default.
-            Some(_) => u.origin().ascii_serialization(),
-            None => format!(
-                "{}:{}",
-                u.origin().ascii_serialization(),
-                u.port_or_known_default().unwrap_or(0)
-            ),
-        })
-        .unwrap_or_default();
     let loopback = target.as_ref().is_some_and(|u| {
         matches!(u.host(), Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost"))
             || matches!(u.host(), Some(url::Host::Ipv4(a)) if a.is_loopback())
@@ -261,34 +353,59 @@ pub fn consent(
     } else {
         ""
     };
-    let kind = if req.client.kind == "cimd" {
-        format!(
-            " (identified by <span class=\"host\">{}</span>)",
-            esc(&req.client.id)
+    let (who, unverified) = if req.client.kind == "cimd" {
+        (
+            format!(
+                "<p><strong>{name}</strong> (identified by <span class=\"host\">{id}</span>) \
+                 is asking to use your study record.</p>",
+                name = esc(&req.client.name),
+                id = esc(&req.client.id),
+            ),
+            String::new(),
         )
     } else {
-        " <em>(an unverified, self-declared name: any app can register under any name, so \
-         check where you are sent back to)</em>"
-            .to_string()
+        (
+            format!(
+                "<p><strong>{name}</strong> is asking to use your study record.</p>",
+                name = esc(&req.client.name),
+            ),
+            "<p class=\"warn\">This is an unverified, self-declared name: any app can register \
+             under any name, so check where you are sent back to.</p>"
+                .to_string(),
+        )
+    };
+    let described = if problem.is_some() {
+        " aria-describedby=\"tz-error\""
+    } else {
+        ""
     };
     let problem = problem
-        .map(|p| format!("<p class=\"err\">{}</p>", esc(p)))
+        .map(|p| {
+            format!(
+                "<p class=\"err\" id=\"tz-error\" role=\"alert\">{}</p>",
+                esc(p)
+            )
+        })
         .unwrap_or_default();
     let auto = if problem.is_empty() { "1" } else { "0" };
     let body = format!(
         "<h1>Allow {name} to use your Keystone study record?</h1>\
-         <p><strong>{name}</strong>{kind} is asking to read and change your study record \
-         (concepts, questions, answers and mastery) through Keystone's study tools.</p>\
+         <h2>Who is asking</h2>{who}{unverified}\
+         <h2>What it can do</h2><p>Read and change your study record (concepts, questions, \
+         answers and mastery) through Keystone's study tools.</p>\
+         <h2>Where you are sent back to</h2>\
          <p>If you allow it, you are sent back to <span class=\"host\">{host}</span>.</p>{warn}\
+         <h2>Your account</h2>\
          <p>Signed in with {via} as <strong>{login}</strong> (account <code>{account}</code>).</p>\
          <form method=\"post\" action=\"{base}/oauth/consent\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label for=\"tz\">Your time zone (used when your study record is created; an existing \
          record keeps its own)</label>\
          <input id=\"tz\" name=\"tz\" value=\"{tz}\" data-auto=\"{auto}\" maxlength=\"64\" \
-         autocomplete=\"off\" spellcheck=\"false\">{problem}\
-         <div class=\"actions\"><button type=\"submit\" name=\"decision\" value=\"allow\">Allow\
-         </button><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></div>\
+         autocomplete=\"off\" spellcheck=\"false\"{described}>{problem}\
+         <div class=\"actions\"><button class=\"primary\" type=\"submit\" name=\"decision\" \
+         value=\"allow\">Allow</button><button type=\"submit\" name=\"decision\" \
+         value=\"deny\">Deny</button></div>\
          </form>",
         name = esc(&req.client.name),
         host = esc(&shown_origin),
@@ -323,7 +440,8 @@ pub fn logout(settings: &Settings, login: Option<&str>, csrf: &str) -> Response 
             "<h1>Sign out of Keystone</h1><p>You are signed in{who}.</p>\
              <form method=\"post\" action=\"{base}/auth/logout\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <div class=\"actions\"><button type=\"submit\">Sign out</button></div></form>",
+             <div class=\"actions\"><button class=\"primary\" type=\"submit\">Sign out</button>\
+             </div></form>",
             base = esc(&settings.base),
             csrf = esc(csrf)
         ),
@@ -346,7 +464,115 @@ pub fn signed_out(settings: &Settings) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderMap;
+
+    use super::super::Lifetimes;
     use super::*;
+    use crate::mcp::auth::store::ClientInfo;
+
+    fn settings() -> Settings {
+        Settings {
+            host: "keystone.example".into(),
+            base: "https://keystone.example".into(),
+            base_url: Url::parse("https://keystone.example").unwrap(),
+            resource: "https://keystone.example/mcp".into(),
+            lifetimes: Lifetimes::default(),
+        }
+    }
+
+    fn request(name: &str, kind: &str, id: &str, redirect_uri: &str) -> AuthzRequest {
+        AuthzRequest {
+            client: ClientInfo {
+                id: id.into(),
+                name: name.into(),
+                redirect_uris: vec![redirect_uri.into()],
+                kind: kind.into(),
+            },
+            redirect_uri: redirect_uri.into(),
+            state: "state".into(),
+            challenge: "challenge".into(),
+            scope: "keystone".into(),
+        }
+    }
+
+    fn github(id: u64, login: &str) -> Identity {
+        Identity::Github(GithubUser {
+            id,
+            login: login.into(),
+        })
+    }
+
+    async fn rendered(res: Response) -> (HeaderMap, String) {
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+        headers[name].to_str().unwrap()
+    }
+
+    /// Every page, with minimal arguments.
+    async fn every_page() -> Vec<(&'static str, HeaderMap, String)> {
+        let s = settings();
+        let pages: Vec<(&'static str, Response)> = vec![
+            ("error", error(StatusCode::BAD_REQUEST, "boom")),
+            ("too_many", too_many(9, "slow down")),
+            (
+                "choose",
+                choose(
+                    &s,
+                    "tok",
+                    true,
+                    Some("https://github.example".into()),
+                    None,
+                    "",
+                ),
+            ),
+            (
+                "choose_email",
+                choose(&s, "tok", false, None, None, "a@b.edu"),
+            ),
+            ("code_entry", code_entry(&s, "tok", "a@b.edu", 10, None)),
+            (
+                "continue_to",
+                continue_to("https://client.example/cb?code=x"),
+            ),
+            (
+                "not_allowed",
+                not_allowed(&GithubUser {
+                    id: 3,
+                    login: "bob".into(),
+                }),
+            ),
+            (
+                "consent",
+                consent(
+                    &s,
+                    &request(
+                        "Test client",
+                        "dcr",
+                        "client-1",
+                        "https://client.example:443/cb",
+                    ),
+                    &github(1001, "ann"),
+                    "tok",
+                    "UTC",
+                    None,
+                ),
+            ),
+            ("logout", logout(&s, Some("ann"), "tok")),
+            ("signed_out", signed_out(&s)),
+        ];
+        let mut out = Vec::new();
+        for (name, res) in pages {
+            let (headers, body) = rendered(res).await;
+            out.push((name, headers, body));
+        }
+        out
+    }
 
     #[test]
     fn csp_sources() {
@@ -366,6 +592,318 @@ mod tests {
         assert_eq!(
             esc("<a href=\"x\">&'"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+    }
+
+    #[test]
+    fn display_origin_drops_only_the_default_port() {
+        for (uri, shown) in [
+            ("https://claude.ai:443/cb?state=x", "https://claude.ai"),
+            ("http://localhost:80/cb", "http://localhost"),
+            ("https://localhost:8443/cb", "https://localhost:8443"),
+            ("http://localhost:3118/cb", "http://localhost:3118"),
+            ("https://claude.ai/cb", "https://claude.ai"),
+            ("http://[::1]:7777/cb", "http://[::1]:7777"),
+            // Scheme-relative: http's default port is dropped on IPv6 too.
+            ("http://[::1]:80/cb", "http://[::1]"),
+            ("https://[::1]:443/cb", "https://[::1]"),
+            // Path, query and userinfo are not shown, as before.
+            (
+                "https://user:pw@claude.ai:443/cb?state=x",
+                "https://claude.ai",
+            ),
+            ("not a url", ""),
+        ] {
+            assert_eq!(display_origin(uri), shown, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_page_has_one_h1_the_brand_and_the_safe_headers() {
+        for (name, headers, body) in every_page().await {
+            assert_eq!(body.matches("<h1").count(), 1, "{name}: {body}");
+            assert!(body.contains("class=\"brand\""), "{name} brand: {body}");
+            assert!(body.contains("Keystone"), "{name} brand name: {body}");
+            let csp = header(&headers, "content-security-policy");
+            assert!(csp.contains("default-src 'none'"), "{name}: {csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{name}: {csp}");
+            assert!(csp.contains("base-uri 'none'"), "{name}: {csp}");
+            assert_eq!(header(&headers, "cache-control"), "no-store", "{name}");
+            assert_eq!(header(&headers, "referrer-policy"), "same-origin", "{name}");
+            assert!(
+                header(&headers, "content-type").starts_with("text/html"),
+                "{name}"
+            );
+            // The served style and script bytes are the hashed bytes.
+            let style = body
+                .split("<style>")
+                .nth(1)
+                .and_then(|b| b.split("</style>").next())
+                .unwrap();
+            assert_eq!(style, STYLE, "{name}");
+            assert!(csp.contains(&csp_hash(style)), "{name}: {csp}");
+            let script = body
+                .split("<script>")
+                .nth(1)
+                .and_then(|b| b.split("</script>").next())
+                .unwrap();
+            assert_eq!(script, SCRIPT, "{name}");
+            assert!(csp.contains(&csp_hash(script)), "{name}: {csp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn form_action_is_per_page() {
+        let s = settings();
+        let none_pages = [
+            error(StatusCode::BAD_REQUEST, "x"),
+            too_many(1, "x"),
+            continue_to("https://client.example/cb"),
+            not_allowed(&GithubUser {
+                id: 1,
+                login: "bob".into(),
+            }),
+            signed_out(&s),
+        ];
+        for res in none_pages {
+            let (h, _) = rendered(res).await;
+            assert!(
+                header(&h, "content-security-policy").contains("form-action 'none'"),
+                "{}",
+                header(&h, "content-security-policy")
+            );
+        }
+        let self_pages = [
+            choose(&s, "t", false, None, None, ""),
+            code_entry(&s, "t", "a@b.edu", 10, None),
+            consent(
+                &s,
+                &request("Test client", "dcr", "c1", "https://client.example/cb"),
+                &github(1, "ann"),
+                "t",
+                "UTC",
+                None,
+            ),
+            logout(&s, None, "t"),
+        ];
+        for res in self_pages {
+            let (h, _) = rendered(res).await;
+            assert!(
+                header(&h, "content-security-policy").contains("form-action 'self'"),
+                "{}",
+                header(&h, "content-security-policy")
+            );
+        }
+        // With GitHub, its authorize origin joins the choice page's form-action.
+        let (h, _) = rendered(choose(
+            &s,
+            "t",
+            true,
+            Some("https://github.example".into()),
+            None,
+            "",
+        ))
+        .await;
+        assert!(
+            header(&h, "content-security-policy")
+                .contains("form-action 'self' https://github.example"),
+            "{}",
+            header(&h, "content-security-policy")
+        );
+    }
+
+    #[tokio::test]
+    async fn consent_hierarchy_escapes_and_keeps_its_fields() {
+        let s = settings();
+        let evil_name = "<script>alert(1)</script>";
+        let evil_login = "<img src=x onerror=alert(1)>";
+        let req = request(
+            evil_name,
+            "dcr",
+            "client-1",
+            "https://claude.ai:443/api/mcp/auth_callback",
+        );
+        let (_, body) = rendered(consent(
+            &s,
+            &req,
+            &github(7, evil_login),
+            "tok",
+            "Europe/London",
+            Some("<b>bad zone</b>"),
+        ))
+        .await;
+        // Who is asking, unverified and prominent; nothing hostile reaches the page raw.
+        assert!(body.contains("Who is asking"), "{body}");
+        assert!(body.contains("unverified, self-declared name"), "{body}");
+        assert!(!body.contains("<script>alert"), "{body}");
+        assert!(!body.contains("<img src=x"), "{body}");
+        assert!(
+            body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(
+            body.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "{body}"
+        );
+        // What they can do, and where the answer goes without the default port.
+        assert!(body.contains("What it can do"), "{body}");
+        assert!(
+            body.contains("concepts, questions, answers and mastery"),
+            "{body}"
+        );
+        assert!(body.contains("Where you are sent back to"), "{body}");
+        assert!(body.contains("https://claude.ai"), "{body}");
+        assert!(!body.contains("https://claude.ai:443"), "{body}");
+        // The signed-in account, in the shape other pages' readers look for.
+        assert!(body.contains("Your account"), "{body}");
+        assert!(
+            body.contains("Signed in with GitHub as <strong>@"),
+            "{body}"
+        );
+        // The form's fields and semantics are unchanged; the error names its field.
+        assert!(
+            body.contains("action=\"https://keystone.example/oauth/consent\""),
+            "{body}"
+        );
+        assert!(body.contains("name=\"csrf\" value=\"tok\""), "{body}");
+        assert!(body.contains("<label for=\"tz\">"), "{body}");
+        assert!(
+            body.contains("id=\"tz\" name=\"tz\" value=\"Europe/London\" data-auto=\"0\""),
+            "{body}"
+        );
+        assert!(body.contains("aria-describedby=\"tz-error\""), "{body}");
+        assert!(body.contains("id=\"tz-error\" role=\"alert\""), "{body}");
+        assert!(body.contains("&lt;b&gt;bad zone&lt;/b&gt;"), "{body}");
+        // Allow is the primary button; Deny is not, and they do not look alike.
+        assert!(
+            body.contains(
+                "<button class=\"primary\" type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("<button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn consent_names_a_cimd_client_by_its_id() {
+        let s = settings();
+        let req = request(
+            "Metadata client",
+            "cimd",
+            "https://client.example/mcp.json",
+            "http://[::1]:7777/cb",
+        );
+        let (_, body) = rendered(consent(&s, &req, &github(1, "ann"), "tok", "UTC", None)).await;
+        assert!(body.contains("Metadata client"), "{body}");
+        assert!(
+            body.contains(
+                "identified by <span class=\"host\">https://client.example/mcp.json</span>"
+            ),
+            "{body}"
+        );
+        // A loopback answer warns, and a non-default IPv6 port stays.
+        assert!(body.contains("your own computer"), "{body}");
+        assert!(body.contains("http://[::1]:7777"), "{body}");
+        assert!(!body.contains("unverified, self-declared name"), "{body}");
+        assert!(body.contains("data-auto=\"1\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn choose_presents_peer_options_and_names_the_email_error() {
+        let s = settings();
+        let (_, body) = rendered(choose(
+            &s,
+            "tok",
+            true,
+            Some("https://github.example".into()),
+            Some("<x>nope</x>"),
+            "a\"b@b.edu",
+        ))
+        .await;
+        assert!(body.matches("<h2>GitHub</h2>").count() == 1, "{body}");
+        assert!(body.matches("<h2>Email</h2>").count() == 1, "{body}");
+        assert!(
+            body.contains("action=\"https://keystone.example/auth/github\""),
+            "{body}"
+        );
+        assert!(
+            body.contains("action=\"https://keystone.example/auth/email\""),
+            "{body}"
+        );
+        assert!(body.contains("Continue with GitHub"), "{body}");
+        assert!(body.contains("Email me a code"), "{body}");
+        // The address is an attribute value: a quote in it is escaped.
+        assert!(body.contains("value=\"a&quot;b@b.edu\""), "{body}");
+        assert!(body.contains("aria-describedby=\"email-error\""), "{body}");
+        assert!(body.contains("id=\"email-error\" role=\"alert\""), "{body}");
+        assert!(body.contains("&lt;x&gt;nope&lt;/x&gt;"), "{body}");
+
+        // Email sign-in alone: no GitHub card.
+        let (_, body) = rendered(choose(&s, "tok", false, None, None, "")).await;
+        assert!(!body.contains("Continue with GitHub"), "{body}");
+        assert!(!body.contains("<h2>GitHub</h2>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn code_entry_keeps_its_input_contract() {
+        let s = settings();
+        let (_, body) = rendered(code_entry(&s, "tok", "<a@b.edu>", 10, Some("wrong code"))).await;
+        assert!(body.contains("Check your email"), "{body}");
+        assert!(body.contains("&lt;a@b.edu&gt;"), "{body}");
+        assert!(!body.contains("<strong><a@b.edu></strong>"), "{body}");
+        for attr in [
+            "id=\"code\" name=\"code\"",
+            "inputmode=\"numeric\"",
+            "pattern=\"[0-9 ]*\"",
+            "maxlength=\"12\"",
+            "autocomplete=\"one-time-code\"",
+            "aria-describedby=\"code-error\"",
+            "id=\"code-error\" role=\"alert\"",
+            "name=\"csrf\" value=\"tok\"",
+            "action=\"https://keystone.example/auth/email/verify\"",
+            "action=\"https://keystone.example/auth/email\"",
+            "name=\"email\" value=\"&lt;a@b.edu&gt;\"",
+        ] {
+            assert!(body.contains(attr), "{attr}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn continue_to_keeps_its_refresh_and_link() {
+        let to = "http://[::1]:7777/cb?code=x&state=y";
+        let (h, body) = rendered(continue_to(to)).await;
+        assert_eq!(h["refresh"].to_str().unwrap(), format!("0;url={to}"));
+        assert!(body.contains(&format!("href=\"{}\"", esc(to))), "{body}");
+        assert!(body.contains(">Continue</a>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn errors_and_refusals_escape_their_values() {
+        let s = settings();
+        let (_, body) = rendered(error(StatusCode::BAD_REQUEST, "<script>x</script>")).await;
+        assert!(!body.contains("<script>x"), "{body}");
+        assert!(body.contains("&lt;script&gt;x&lt;/script&gt;"), "{body}");
+
+        let (_, body) = rendered(not_allowed(&GithubUser {
+            id: 9,
+            login: "<bob>".into(),
+        }))
+        .await;
+        assert!(body.contains("invitation-only"), "{body}");
+        assert!(body.contains("<strong>@&lt;bob&gt;</strong>"), "{body}");
+
+        let (_, body) = rendered(logout(&s, Some("<ann>"), "tok")).await;
+        assert!(
+            body.contains("You are signed in as <strong>@&lt;ann&gt;</strong>."),
+            "{body}"
+        );
+        let (_, body) = rendered(logout(&s, Some("ann@b.edu"), "tok")).await;
+        assert!(
+            body.contains("You are signed in as <strong>ann@b.edu</strong>."),
+            "{body}"
         );
     }
 }
