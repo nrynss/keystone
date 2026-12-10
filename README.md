@@ -45,7 +45,7 @@ mastery history, and the evidence log. Stop the local server with Ctrl-C. [Open 
 
 The sample walkthrough runs on loopback with local data and needs no AI account or API key.
 To study in chat, connect an MCP-capable client to `http://127.0.0.1:7878/students/demo/mcp`.
-Configure the AI provider, model, and any credentials in that client. [MCP setup](docs/mcp.md)
+Configure the AI provider, model, and any credentials in that client. [MCP setup](docs/mcp.md) · [Client setup guide](docs/clients.md)
 
 ## Where the data lives
 
