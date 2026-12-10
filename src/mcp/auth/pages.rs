@@ -188,8 +188,9 @@ pub fn csp_source(redirect_uri: &str) -> Option<String> {
     (o != "null").then_some(o)
 }
 
-/// The page that sends the browser on to `to` when a redirect cannot be used (see
-/// [`csp_source`]): a refresh, and a link for when it is blocked.
+/// The page that sends the browser on to `to` where a redirect cannot be used: after the
+/// consent form (whose `form-action` would also govern a redirect chain), and for a target CSP
+/// cannot name ([`csp_source`]). A refresh, and a link for when it is blocked.
 pub fn continue_to(to: &str) -> Response {
     let mut res = page(
         StatusCode::OK,
@@ -301,13 +302,9 @@ pub fn consent(
         csrf = esc(csrf),
         tz = esc(tz),
     );
-    // The form posts here, then redirects to the client: both must be allowed by form-action.
-    // A target CSP cannot name gets a page that sends the browser on instead (`continue_to`).
-    let action = match csp_source(&req.redirect_uri) {
-        Some(origin) => format!("'self' {origin}"),
-        None => "'self'".to_string(),
-    };
-    page(StatusCode::OK, "Allow access", &body, &action)
+    // The form posts only here; the answer is a page that sends the browser on to the client
+    // (`continue_to`), never a redirect, so no other origin needs to be in form-action.
+    page(StatusCode::OK, "Allow access", &body, "'self'")
 }
 
 /// The sign-out page (a form, so signing out is a POST with a CSRF token).

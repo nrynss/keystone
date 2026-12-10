@@ -32,6 +32,7 @@ let server: ChildProcessWithoutNullStreams;
 let browser: Browser;
 let base: string; // https://keystone.test:PORT
 let callback: string; // https://client.example:PORT/callback
+let bounce: string; // https://client.example:PORT/bounce, which redirects on to app.example
 let upstream: { host: string; port: number };
 
 type Sent = { path: string; origin?: string; site?: string; status?: number };
@@ -64,7 +65,7 @@ test.beforeAll(async () => {
   execFileSync("openssl", [
     "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
     "-keyout", key, "-out", cert, "-subj", "/CN=keystone.test",
-    "-addext", "subjectAltName=DNS:keystone.test,DNS:github.test,DNS:client.example"
+    "-addext", "subjectAltName=DNS:keystone.test,DNS:github.test,DNS:client.example,DNS:app.example"
   ], { stdio: "ignore" });
 
   proxy = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
@@ -76,6 +77,12 @@ test.beforeAll(async () => {
       const back = new URL(url.searchParams.get("redirect_uri") ?? "");
       back.search = new URLSearchParams({ code: "demo-code", state: url.searchParams.get("state") ?? "" }).toString();
       res.writeHead(302, { location: back.toString() }).end();
+    } else if (host === "client.example" && url.pathname === "/bounce") {
+      // Google's callback (oauth-redirect.googleusercontent.com) takes the code, then sends the
+      // browser on to another origin: a second redirect the consent form did not name.
+      res.writeHead(302, { location: `https://app.example:${req.headers.host?.split(":")[1]}/landing` }).end();
+    } else if (host === "app.example") {
+      res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>app</title><p>landed at the app</p>");
     } else if (host === "client.example") {
       res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>client</title><p>back at the client</p>");
     } else {
@@ -85,6 +92,7 @@ test.beforeAll(async () => {
   await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   const port = (proxy.address() as AddressInfo).port;
   callback = `https://client.example:${port}/callback`;
+  bounce = `https://client.example:${port}/bounce`;
 
   // Bounded by `timeout` so the server dies whatever happens to this process.
   server = spawn("timeout", ["120", demo, String(port)]);
@@ -100,7 +108,7 @@ test.beforeAll(async () => {
 
   browser = await chromium.launch({
     ...(process.env.PW_CHROME_CHANNEL ? { channel: process.env.PW_CHROME_CHANNEL } : {}),
-    args: ["--host-resolver-rules=MAP keystone.test 127.0.0.1, MAP github.test 127.0.0.1, MAP client.example 127.0.0.1"]
+    args: ["--host-resolver-rules=MAP keystone.test 127.0.0.1, MAP github.test 127.0.0.1, MAP client.example 127.0.0.1, MAP app.example 127.0.0.1"]
   });
 });
 
@@ -145,9 +153,9 @@ const postJson = (path: string, body: unknown) =>
 const b64url = (b: Buffer) => b.toString("base64url");
 
 /** A registered client's authorization URL (PKCE S256), as claude.ai would send the browser. */
-async function authorizeUrl(state: string): Promise<string> {
+async function authorizeUrl(state: string, redirect = callback): Promise<string> {
   const reg = await postJson("/oauth/register", {
-    redirect_uris: [callback],
+    redirect_uris: [redirect],
     client_name: "Playwright client",
     token_endpoint_auth_method: "none",
     grant_types: ["authorization_code", "refresh_token"],
@@ -159,7 +167,7 @@ async function authorizeUrl(state: string): Promise<string> {
   u.search = new URLSearchParams({
     response_type: "code",
     client_id: String(reg.json.client_id),
-    redirect_uri: callback,
+    redirect_uri: redirect,
     state,
     code_challenge: challenge,
     code_challenge_method: "S256",
@@ -189,8 +197,19 @@ test("claude.ai's flow: the choice page, GitHub and the consent form reach the c
   // With the pages `same-origin`, both forms carry the real origin.
   expect(sent).toEqual([
     { path: "/auth/github", origin: base, site: "same-origin", status: 302 },
-    { path: "/oauth/consent", origin: base, site: "same-origin", status: 302 }
+    { path: "/oauth/consent", origin: base, site: "same-origin", status: 200 }
   ]);
+});
+
+test("Gemini's flow: a client callback that redirects to another origin still lands", async () => {
+  const page = await newPage();
+  await page.goto(await authorizeUrl("gemini-state", bounce));
+  await page.getByRole("button", { name: "Continue with GitHub" }).click();
+  await page.getByRole("button", { name: "Allow" }).click();
+  // Before the fix, Chromium applied the consent page's form-action to the whole redirect
+  // chain and refused the hop to app.example: the page stayed on the consent form.
+  await expect(page.getByText("landed at the app")).toBeVisible();
+  expect(sent.filter((s) => s.path === "/oauth/consent").map((s) => s.status)).toEqual([200]);
 });
 
 test("from no-referrer pages, Chromium's Origin: null forms are still accepted", async () => {
@@ -201,7 +220,7 @@ test("from no-referrer pages, Chromium's Origin: null forms are still accepted",
   // The production request: `null`, which the browser marks same-origin.
   expect(sent).toEqual([
     { path: "/auth/github", origin: "null", site: "same-origin", status: 302 },
-    { path: "/oauth/consent", origin: "null", site: "same-origin", status: 302 }
+    { path: "/oauth/consent", origin: "null", site: "same-origin", status: 200 }
   ]);
 });
 
