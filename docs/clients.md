@@ -38,7 +38,7 @@ comes from the client's own `--help` or official docs, as cited.
 | VS Code | stdio | untested | |
 | Claude (web, Desktop, mobile) | remote connector | **connected** | claude.ai in Vivaldi, 2026-12-10: DCR, GitHub sign-in, `next_to_study` and `add_concepts` |
 | ChatGPT | remote connector | **connected** | Web, 2026-12-10, only with a user-defined client (see ChatGPT, below) |
-| Gemini app | remote connector | untested | needs the hosted deploy |
+| Gemini app | remote connector | **parked** | 2026-12-10: signs in and lists tools, then reports it cannot connect; every request succeeds (#12) |
 | Grok | remote connector | **connected** | grok.com, 2026-12-10: DCR, GitHub sign-in, tools listed |
 | Claude Code, Codex CLI, Cursor | remote | untested | needs the hosted deploy |
 
@@ -348,7 +348,16 @@ app.
 **Check it connected:** type `@`, pick the app, ask for `progress`. Gemini asks you to confirm
 write actions.
 
-Status: it signs in and lists tools, then reported it could not connect. Schema subset applied on 2026-12-10 (see `docs/mcp.md`, Tools); result pending.
+**Status: parked (2026-12-10).**
+- **What works:** Gemini registers, signs in, initializes, lists the tools and ends its session, and every request succeeds.
+- **What fails:** it then reports "We had trouble connecting to this server", without detail.
+- **Fixes already made for it:**
+  - up to 20 redirect URIs;
+  - a forwarding page after consent;
+  - no SSE priming event;
+  - tool schemas in Gemini's JSON Schema subset;
+  - a token-less session DELETE.
+- **What's left:** bisecting the tool list. See #12.
 
 ### Grok
 
