@@ -2348,9 +2348,9 @@ async fn event_streams_end_with_their_session() {
     p.server.shutdown().await.unwrap();
 }
 
-/// The consent page labels a registered client's name as unverified and shows the full origin
-/// it answers to; a replayed GitHub callback shows the page again; consent is spent once; an
-/// IPv6 loopback answer goes through a continue page.
+/// The consent page labels a registered client's name as unverified and shows the origin it
+/// answers to, without the scheme's default port; a replayed GitHub callback shows the page
+/// again; consent is spent once; an IPv6 loopback answer goes through a continue page.
 #[tokio::test(flavor = "multi_thread")]
 async fn consent_is_explicit_and_single_use() {
     let dir = tempfile::tempdir().unwrap();
@@ -2362,7 +2362,8 @@ async fn consent_is_explicit_and_single_use() {
     let back = location(&b.get(&to_github).await);
     let html = b.get(&back).await.text().await.unwrap();
     assert!(html.contains("unverified, self-declared"), "{html}");
-    assert!(html.contains("https://client.example:443"), "{html}");
+    assert!(html.contains("https://client.example"), "{html}");
+    assert!(!html.contains("https://client.example:443"), "{html}");
     // The callback again (a reload): the same consent page, not a failure.
     let again = b.get(&back).await;
     assert_eq!(again.status(), 200);
