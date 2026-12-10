@@ -58,6 +58,8 @@ const BANNED_TERMS: { label: string; pattern: RegExp }[] = [
   { label: "at risk / at-risk", pattern: /at[-\s]risk/i },
   { label: "load-bearing", pattern: /load[-\s]bearing/i },
   { label: "Show the query (default view)", pattern: /show the query/i },
+  { label: "store timezone", pattern: /store timezone/i },
+  { label: "Keystone process (failure chrome)", pattern: /keystone process/i },
   { label: "snake_case internals", pattern: /\b[a-z]+(?:_[a-z]+)+\b/ }
 ];
 
@@ -80,6 +82,8 @@ test("loads a student's data and updates without a reload after an answer", asyn
   await page.goto(`${base}/students/ann`);
 
   await expect(page.getByRole("heading", { name: "ann", level: 1 })).toBeVisible();
+  // Wait for the snapshot (the h1 is in the static shell) before reading section order.
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
   // Sections in student order: today, topics, unlocks, map, history (no detail selected yet).
   expect(
     await page.locator("main > section").evaluateAll((els) => els.map((e) => e.getAttribute("aria-labelledby")))
@@ -334,43 +338,53 @@ test("the default view contains no internal words", async ({ page }) => {
   await expectNoBannedTerms(page);
 });
 
-test("a student with no topics yet gets a sentence for every empty panel", async ({ page }) => {
-  // The demo server seeds ann and graph-demo only, so the zero-topic state is fed through
-  // route interception with the same JSON shapes the API returns (docs/dashboard.md). The
-  // seeded demo names/prompts contain none of the banned words, so the banned-list check
-  // below is scoped to chrome, not user data.
-  await page.route("**/api/students/empty/events", async () => {
-    await new Promise(() => {}); // never opens; the page's first read still loads the snapshot
+/**
+ * Feeds one fake student through route interception with the same JSON shapes the API
+ * returns (the demo server seeds ann and graph-demo only). The event stream never opens;
+ * the page's first read still loads the snapshot. Names/prompts in these fixtures contain
+ * none of the banned words, so the banned-list check is scoped to chrome, not user data.
+ */
+const mockStudent = async (
+  page: Page,
+  id: string,
+  fx: { concepts: unknown; answers: unknown; panels: unknown; detail?: unknown }
+) => {
+  await page.route(`**/api/students/${id}/events`, async () => {
+    await new Promise(() => {});
   });
-  await page.route("**/api/students/empty/concepts", (route) =>
-    route.fulfill({ json: { student: "empty", concepts: [], edges: [] } })
+  await page.route(`**/api/students/${id}/concepts/*`, (route) =>
+    route.fulfill({ json: fx.detail ?? { code: "not_found", error: "no concept" } })
   );
-  await page.route("**/api/students/empty/answers*", (route) =>
-    route.fulfill({ json: { student: "empty", total: 0, answers: [] } })
-  );
-  await page.route("**/api/students/empty/panels*", (route) =>
-    route.fulfill({
-      json: {
-        student: "empty",
-        at: "2026-12-01T10:00:00Z",
-        projected_due_ids: [],
-        queries: {},
-        timezone: "UTC",
-        checklists: [],
-        study: [],
-        risk: [],
-        risk_ids: [],
-        total_risk: 0,
-        warnings: [],
-        total_load_bearing: 0,
-        due: [],
-        total_due: 0,
-        questions: [],
-        history: [],
-        why: null
-      }
-    })
-  );
+  await page.route(`**/api/students/${id}/concepts`, (route) => route.fulfill({ json: fx.concepts }));
+  await page.route(`**/api/students/${id}/answers*`, (route) => route.fulfill({ json: fx.answers }));
+  await page.route(`**/api/students/${id}/panels*`, (route) => route.fulfill({ json: fx.panels }));
+};
+
+const emptyPanels = {
+  at: "2026-12-01T10:00:00Z",
+  projected_due_ids: [] as string[],
+  queries: {},
+  timezone: "UTC",
+  checklists: [] as unknown[],
+  study: [] as unknown[],
+  risk: [] as unknown[],
+  risk_ids: [] as string[],
+  total_risk: 0,
+  warnings: [] as unknown[],
+  total_load_bearing: 0,
+  due: [] as unknown[],
+  total_due: 0,
+  questions: [] as unknown[],
+  history: [] as unknown[],
+  why: null
+};
+
+test("a student with no topics yet gets a sentence for every empty panel", async ({ page }) => {
+  await mockStudent(page, "empty", {
+    concepts: { student: "empty", concepts: [], edges: [] },
+    answers: { student: "empty", total: 0, answers: [] },
+    panels: { student: "empty", ...emptyPanels }
+  });
   await page.goto(`${base}/students/empty`);
   await expect(page.getByTestId("today-sentence")).toContainText("there are no topics yet");
   await expect(page.getByText("Open your assistant and say Keystone review.", { exact: true })).toBeVisible();
@@ -379,5 +393,76 @@ test("a student with no topics yet gets a sentence for every empty panel", async
   await expect(page.getByText(/No map yet\. The map appears once topics/)).toBeVisible();
   await expect(page.getByText(/No answers yet\. Your answers will appear here/)).toBeVisible();
   await expect(page.getByText(/This fills in after a topic is mastered/)).toBeVisible();
+  await expectNoBannedTerms(page);
+});
+
+test("a practising-only student shows the other groups' empty sentences and an empty detail", async ({ page }) => {
+  const concept = { id: "plain", name: "Plain language sentences", status: "practising", dependents: 0 };
+  await mockStudent(page, "one-topic", {
+    concepts: { student: "one-topic", concepts: [concept], edges: [] },
+    answers: { student: "one-topic", total: 0, answers: [] },
+    panels: {
+      student: "one-topic",
+      ...emptyPanels,
+      checklists: [
+        {
+          concept_id: "plain",
+          distinct_days: { current: 1, required: 3, met: false },
+          distinct_questions: { current: 2, required: 2, met: true },
+          spread: { current_secs: 0, required_secs: 1209600, met: false },
+          score: { current: 5, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: false, slips: 0 },
+          cooldown: { in_cooldown: false, cooldown_until: null, required_hours: 48 }
+        }
+      ],
+      study: [
+        {
+          concept_id: "plain",
+          name: "Plain language sentences",
+          status: "practising",
+          explanation: "",
+          rests_on_path: [],
+          dependents: 0,
+          evidence_count: 3,
+          last_practiced_at: null,
+          days_since_last_practice: null
+        }
+      ]
+    },
+    detail: {
+      student: "one-topic",
+      concept: {
+        id: "plain",
+        name: "Plain language sentences",
+        description: "Short clear sentences.",
+        status: "practising",
+        dependents: 0,
+        review_interval_days: 3,
+        last_correct_at: null,
+        mastered_at: null,
+        slipped_at: null,
+        prerequisites: [],
+        required_by: [],
+        questions: 0
+      },
+      history: [],
+      prerequisites: [],
+      dependents: []
+    }
+  });
+  await page.goto(`${base}/students/one-topic`);
+  await expect(page.getByTestId("today-plain")).toContainText("2 more days to master Plain language sentences");
+  const row = page.getByTestId("concept-plain");
+  await expect(row).toHaveAttribute("data-group", "practising");
+  await expect(row).toContainText("Score 5/8 · Days 1/3 · Questions 2/2");
+  // The other three groups are empty in the browser, each with its when-it-fills sentence.
+  await expect(page.getByText(/Topics with nothing left to master first will appear here\./)).toBeVisible();
+  await expect(page.getByText(/Topics still waiting on an earlier topic will appear here\./)).toBeVisible();
+  await expect(page.getByText(/Topics you have mastered will appear here\./)).toBeVisible();
+  // Selecting the topic shows its detail empties.
+  await row.getByRole("link", { name: "Plain language sentences" }).click();
+  const detail = page.locator('section[aria-labelledby="detail-h"]');
+  await expect(detail.getByText(/Nothing — this topic does not need anything first\./)).toBeVisible();
+  await expect(detail.getByText(/Nothing needs this topic yet\. Topics that need it will appear here/)).toBeVisible();
+  await expect(detail.getByText(/No changes yet\. Changes appear here after answers move this topic/)).toBeVisible();
   await expectNoBannedTerms(page);
 });

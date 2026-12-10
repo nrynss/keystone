@@ -131,9 +131,14 @@ reviews alike) come first, then the ready-to-study frontier (`study`: not master
 prerequisite mastered, server-ordered). Each item's reason comes from that topic's checklist:
 days still needed (`2 more days to master …`), spacing still needed, questions or score points
 still needed, or that one more good answer should master it. A topic in its post-slip rest
-(`cooldown`) is not offered today, and neither is a topic already practised today whose only
-remaining gate is another distinct day — both instead set the next useful day, and the sentence
-says when to come back (`Nothing useful to answer today. Come back on …`). With no topics, with
+(`cooldown`) is not offered today, and neither is a topic already practised today (a correct
+Keystone-graded answer — the only kind that advances the distinct-day gate) whose remaining
+gates are only time-based (distinct days, spacing) — both instead set the next useful day
+(approximate for spacing, whose requirement can itself move), and the sentence says when to
+come back (`Nothing useful to answer today. Come back on …`). The server caps the frontier at
+5 topics and due checks at 20; the answers snapshot behind "practised today" is the newest 100,
+so in a very long history today's answer could be missed — that only ever offers a topic a day
+early, never hides a due check. With no topics, with
 everything mastered and nothing due, or with everything still blocked behind a prerequisite, the
 sentence says so plainly. The section ends with the shared call to action, exactly:
 `Open your assistant and say Keystone review` (the `ASSISTANT_CTA` constant in
@@ -145,16 +150,20 @@ words as follows (the mapping is `topicGroupOf`/`PLAIN_STATUS` in `format.ts`):
 | stored status | student group | shown as |
 |---|---|---|
 | `practising`, `seen`, `slipped` | Practising | Practising / Started / Needs practice again |
-| `not_started` | Ready to start if every direct prerequisite is mastered-like, else Not ready yet | Not started yet |
+| `not_started` | Ready to start if every direct prerequisite is frontier-ready, else Not ready yet | Not started yet |
 | `mastered`, `due` | Mastered | Mastered / Mastered, due for a check |
 
-"Mastered-like" includes the snapshot's projected due topics (elapsed review not yet written).
-A Not ready yet row names the direct prerequisites still to master. Each row shows the plain
+"Frontier-ready" is the canonical study-frontier rule (`next_to_study*`): stored status exactly
+`mastered` **and** not projected due at the snapshot. A prerequisite that is stored `due`, or
+stored `mastered` but projected due (its review interval has elapsed), does not count — its
+dependent is Not ready yet, Today offers the due check first, and the row note says
+`Check … first.` for the due ones and `Master … first.` for the rest. A Not ready yet row names
+those direct prerequisites; "Ready when you are." appears only on a truly frontier-ready row. Each row shows the plain
 status word and, where the panels checklist is present, the checklist as progress —
 `Score 5/8 · Days 1/3 · Questions 2/2` from `score.current`/`required_mastered`,
 `distinct_days` and `distinct_questions` at the snapshot time (`mastery::evaluate_concept` for
 every concept, from correct Keystone-graded answers only — the same gates the selected
-concept's `why` reports).
+concept's `why` reports; stored-due topics reuse the report already computed for the due list).
 A mastered or due topic appends `— complete`. The next-step note derives from the same numbers:
 resting until a date, come back tomorrow for the next distinct day once practised today, answer
 today for the next distinct day, spacing still needed, due for a quick check, or — for a mastered
@@ -167,13 +176,16 @@ needs first, what needs it later, and how it got here as plain stage-to-stage tr
 stored reason text is not shown). Still-to-master blockers come from `why.blocking_chains` roots.
 
 **3. What unlocks next.** For every not-yet-mastered topic whose direct prerequisites are all
-mastered-like except a set of one to three, mastering exactly that set unlocks it; topics are
+frontier-ready except a set of one to three (a due prerequisite is part of that set — checking
+it is required too), mastering exactly that set unlocks it; topics are
 grouped by that exact set (`Master Alpha and Beta and you unlock …`), closest sets first, first
 three groups shown. It is derived from the concepts-and-edges response; no extra API field was
 needed (the checklist above was the one genuine gap, and is why `checklists` exists).
 
 **4. The map.** The concept graph, below the unlocks. Full topic names are wrapped onto several
 lines (never truncated), with the full name and status as the hover title and accessible name.
+Known limit: an extremely long name wraps onto as many lines as it needs, which can make its
+row of the map tall; there is deliberately no line cap (a cap would truncate the visible name).
 Prerequisites are on the left, node size reflects how many topics need it, and the key uses the
 plain status words. A red outline means *worth rechecking*: a mastered topic a needed-first topic
 of which now needs practice again (the panels `risk_ids`, every such topic). The browser test
@@ -183,7 +195,7 @@ marked without a reload.
 
 **5. History.** The answers table with plain columns — When, Topic, Question, Your answer,
 Result (correct / incorrect / ungraded; no grader column) — newest first, with the full total.
-Below it, progress by day in the store timezone: topics mastered that day, and topics that then
+Below it, progress by day in the study timezone: topics mastered that day, and topics that then
 needed practice again (transitions counted exactly as the old progress panel counted them;
 Keystone has no persisted study-session IDs).
 
@@ -196,8 +208,8 @@ report their full totals; `risk_ids` carries every marked topic for the map.
 | panel | when empty, it says |
 |---|---|
 | Today | nothing to answer today (no topics yet / everything mastered / first master a Not ready yet topic), or the next useful day to come back on |
-| Your topics | no topics yet — topics appear when the assistant adds a chapter; each empty group says what appears there (topics started, topics ready, topics still waiting, topics mastered) |
-| Topic detail | nothing needed first / nothing needs it yet / no changes yet — each appears when such a topic or change exists |
+| Your topics | two branches: with no topics at all, one sentence (no topics yet — topics appear when the assistant adds a chapter) and no group headings; with topics present, each group always renders, and an empty group says what appears there (topics started, topics ready, topics still waiting, topics mastered) |
+| Topic detail | the panel exists only once a topic is selected; within it, nothing needed first (appears when a prerequisite is added), nothing needs it yet (appears when a dependent is added), no changes yet (appears after answers move the topic between stages) |
 | What unlocks next | nothing is one step away yet; it fills in as soon as mastering a few topics would unlock another |
 | The map | no map yet; it appears once topics and what each needs first are added |
 | History (answers) | no answers yet; answers appear after the first session |
@@ -224,8 +236,9 @@ glossary and that exact call-to-action wording rather than coining new terms.
 A Playwright test (`BANNED_TERMS` in `web/e2e/dashboard.spec.ts`) greps the rendered default
 view for internal words: `rests on`, `slipped`/`slipping`, `evidence`, `grader` (and the phrase
 `grader keystone`), `at risk`/`at-risk`, `load-bearing`, `Show the query` (default view only),
-and snake_case internal names such as `not_started` (`practising` stays: it is the student group
-word). The list is scoped so legitimate text does not false-positive: the brand *Keystone*
+`store timezone`, `Keystone process`, and snake_case internal names such as `not_started`
+(`practising` stays: it is the student group word). The scope is page chrome — headings, labels,
+notes and buttons in the default view — not user data: the brand *Keystone*
 (header, title, call to action) is allowed, and user data — a topic or material legitimately
 named with a word like "evidence", or text a student typed — is not chrome. The test therefore
 runs on the seeded demo students, whose names, prompts and answers contain none of the banned
@@ -271,7 +284,9 @@ cargo build --release
   serious violation in both themes. `e2e/dashboard.spec.ts` also covers the new page order,
   checklist progress, the developer toggle (off by default, remembered, revealing every query
   disclosure), the banned-words default-view check, the mastered and slipped graph states, and
-  a zero-topic student fed by route interception (the demo seeds only `ann` and `graph-demo`).
+  zero-topic and practising-only students fed by route interception (the demo seeds only `ann`
+  and `graph-demo`), the latter also covering the empty topic groups and empty detail panel in
+  the browser.
   `e2e/public.spec.ts` runs public mode (`public_demo`) behind a TLS proxy with a throwaway
   `openssl` certificate and submits Keystone's own sign-in, consent and sign-out forms, checking
   the `Origin` and `Sec-Fetch-Site` Chromium sends, including from pages forced to `no-referrer`

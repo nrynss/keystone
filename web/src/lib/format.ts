@@ -61,7 +61,7 @@ export function localDay(iso: string, timezone?: string): string {
   }
 }
 
-/** A short local date for a note ("3 Dec 2026"), in the store timezone when given. */
+/** A short local date for a note ("3 Dec 2026"), in the study timezone when given. */
 export function dayLabel(iso: string | null | undefined, timezone?: string): string {
   if (!iso) return "";
   const d = new Date(iso);
@@ -73,10 +73,37 @@ export function dayLabel(iso: string | null | undefined, timezone?: string): str
   }
 }
 
-function addDaysIso(iso: string, days: number): string {
-  const d = new Date(iso);
-  d.setTime(d.getTime() + days * 86_400_000);
-  return d.toISOString();
+/**
+ * The instant `days` calendar days after `iso` in `timezone`, at local noon that day — so a
+ * daylight-saving change cannot shift the result onto the wrong date (adding 86,400,000 ms
+ * can). Falls back to UTC for an unknown timezone. Approximate around the spring-forward gap
+ * (local noon always exists, which is why noon is the anchor).
+ */
+export function addCalendarDays(iso: string, days: number, timezone?: string): string {
+  const [y, mo, d] = localDay(iso, timezone).split("-").map(Number);
+  const shifted = new Date(Date.UTC(y, mo - 1, d + days));
+  const ty = shifted.getUTCFullYear(), tm = shifted.getUTCMonth() + 1, td = shifted.getUTCDate();
+  const noonUtc = Date.UTC(ty, tm - 1, td, 12);
+  const offsetMs = (atMs: number): number => {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: timezone,
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+      }).formatToParts(new Date(atMs));
+      const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+      return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second")) - Math.floor(atMs / 1000) * 1000;
+    } catch {
+      return 0;
+    }
+  };
+  let guess = noonUtc;
+  for (let i = 0; i < 3; i++) {
+    const corrected = noonUtc - offsetMs(guess);
+    if (corrected === guess) break;
+    guess = corrected;
+  }
+  return new Date(guess).toISOString();
 }
 
 /** "A", "A and B", "A, B and C". */
@@ -108,15 +135,15 @@ export function countByStatus(
 
 /**
  * What the page says when a student's data could not be read. `store_in_use` (HTTP 409) means
- * another Keystone process, an MCP session started by a chat client, holds this student's store;
- * the page's minute refresh recovers by itself once that session ends.
+ * another Keystone window, an assistant session started by a chat client, holds this student's
+ * data; the page's minute refresh recovers by itself once that session ends.
  */
 export function failureText(failure: { code: string; message: string }, student: string): string {
   switch (failure.code) {
     case "not_found":
       return `No student called “${student}”.`;
     case "store_in_use":
-      return "This student's store is open in another Keystone process; close that session or use its dashboard.";
+      return "This student's page is open in another Keystone window; close that window, or use the dashboard from that window.";
     default:
       return `Could not load: ${failure.message}`;
   }
@@ -136,15 +163,20 @@ export function directPrerequisites(
   return out;
 }
 
-/** Concepts that count as mastered for readiness: stored mastered or due, plus any the
- * panels snapshot projects as due (its review interval has elapsed but is not yet written). */
-export function masteredLikeIds(
+/**
+ * Concepts a dependent can build on right now — the canonical study frontier rule
+ * (`next_to_study`/`next_to_study_projected`): stored status exactly `mastered` and not
+ * projected due at the snapshot (its review interval has elapsed, so it comes first as a
+ * due check today rather than silently counting as done). Stored `due` likewise does not
+ * count until checked again.
+ */
+export function frontierReadyIds(
   concepts: readonly ConceptSummary[],
   projectedDueIds: readonly string[] = []
 ): Set<string> {
+  const projected = new Set(projectedDueIds);
   const out = new Set<string>();
-  for (const c of concepts) if (c.status === "mastered" || c.status === "due") out.add(c.id);
-  for (const id of projectedDueIds) out.add(id);
+  for (const c of concepts) if (c.status === "mastered" && !projected.has(c.id)) out.add(c.id);
   return out;
 }
 
@@ -198,8 +230,10 @@ export function topicGroupOf(status: Status, ready: boolean): TopicGroup {
 
 export interface TopicRow {
   concept: ConceptSummary;
-  /** Direct prerequisites not yet mastered, by name — what to master first. */
+  /** Direct prerequisites not frontier-ready, by name — what to do first. */
   missingNames: string[];
+  /** The subset of those due for a check (stored due or projected due), by name. */
+  missingDueNames: string[];
 }
 
 export interface TopicSection {
@@ -217,17 +251,20 @@ export function groupTopics(
   projectedDueIds: readonly string[] = []
 ): TopicSection[] {
   const byId = new Map(concepts.map((c) => [c.id, c]));
-  const done = masteredLikeIds(concepts, projectedDueIds);
+  const done = frontierReadyIds(concepts, projectedDueIds);
+  const projected = new Set(projectedDueIds);
   const prereqs = directPrerequisites(concepts, edges);
   const sections: TopicSection[] = TOPIC_GROUPS.map((g) => ({ ...g, topics: [] }));
   const sorted = [...concepts].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   for (const concept of sorted) {
-    const missing = (prereqs.get(concept.id) ?? [])
-      .filter((id) => !done.has(id))
+    const missingIds = (prereqs.get(concept.id) ?? []).filter((id) => !done.has(id));
+    const missing = missingIds.map((id) => byId.get(id)?.name ?? id);
+    const missingDueNames = missingIds
+      .filter((id) => byId.get(id)?.status === "due" || projected.has(id))
       .map((id) => byId.get(id)?.name ?? id);
     const ready = missing.length === 0;
     const group = topicGroupOf(concept.status, ready);
-    sections.find((s) => s.id === group)?.topics.push({ concept, missingNames: missing });
+    sections.find((s) => s.id === group)?.topics.push({ concept, missingNames: missing, missingDueNames });
   }
   return sections;
 }
@@ -256,9 +293,14 @@ export function formatChecklist(
 export interface TopicNoteInput {
   status: Status | string;
   checklist?: Checklist | null;
-  /** Names of direct prerequisites still to master. */
+  /** Names of direct prerequisites not frontier-ready (master or check first). */
   missingNames?: readonly string[];
-  /** Whether the student already answered this topic on the snapshot day. */
+  /** The subset of those due for a check first (stored or projected due). */
+  missingDueNames?: readonly string[];
+  /**
+   * Whether the student already has a correct Keystone-graded answer for this topic on
+   * the snapshot day — the only kind that advances the distinct-day gate.
+   */
   practisedToday?: boolean;
   /** Whether a check of this mastered topic is due today. */
   dueToday?: boolean;
@@ -270,14 +312,21 @@ export interface TopicNoteInput {
 /**
  * The one next step for a topic row, in plain words, derived from its checklist: what is
  * still missing (days, spacing, score), whether it is resting, or when to come back.
- * At most one sentence per concern, in the order: master prerequisites first, resting,
- * come back tomorrow, answer today for the next day, spacing, then review/recheck notes.
+ * At most one sentence per concern, in the order: check due prerequisites, master the
+ * rest first, resting (which wins over spacing — a resting topic's next useful moment is
+ * its rest end), come back tomorrow, answer today for the next day, spacing, then
+ * review/recheck notes.
  */
 export function topicNotes(input: TopicNoteInput): string[] {
   const notes: string[] = [];
   const cl = input.checklist ?? undefined;
-  if (input.missingNames?.length) {
-    notes.push(`Master ${joinNames(input.missingNames)} first.`);
+  const dueMissing = new Set(input.missingDueNames ?? []);
+  if (dueMissing.size) {
+    notes.push(`Check ${joinNames([...dueMissing])} first.`);
+  }
+  const masterMissing = (input.missingNames ?? []).filter((n) => !dueMissing.has(n));
+  if (masterMissing.length) {
+    notes.push(`Master ${joinNames(masterMissing)} first.`);
   }
   if (cl?.cooldown.in_cooldown && cl.cooldown.cooldown_until) {
     notes.push(`Resting until ${dayLabel(cl.cooldown.cooldown_until, input.timezone)}.`);
@@ -294,6 +343,8 @@ export function topicNotes(input: TopicNoteInput): string[] {
   }
   if (
     cl &&
+    !cl.cooldown.in_cooldown &&
+    !input.practisedToday &&
     !cl.spread.met &&
     cl.distinct_days.met &&
     cl.distinct_questions.met &&
@@ -330,32 +381,37 @@ export interface StudyLike {
   concept_id: string;
   name: string;
   status: Status | string;
-  last_practiced_at?: string | null;
 }
 
 /**
  * What to answer today. Due checks come first, then the ready-to-study frontier from the
  * panels snapshot, each with the reason its checklist gives (more days, more spacing,
  * points or questions still needed). A topic resting after needing practice again, or one
- * whose only remaining gate is another day and which was already practised today, is not a
- * today item; it sets the next useful day instead. Pure: pass the snapshot time, the store
- * timezone and the answers' recorded days in.
+ * whose only remaining gates are time-based (distinct days, spacing) and which was already
+ * practised today with a correct Keystone-graded answer — the only kind that advances
+ * those gates — is not a today item; it sets the next useful day instead (the larger of
+ * the days and spacing still needed, in calendar days in the study timezone; an
+ * approximation, since spacing required can itself move). Pure: pass the snapshot time,
+ * the study timezone and the answers (with their recorded days, correctness and grader) in.
+ * The answers snapshot is the newest 100, so in a very long history today's answer could
+ * be missed here; that only ever offers a topic a day early, never hides a due check.
  */
 export function buildToday(input: {
   concepts: readonly ConceptSummary[];
   study: readonly StudyLike[];
   due: readonly { concept_id: string; name: string }[];
   checklists?: readonly Checklist[];
-  answers?: readonly { concept_id: string; day: string }[];
+  answers?: readonly { concept_id: string; day: string; correct?: boolean | null; grader?: string }[];
   nowIso: string;
   timezone?: string;
 }): TodayPlan {
   const tz = input.timezone;
   const today = localDay(input.nowIso, tz);
   const byId = checklistById(input.checklists);
-  const practisedToday = (id: string, lastPracticedAt?: string | null) =>
-    (input.answers ?? []).some((a) => a.concept_id === id && a.day === today) ||
-    (!!lastPracticedAt && localDay(lastPracticedAt, tz) === today);
+  const practisedToday = (id: string) =>
+    (input.answers ?? []).some(
+      (a) => a.concept_id === id && a.day === today && a.correct === true && a.grader === "keystone"
+    );
 
   const items: TodayItem[] = [];
   const seen = new Set<string>();
@@ -377,7 +433,7 @@ export function buildToday(input: {
       waitUntil(cl.cooldown.cooldown_until);
       continue;
     }
-    const already = practisedToday(item.concept_id, item.last_practiced_at);
+    const already = practisedToday(item.concept_id);
     let reason: string;
     if (!cl) {
       reason = "Ready to practise today.";
@@ -385,16 +441,19 @@ export function buildToday(input: {
       const daysLeft = cl.distinct_days.required - cl.distinct_days.current;
       const questionsLeft = cl.distinct_questions.required - cl.distinct_questions.current;
       const scoreLeft = cl.score.required_mastered - cl.score.current;
-      if (already && daysLeft > 0 && questionsLeft <= 0 && scoreLeft <= 0) {
-        // Another answer today cannot add a distinct day, and every other gate is met.
-        waitUntil(addDaysIso(input.nowIso, 1));
+      const spreadLeftDays = cl.spread.met
+        ? 0
+        : Math.ceil(Math.max(0, cl.spread.required_secs - cl.spread.current_secs) / 86_400);
+      if (already && (daysLeft > 0 || spreadLeftDays > 0) && questionsLeft <= 0 && scoreLeft <= 0) {
+        // Another answer today cannot add a distinct day or more spacing, and every
+        // answer-fixable gate is already met.
+        waitUntil(addCalendarDays(input.nowIso, Math.max(daysLeft, spreadLeftDays, 1), tz));
         continue;
       }
       if (daysLeft > 0) {
         reason = `${daysLeft} more ${plural(daysLeft, "day", "days")} to master ${item.name}.`;
       } else if (!cl.spread.met) {
-        const left = Math.ceil(Math.max(0, cl.spread.required_secs - cl.spread.current_secs) / 86_400);
-        reason = `${item.name} needs ${left} more ${plural(left, "day", "days")} of spacing to master.`;
+        reason = `${item.name} needs ${spreadLeftDays} more ${plural(spreadLeftDays, "day", "days")} of spacing to master.`;
       } else if (questionsLeft > 0) {
         reason = `${questionsLeft} more ${plural(questionsLeft, "question", "questions")} needed to master ${item.name}.`;
       } else if (scoreLeft > 0) {
@@ -453,7 +512,7 @@ export function unlocksNext(
   projectedDueIds: readonly string[] = []
 ): UnlockGroup[] {
   const byId = new Map(concepts.map((c) => [c.id, c]));
-  const done = masteredLikeIds(concepts, projectedDueIds);
+  const done = frontierReadyIds(concepts, projectedDueIds);
   const prereqs = directPrerequisites(concepts, edges);
   const groups = new Map<string, { missingIds: string[]; unlockIds: string[] }>();
   for (const c of concepts) {

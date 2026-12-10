@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ASSISTANT_CTA,
+  addCalendarDays,
   buildToday,
   failureText,
   formatChecklist,
@@ -41,7 +42,7 @@ describe("failureText", () => {
   it("explains a store held by another Keystone process, without the server's wording or a path", () => {
     const text = failureText({ code: "store_in_use", message: "anything" }, "ann");
     expect(text).toBe(
-      "This student's store is open in another Keystone process; close that session or use its dashboard."
+      "This student's page is open in another Keystone window; close that window, or use the dashboard from that window."
     );
     expect(text).not.toContain("Could not load");
   });
@@ -122,9 +123,31 @@ describe("groupTopics", () => {
     expect(byGroup["mastered"]).toEqual(["fractions"]);
     expect(groups[2].topics[0].missingNames).toEqual(["Plain language sentences"]);
   });
-  it("treats a topic due for review as mastered for readiness", () => {
-    const groups = groupTopics(concepts, edges, ["plain"]);
-    expect(groups[1].topics.map((t) => t.concept.id)).toContain("lists");
+  it("a prerequisite due for review does not make its dependent ready (canonical frontier)", () => {
+    const duePrereq = [
+      concept("fractions", "Fractions", "due"),
+      concept("ratios", "Ratios", "not_started")
+    ];
+    const dueEdges: Edge[] = [{ from: "ratios", to: "fractions" }];
+    const groups = groupTopics(duePrereq, dueEdges);
+    expect(groups[2].topics.map((t) => t.concept.id)).toEqual(["ratios"]);
+    expect(groups[2].topics[0].missingNames).toEqual(["Fractions"]);
+    expect(groups[2].topics[0].missingDueNames).toEqual(["Fractions"]);
+    // The due topic itself is still grouped under Mastered.
+    expect(groups[3].topics.map((t) => t.concept.id)).toEqual(["fractions"]);
+  });
+  it("a projected-due prerequisite (stored mastered) does not count as done either", () => {
+    const masteredPrereq = [
+      concept("fractions", "Fractions", "mastered"),
+      concept("ratios", "Ratios", "not_started")
+    ];
+    const masteredEdges: Edge[] = [{ from: "ratios", to: "fractions" }];
+    // Not projected due: truly frontier-ready.
+    expect(groupTopics(masteredPrereq, masteredEdges)[1].topics.map((t) => t.concept.id)).toEqual(["ratios"]);
+    // Projected due: check it first today, so the dependent is Not ready yet here.
+    const projected = groupTopics(masteredPrereq, masteredEdges, ["fractions"]);
+    expect(projected[2].topics.map((t) => t.concept.id)).toEqual(["ratios"]);
+    expect(projected[2].topics[0].missingDueNames).toEqual(["Fractions"]);
   });
   it("an empty student has four empty groups with when-they-fill sentences", () => {
     const groups = groupTopics([], []);
@@ -168,6 +191,44 @@ describe("formatChecklist and topicNotes", () => {
       "Worth rechecking — Fractions needs practice again first."
     ]);
   });
+  it("notes say check a due prerequisite first, master the others", () => {
+    expect(
+      topicNotes({
+        status: "not_started",
+        missingNames: ["Fractions", "Decimals"],
+        missingDueNames: ["Fractions"]
+      })
+    ).toEqual(["Check Fractions first.", "Master Decimals first."]);
+  });
+  it("resting wins over spacing, and practising today suppresses the spacing note", () => {
+    const spacingOnly = checklist("plain", {
+      distinct_days: { current: 3, required: 3, met: true },
+      spread: { current_secs: 12 * 86_400, required_secs: 14 * 86_400, met: false },
+      score: { current: 8, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
+    });
+    expect(topicNotes({ status: "practising", checklist: spacingOnly, practisedToday: false })).toEqual([
+      "Needs 2 more days of spacing before it counts as mastered."
+    ]);
+    expect(topicNotes({ status: "practising", checklist: spacingOnly, practisedToday: true })).toEqual([]);
+    const resting = checklist("plain", {
+      ...spacingOnly,
+      cooldown: { in_cooldown: true, cooldown_until: "2026-12-03T10:00:00Z", required_hours: 48 }
+    });
+    const notes = topicNotes({ status: "slipped", checklist: resting, timezone: "UTC" });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("Resting until");
+  });
+});
+
+describe("addCalendarDays", () => {
+  it("adds calendar days in the study timezone across daylight-saving changes", () => {
+    // 31 Oct 2026 noon in New York (EDT); the next calendar day is noon EST after fall-back.
+    expect(addCalendarDays("2026-10-31T16:00:00Z", 1, "America/New_York")).toBe("2026-11-01T17:00:00.000Z");
+    // Spring forward: 7 Mar noon EST -> 8 Mar noon EDT.
+    expect(addCalendarDays("2026-03-07T17:00:00Z", 1, "America/New_York")).toBe("2026-03-08T16:00:00.000Z");
+    expect(addCalendarDays("2026-12-01T10:00:00Z", 2, "UTC")).toBe("2026-12-03T12:00:00.000Z");
+    expect(addCalendarDays("2026-12-01T10:00:00Z", 1, "Bogus/Zone")).toBe("2026-12-02T12:00:00.000Z");
+  });
 });
 
 describe("buildToday", () => {
@@ -175,7 +236,7 @@ describe("buildToday", () => {
   it("puts due checks and ready topics first, with the days still needed as the reason", () => {
     const plan = buildToday({
       concepts: [concept("plain", "Plain language sentences", "practising"), concept("fractions", "Fractions", "mastered")],
-      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising", last_practiced_at: "2026-11-30T10:00:00Z" }],
+      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising" }],
       due: [{ concept_id: "fractions", name: "Fractions" }],
       checklists: [checklist("plain", { distinct_days: { current: 1, required: 3, met: false } })],
       answers: [],
@@ -187,24 +248,90 @@ describe("buildToday", () => {
     expect(plan.sentence).toBe("You have 2 topics to answer today.");
     expect(plan.nextDay).toBeNull();
   });
-  it("a topic already practised today, waiting only on another day, gives tomorrow instead", () => {
+  it("a topic already practised today (correct, Keystone-graded), waiting only on another day, gives the next useful day instead", () => {
     const plan = buildToday({
       concepts: [concept("plain", "Plain language sentences", "practising")],
-      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising", last_practiced_at: "2026-12-01T09:00:00Z" }],
+      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising" }],
       due: [],
       checklists: [
         checklist("plain", {
           distinct_days: { current: 1, required: 3, met: false },
+          spread: { current_secs: 14 * 86_400, required_secs: 14 * 86_400, met: true },
           score: { current: 8, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
         })
       ],
-      answers: [{ concept_id: "plain", day: "2026-12-01" }],
+      answers: [{ concept_id: "plain", day: "2026-12-01", correct: true, grader: "keystone" }],
       nowIso,
       timezone: "UTC"
     });
     expect(plan.items).toEqual([]);
     expect(plan.sentence).toContain("Nothing useful to answer today. Come back on");
-    expect(plan.nextDay).toBe("2026-12-02T10:00:00.000Z");
+    // Two distinct days still needed: today + 2 calendar days, at local noon.
+    expect(plan.nextDay).toBe("2026-12-03T12:00:00.000Z");
+  });
+  it("a wrong answer today does not count as practised for the distinct-day gate", () => {
+    const cl = checklist("plain", {
+      distinct_days: { current: 2, required: 3, met: false },
+      spread: { current_secs: 14 * 86_400, required_secs: 14 * 86_400, met: true },
+      score: { current: 8, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
+    });
+    const plan = buildToday({
+      concepts: [concept("plain", "Plain language sentences", "practising")],
+      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising" }],
+      due: [],
+      checklists: [cl],
+      answers: [{ concept_id: "plain", day: "2026-12-01", correct: false, grader: "keystone" }],
+      nowIso,
+      timezone: "UTC"
+    });
+    expect(plan.items.map((i) => i.id)).toEqual(["plain"]);
+    expect(plan.items[0].reason).toBe("1 more day to master Plain language sentences.");
+    // And the row note (with the correctly-filtered practisedToday=false) says answer today.
+    expect(topicNotes({ status: "practising", checklist: cl, practisedToday: false })).toEqual([
+      "Answer today for day 3 of 3."
+    ]);
+  });
+  it("a correct model-graded answer today does not count either", () => {
+    const cl = checklist("plain", {
+      distinct_days: { current: 2, required: 3, met: false },
+      spread: { current_secs: 14 * 86_400, required_secs: 14 * 86_400, met: true },
+      score: { current: 8, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
+    });
+    const plan = buildToday({
+      concepts: [concept("plain", "Plain language sentences", "practising")],
+      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising" }],
+      due: [],
+      checklists: [cl],
+      answers: [{ concept_id: "plain", day: "2026-12-01", correct: true, grader: "model" }],
+      nowIso,
+      timezone: "UTC"
+    });
+    expect(plan.items.map((i) => i.id)).toEqual(["plain"]);
+  });
+  it("days met but spacing unmet, already practised today: not offered, next useful day set", () => {
+    const cl = checklist("plain", {
+      distinct_days: { current: 3, required: 3, met: true },
+      spread: { current_secs: 12 * 86_400, required_secs: 14 * 86_400, met: false },
+      score: { current: 8, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
+    });
+    const base = {
+      concepts: [concept("plain", "Plain language sentences", "practising")] as ConceptSummary[],
+      study: [{ concept_id: "plain", name: "Plain language sentences", status: "practising" as const }],
+      due: [] as never[],
+      checklists: [cl],
+      nowIso,
+      timezone: "UTC"
+    };
+    const practised = buildToday({
+      ...base,
+      answers: [{ concept_id: "plain", day: "2026-12-01", correct: true, grader: "keystone" }]
+    });
+    expect(practised.items).toEqual([]);
+    expect(practised.nextDay).toBe("2026-12-03T12:00:00.000Z");
+    const notYet = buildToday({ ...base, answers: [] });
+    expect(notYet.items.map((i) => i.reason)).toEqual([
+      "Plain language sentences needs 2 more days of spacing to master."
+    ]);
   });
   it("a resting topic gives its resting-until day", () => {
     const plan = buildToday({
@@ -303,6 +430,28 @@ describe("unlocksNext", () => {
     const groups = unlocksNext(more, wider);
     expect(groups.flatMap((g) => g.unlockIds)).not.toContain("w");
     expect(groups.flatMap((g) => g.unlockIds)).not.toContain("c");
+  });
+  it("a due prerequisite is still missing: unlocking needs it and the practising one", () => {
+    const cs = [
+      concept("a", "Alpha", "due"),
+      concept("c", "Gamma", "practising"),
+      concept("x", "X topic", "not_started")
+    ];
+    const es: Edge[] = [
+      { from: "x", to: "a" },
+      { from: "x", to: "c" }
+    ];
+    expect(unlocksNext(cs, es)).toEqual([
+      { missingNames: ["Alpha", "Gamma"], unlockNames: ["X topic"], unlockIds: ["x"] }
+    ]);
+    // Same when Alpha is stored mastered but projected due at the snapshot.
+    const projected = [concept("a", "Alpha", "mastered"), concept("c", "Gamma", "practising"), concept("x", "X topic", "not_started")];
+    expect(unlocksNext(projected, es, ["a"])).toEqual([
+      { missingNames: ["Alpha", "Gamma"], unlockNames: ["X topic"], unlockIds: ["x"] }
+    ]);
+    // And unlocking works once both are truly mastered and not projected.
+    const done = [concept("a", "Alpha", "mastered"), concept("c", "Gamma", "mastered"), concept("x", "X topic", "not_started")];
+    expect(unlocksNext(done, es)).toEqual([]);
   });
   it("nothing unlocks next when everything needed is mastered already", () => {
     expect(unlocksNext([concept("a", "Alpha", "mastered")], [])).toEqual([]);

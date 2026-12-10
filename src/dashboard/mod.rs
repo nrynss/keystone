@@ -874,10 +874,14 @@ async fn panels(
             let at = change["at"].as_str().unwrap_or_default();
             change["day"] = json!(crate::time::local_day(at, &timezone)?);
         }
+        // Reports already computed for stored-due concepts below, reused by the checklists
+        // loop so a due concept is evaluated once per panels snapshot, not twice.
+        let mut due_reports: HashMap<String, crate::mastery::LadderReport> = HashMap::new();
         for c in &concepts {
             let cid = c["id"].as_str().unwrap_or_default();
             if c["status"] == "due" {
                 let r = crate::mastery::evaluate_concept(conn, cid, &now)?;
+                due_reports.insert(cid.to_string(), r.clone());
                 due.push(json!({"concept_id":cid,
                     "name":c["name"],
                     "dependents":c["dependents"],
@@ -907,7 +911,10 @@ async fn panels(
         let mut checklists = Vec::with_capacity(concepts.len());
         for c in &concepts {
             let cid = c["id"].as_str().unwrap_or_default();
-            let r = crate::mastery::evaluate_concept(conn, cid, &now)?;
+            let r = match due_reports.get(cid) {
+                Some(r) => r.clone(),
+                None => crate::mastery::evaluate_concept(conn, cid, &now)?,
+            };
             checklists.push(json!({"concept_id": cid,
                 "distinct_days": {"current": r.distinct_days,
                     "required": crate::mastery::MIN_DISTINCT_DAYS,

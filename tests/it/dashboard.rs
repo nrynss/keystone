@@ -791,6 +791,15 @@ async fn serve_stops_promptly_on_shutdown_with_open_sse_stream_and_closes_stores
 #[tokio::test]
 async fn panels_match_study_reads_and_do_not_write() {
     let f = fixture();
+    // Two correct Keystone-graded answers on two days (the fixture question's accepted
+    // answer is SECRET), so the checklist gates below are non-zero, not just present.
+    f.manager
+        .with_connection("ann", |conn| {
+            grade::submit_answer(conn, "q1", "a-day1", SECRET, "2026-12-01T10:00:00Z")?;
+            grade::submit_answer(conn, "q1", "a-day2", SECRET, "2026-12-02T10:00:00Z")?;
+            Ok(())
+        })
+        .unwrap();
     let (status, body) = get_json(&f.app, "/api/students/ann/panels?concept=fractions").await;
     let exposed = body["queries"].as_object().unwrap();
     assert_eq!(
@@ -816,20 +825,21 @@ async fn panels_match_study_reads_and_do_not_write() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["study"][0]["concept_id"], "fractions");
     assert_eq!(body["questions"][0]["prompt"], "What is 1/2 as a decimal?");
-    assert_eq!(body["why"]["gates"]["distinct_days"]["current"], 0);
+    assert_eq!(body["why"]["gates"]["distinct_days"]["current"], 2);
     // Every concept carries its own checklist at the snapshot time, in the same shape as
-    // `why.gates`, so the page can show "score 0/8 · days 0/3 · questions 0/2" per topic.
+    // `why.gates`, so the page can show "score 5/8 · days 1/3 · questions 2/2" per topic.
+    // Fractions has two correct answers across two days on one question: score 2·1 + 1·2 = 4.
     let checklists = body["checklists"].as_array().unwrap();
     assert_eq!(checklists.len(), 2);
     let fractions = checklists
         .iter()
         .find(|c| c["concept_id"] == "fractions")
         .expect("fractions checklist");
-    assert_eq!(fractions["score"]["current"], 0);
+    assert_eq!(fractions["score"]["current"], 4);
     assert_eq!(fractions["score"]["required_mastered"], 8);
-    assert_eq!(fractions["distinct_days"]["current"], 0);
+    assert_eq!(fractions["distinct_days"]["current"], 2);
     assert_eq!(fractions["distinct_days"]["required"], 3);
-    assert_eq!(fractions["distinct_questions"]["current"], 0);
+    assert_eq!(fractions["distinct_questions"]["current"], 1);
     assert_eq!(fractions["distinct_questions"]["required"], 2);
     assert_eq!(fractions["cooldown"]["in_cooldown"], false);
     assert!(body["history"].as_array().unwrap().is_empty());

@@ -115,11 +115,17 @@
   const names = $derived(new Map(concepts.map((c) => [c.id, c.name] as const)));
   const nameOf = (id: string) => names.get(id) ?? id;
   const href = (id: string) => `/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(id)}`;
+  // Only a correct Keystone-graded answer advances the distinct-day gate, so only those
+  // count as "already practised today" (a wrong or model-graded answer today does not).
   const practisedTodayIds = $derived.by(() => {
     const p = panels;
     if (!p || !snapshot) return new Set<string>();
     const today = localDay(p.at, p.timezone);
-    return new Set(snapshot.answers.answers.filter(a => a.day === today).map(a => a.concept_id));
+    return new Set(
+      snapshot.answers.answers
+        .filter(a => a.day === today && a.correct === true && a.grader === "keystone")
+        .map(a => a.concept_id)
+    );
   });
   const dueIds = $derived(new Set((panels?.due ?? []).map(d => d.concept_id)));
   const recheckNames = $derived(
@@ -133,6 +139,7 @@
       status: c.status,
       checklist: checklists.get(c.id),
       missingNames: row.missingNames,
+      missingDueNames: row.missingDueNames,
       practisedToday: practisedTodayIds.has(c.id),
       dueToday: dueIds.has(c.id),
       recheckNames: recheckNames.get(c.id) ?? [],
@@ -422,7 +429,7 @@
 
     <h3>Progress by day</h3>
     {#if !progress.length}
-      <p class="muted">No topics mastered or needed practice again yet. This fills in after a topic is mastered, or mastered and then needs practice again.{#if panels?.timezone} Days are in the store timezone ({panels.timezone}).{/if}</p>
+      <p class="muted">No topics mastered or needed practice again yet. This fills in after a topic is mastered, or mastered and then needs practice again.{#if panels?.timezone} Days follow your study timezone ({panels.timezone}).{/if}</p>
     {:else}
       <table>
         <thead><tr><th scope="col">Day</th><th scope="col">Mastered</th><th scope="col">Needed practice again</th></tr></thead>
@@ -435,7 +442,7 @@
     {/if}
     {#if devOn && panels}
       <QueryReveal {panels} names={["list_answers", "list_questions", "list_concepts"]} note="list_answers is newest first. The panel shows the latest 100 answers and reports the full count. It joins question prompts and concept names by ID from the other reads." />
-      <QueryReveal {panels} names={["mastery_timeline", "meta_read"]} note="Convert each change timestamp to the store timezone, then group by local day. Count transitions to mastered except from due as gains, and transitions from mastered or due to slipped as losses." />
+      <QueryReveal {panels} names={["mastery_timeline", "meta_read"]} note="Convert each change timestamp to the student's study timezone, then group by local day. Count transitions to mastered except from due as gains, and transitions from mastered or due to slipped as losses." />
     {/if}
   </section>
 {/if}
