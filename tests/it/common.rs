@@ -69,5 +69,12 @@ pub async fn ok(peer: &Peer<RoleClient>, name: &str, args: Json) -> Json {
     let r = call_raw(peer, name, args).await;
     let v = r.structured_content.clone().expect("structured content");
     assert_eq!(r.is_error, Some(false), "{name}: {v}");
+    // The text content is the same JSON, plus a final `Dashboard: …` line when the structured
+    // content carries a dashboard_url.
+    let text = r.content[0].as_text().unwrap();
+    match v.get("dashboard_url").and_then(Json::as_str) {
+        Some(url) => assert_eq!(text.text, format!("{}\nDashboard: {url}", v), "{name}"),
+        None => assert_eq!(text.text, v.to_string(), "{name}: no dashboard_url"),
+    }
     v
 }

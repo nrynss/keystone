@@ -1285,16 +1285,24 @@ async fn account_a_cannot_reach_account_bs_store_or_dashboard() {
     let browser = Browser::new(&p);
     let api = |path: &str| format!("{}{path}", p.base);
     assert_eq!(browser.get(&api("/api/students")).await.status(), 401);
-    let to_login = location(&browser.get(&api("/students/gh-100")).await);
-    assert!(
-        to_login.starts_with(&api("/auth/login?next=")),
+    // A signed-out click on a dashboard link (the dashboard_url every tool result carries, or a
+    // concept page link with ?concept=) goes to sign-in with the page encoded in `next`, and
+    // signing in lands back on that same page, query included.
+    let to_login = location(
+        &browser
+            .get(&api("/students/gh-100?concept=fractions"))
+            .await,
+    );
+    assert_eq!(
+        to_login,
+        api("/auth/login?next=%2Fstudents%2Fgh-100%3Fconcept%3Dfractions"),
         "{to_login}"
     );
     p.signs_in_next(100, "alice");
     let to_github = location(&browser.get(&to_login).await);
     let back = location(&browser.get(&to_github).await);
     let home = location(&browser.get(&back).await);
-    assert_eq!(home, api("/students/gh-100"));
+    assert_eq!(home, api("/students/gh-100?concept=fractions"));
     assert!(
         browser
             .jar

@@ -26,8 +26,8 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ServerCapabilities,
-    ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -53,7 +53,11 @@ given, and why / progress / at_risk / due_for_review to explain where they stand
 student says what they are stuck on (\"confused about rates\"), recall finds the matching \
 concepts and the weak prerequisites under them. free_text \
 answers are graded by you with grade_free_text and never count as mastery evidence. Responses \
-carry dashboard links (links.page) the student can open to check any claim.";
+carry dashboard links (links.page) the student can open to check any claim. When a dashboard \
+is running, every result also carries dashboard_url (and a 'Dashboard: …' line in its text) \
+for the student's dashboard page: show that URL as a clickable link the first time you mention \
+progress in a session, and again whenever you cite progress, so the student can open their \
+dashboard. Never invent a dashboard URL; use the one in the result.";
 
 /// The study tools as an MCP server. Cloned per session by `rmcp`.
 ///
@@ -103,6 +107,24 @@ impl StudyServer {
         &self.tools
     }
 
+    /// The dashboard home URL this server's results carry, when the dashboard is running and the
+    /// student is known. A per-request server before binding has no student (`""`, refused by
+    /// validation), and a fixed server's student was validated at startup while a bound copy's
+    /// comes from the URL; either way an unusable id omits the URL rather than emit a dead
+    /// `/students/` link.
+    fn dashboard_url(&self) -> Option<String> {
+        if crate::store::validate_student_id(&self.student).is_err() {
+            return None;
+        }
+        self.tools.links().map(|l| l.dashboard_url(&self.student))
+    }
+
+    /// [`to_call_result`] with this server's dashboard URL (see [`StudyServer::dashboard_url`]).
+    fn call_result(&self, r: ToolResult) -> CallToolResult {
+        let dashboard_url = self.dashboard_url();
+        to_call_result(r, dashboard_url.as_deref())
+    }
+
     /// For a per-request server: a copy bound to this request's student, after checking the
     /// session is not pinned to another one and creating a new student's store in the zone the
     /// URL names.
@@ -139,11 +161,34 @@ impl StudyServer {
 
 /// A tool's result as an MCP result: structured content on success, and on refusal a tool error
 /// (`isError: true`) whose structured content is `{"code", "error"}`.
-pub fn to_call_result(r: ToolResult) -> CallToolResult {
-    match r {
-        Ok(v) => CallToolResult::structured(v),
-        Err(e) => CallToolResult::structured_error(e.to_json()),
+///
+/// When `dashboard_url` is given (the dashboard is running and the student is known), the
+/// top-level structured content also carries it as `dashboard_url` — success and error alike,
+/// inserted once at the top level only, never overwriting a value a tool set — and the text
+/// content gains a final `Dashboard: …` line after the JSON, so the link survives an assistant
+/// summarising the structured content. `None` is byte-for-byte the plain result.
+pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolResult {
+    let (mut value, error) = match r {
+        Ok(v) => (v, false),
+        Err(e) => (e.to_json(), true),
+    };
+    if let Some(url) = dashboard_url
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.entry("dashboard_url")
+            .or_insert_with(|| serde_json::Value::String(url.to_string()));
     }
+    let mut result = if error {
+        CallToolResult::structured_error(value)
+    } else {
+        CallToolResult::structured(value)
+    };
+    if let Some(url) = dashboard_url
+        && let Some(ContentBlock::Text(text)) = result.content.first_mut()
+    {
+        text.text.push_str(&format!("\nDashboard: {url}"));
+    }
+    result
 }
 
 #[tool_router]
@@ -156,7 +201,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<AddMaterialInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.add_material(&self.student, input).await)
+        self.call_result(self.tools.add_material(&self.student, input).await)
     }
 
     #[tool(
@@ -169,7 +214,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<AddConceptsInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.add_concepts(&self.student, input).await)
+        self.call_result(self.tools.add_concepts(&self.student, input).await)
     }
 
     #[tool(
@@ -179,7 +224,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<ConceptPairInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.merge_concepts(&self.student, input).await)
+        self.call_result(self.tools.merge_concepts(&self.student, input).await)
     }
 
     #[tool(description = "Link two related concepts without merging or changing prerequisites.")]
@@ -187,7 +232,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<ConceptPairInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.link_concepts(&self.student, input).await)
+        self.call_result(self.tools.link_concepts(&self.student, input).await)
     }
 
     #[tool(
@@ -199,7 +244,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<AddQuestionsInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.add_questions(&self.student, input).await)
+        self.call_result(self.tools.add_questions(&self.student, input).await)
     }
 
     #[tool(
@@ -210,7 +255,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<GetQuestionInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.get_question(&self.student, input).await)
+        self.call_result(self.tools.get_question(&self.student, input).await)
     }
 
     #[tool(
@@ -223,7 +268,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<SubmitAnswerInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.submit_answer(&self.student, input).await)
+        self.call_result(self.tools.submit_answer(&self.student, input).await)
     }
 
     #[tool(
@@ -234,7 +279,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<GradeFreeTextInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.grade_free_text(&self.student, input).await)
+        self.call_result(self.tools.grade_free_text(&self.student, input).await)
     }
 
     #[tool(
@@ -246,7 +291,7 @@ impl StudyServer {
         &self,
         Parameters(input): Parameters<NextToStudyInput>,
     ) -> CallToolResult {
-        to_call_result(self.tools.next_to_study(&self.student, input).await)
+        self.call_result(self.tools.next_to_study(&self.student, input).await)
     }
 
     #[tool(
@@ -254,7 +299,7 @@ impl StudyServer {
         spread, score, cooldown) with current and required values, and the prerequisites blocking it."
     )]
     async fn why(&self, Parameters(input): Parameters<WhyInput>) -> CallToolResult {
-        to_call_result(self.tools.why(&self.student, input).await)
+        self.call_result(self.tools.why(&self.student, input).await)
     }
 
     #[tool(
@@ -262,7 +307,7 @@ impl StudyServer {
         it), and load-bearing concepts that are slipped or due."
     )]
     async fn at_risk(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
-        to_call_result(self.tools.at_risk(&self.student, input).await)
+        self.call_result(self.tools.at_risk(&self.student, input).await)
     }
 
     #[tool(
@@ -270,7 +315,7 @@ impl StudyServer {
         first. Moves newly due concepts to due and lists them in newly_due."
     )]
     async fn due_for_review(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
-        to_call_result(self.tools.due_for_review(&self.student, input).await)
+        self.call_result(self.tools.due_for_review(&self.student, input).await)
     }
 
     #[tool(
@@ -281,7 +326,7 @@ impl StudyServer {
         prerequisite of a hit at some depth. Read-only."
     )]
     async fn recall(&self, Parameters(input): Parameters<RecallInput>) -> CallToolResult {
-        to_call_result(self.tools.recall(&self.student, input).await)
+        self.call_result(self.tools.recall(&self.student, input).await)
     }
 
     #[tool(
@@ -289,7 +334,7 @@ impl StudyServer {
         (Keystone-graded and model-graded), and review counts."
     )]
     async fn progress(&self, Parameters(input): Parameters<ProgressInput>) -> CallToolResult {
-        to_call_result(self.tools.progress(&self.student, input).await)
+        self.call_result(self.tools.progress(&self.student, input).await)
     }
 }
 
@@ -305,7 +350,9 @@ impl ServerHandler for StudyServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let bound = match self.bind(&context).await {
             Ok(bound) => bound,
-            Err(e) => return Ok(CallToolResponse::Complete(to_call_result(Err(e)))),
+            // No student is known to this session (no student in the URL, or the session is
+            // pinned to another student): the refusal carries no dashboard_url.
+            Err(e) => return Ok(CallToolResponse::Complete(to_call_result(Err(e), None))),
         };
         let server = bound.as_ref().unwrap_or(self);
         let tcc = ToolCallContext::new(server, request, context);
@@ -318,9 +365,9 @@ impl ServerHandler for StudyServer {
                     .iter()
                     .filter_map(|c| c.as_text().map(|t| t.text.clone()))
                     .collect();
-                Ok(CallToolResponse::Complete(to_call_result(Err(
-                    ToolError::invalid(text.join(" ")),
-                ))))
+                Ok(CallToolResponse::Complete(
+                    server.call_result(Err(ToolError::invalid(text.join(" ")))),
+                ))
             }
             other => Ok(other),
         }
@@ -330,5 +377,63 @@ impl ServerHandler for StudyServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("keystone", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const URL: &str = "http://127.0.0.1:7878/students/ann";
+
+    fn text(r: &CallToolResult) -> &str {
+        &r.content[0].as_text().unwrap().text
+    }
+
+    #[test]
+    fn a_result_with_a_dashboard_url_carries_it_top_level_and_in_text() {
+        let r = to_call_result(Ok(json!({"a": 1, "nested": {"b": 2}})), Some(URL));
+        assert_eq!(r.is_error, Some(false));
+        let v = r.structured_content.clone().unwrap();
+        assert_eq!(v["dashboard_url"], URL);
+        // Top level only: the nested object is untouched.
+        assert_eq!(v["nested"].get("dashboard_url"), None);
+        assert_eq!(text(&r), format!("{}\nDashboard: {URL}", v));
+
+        let r = to_call_result(Err(ToolError::invalid("nope")), Some(URL));
+        assert_eq!(r.is_error, Some(true));
+        let v = r.structured_content.clone().unwrap();
+        assert_eq!(v["code"], "invalid_input");
+        assert_eq!(v["dashboard_url"], URL);
+        assert_eq!(text(&r), format!("{}\nDashboard: {URL}", v));
+        // An existing dashboard_url is never overwritten.
+        let r = to_call_result(
+            Ok(json!({"dashboard_url": "https://example.invalid/x"})),
+            Some(URL),
+        );
+        assert_eq!(
+            r.structured_content.unwrap()["dashboard_url"],
+            "https://example.invalid/x"
+        );
+    }
+
+    #[test]
+    fn a_result_without_a_dashboard_url_is_unchanged() {
+        let r = to_call_result(Ok(json!({"a": 1})), None);
+        assert_eq!(r.structured_content, Some(json!({"a": 1})));
+        assert_eq!(text(&r), r#"{"a":1}"#);
+        let r = to_call_result(Err(ToolError::invalid("nope")), None);
+        let v = r.structured_content.clone().unwrap();
+        assert_eq!(v.get("dashboard_url"), None);
+        assert_eq!(text(&r), v.to_string());
+    }
+
+    #[test]
+    fn instructions_tell_the_assistant_to_show_the_dashboard_link() {
+        for want in ["dashboard_url", "clickable link", "Never invent"] {
+            assert!(INSTRUCTIONS.contains(want), "{want}");
+        }
     }
 }

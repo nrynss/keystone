@@ -132,14 +132,32 @@ async fn call_raw(client: &Peer<RoleClient>, name: &str, args: Json) -> CallTool
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+/// The text content is the structured JSON, for clients that ignore structured content — plus,
+/// when the result carries a `dashboard_url`, one final `Dashboard: …` line naming it.
+fn assert_text_matches(r: &CallToolResult, v: &Json) {
+    let text = r.content[0].as_text().unwrap().text.clone();
+    let json = v.to_string();
+    match v.get("dashboard_url").and_then(Json::as_str) {
+        Some(url) => {
+            let line = format!("\nDashboard: {url}");
+            assert!(
+                text.ends_with(&line),
+                "text lacks its dashboard line: {text}"
+            );
+            let head = &text[..text.len() - line.len()];
+            assert_eq!(head, json, "text before the dashboard line");
+            assert_eq!(serde_json::from_str::<Json>(head).unwrap(), *v);
+        }
+        None => assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), *v),
+    }
+}
+
 /// Calls a tool that must succeed; returns its structured content.
 async fn ok(fx: &Fx, name: &str, args: Json) -> Json {
     let r = call_raw(&fx.client, name, args).await;
     let v = r.structured_content.clone().expect("structured content");
     assert_eq!(r.is_error, Some(false), "{name} failed: {v}");
-    // The text content is the same JSON, for clients that ignore structured content.
-    let text = r.content[0].as_text().unwrap().text.clone();
-    assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), v);
+    assert_text_matches(&r, &v);
     v
 }
 
@@ -148,6 +166,7 @@ async fn refused(fx: &Fx, name: &str, args: Json) -> (String, String) {
     let r = call_raw(&fx.client, name, args).await;
     let v = r.structured_content.clone().expect("structured content");
     assert_eq!(r.is_error, Some(true), "{name} should fail: {v}");
+    assert_text_matches(&r, &v);
     let code = v["code"].as_str().unwrap().to_string();
     assert!(
         keystone::mcp::error::CODES.contains(&code.as_str()),
@@ -274,11 +293,11 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
     assert!(schema("submit_answer").contains("\"maxLength\":4000"));
     assert!(schema("next_to_study").contains("\"maximum\":50"));
     let info = StudyServer::new(fx.tools.clone(), "ann").get_info();
-    assert!(
-        info.instructions
-            .unwrap()
-            .contains("never count as mastery evidence")
-    );
+    let instructions = info.instructions.unwrap();
+    assert!(instructions.contains("never count as mastery evidence"));
+    assert!(instructions.contains("dashboard_url"), "{instructions}");
+    assert!(instructions.contains("clickable link"), "{instructions}");
+    assert!(instructions.contains("Never invent"), "{instructions}");
 }
 
 #[tokio::test]
@@ -706,11 +725,11 @@ fn keys(v: &Json) -> Vec<String> {
     k
 }
 
-/// The structured content of a result, after checking the text content says the same.
+/// The structured content of a result, after checking the text content says the same (plus its
+/// `Dashboard: …` line when there is one).
 fn structured(r: &CallToolResult) -> Json {
     let v = r.structured_content.clone().expect("structured content");
-    let text = r.content[0].as_text().unwrap().text.clone();
-    assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), v);
+    assert_text_matches(r, &v);
     v
 }
 
@@ -759,7 +778,7 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
     for q in added["questions"].as_array().unwrap() {
         assert_eq!(keys(q), ["concept_id", "id", "kind", "links"], "{q}");
     }
-    assert_eq!(keys(&added), ["questions"]);
+    assert_eq!(keys(&added), ["dashboard_url", "links", "questions"]);
 
     let read_everything = |secrets: Vec<String>| {
         let fx = &fx;
@@ -795,6 +814,7 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
                             "answer_with",
                             "choices",
                             "concept_id",
+                            "dashboard_url",
                             "kind",
                             "links",
                             "prompt",
@@ -1505,10 +1525,184 @@ async fn without_a_dashboard_responses_carry_no_links() {
         let v = ok(&fx, name, args).await;
         let s = v.to_string();
         assert!(
-            !s.contains("\"links\"") && !s.contains("http://"),
+            !s.contains("\"links\"")
+                && !s.contains("dashboard_url")
+                && !s.contains("Dashboard:")
+                && !s.contains("http://"),
             "{name}: {s}"
         );
     }
+    // Errors too: no dashboard_url, and the text is exactly the JSON (no Dashboard line).
+    let r = call_raw(&fx.client, "why", json!({"concept_id": "nope"})).await;
+    assert_eq!(r.is_error, Some(true));
+    let v = structured(&r);
+    assert_eq!(v["code"], "unknown_concept");
+    assert!(v.get("dashboard_url").is_none(), "{v}");
+    let text = r.content[0].as_text().unwrap().text.clone();
+    assert!(!text.contains("Dashboard:"), "{text}");
+}
+
+#[tokio::test]
+async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    seed_questions(&fx).await;
+    const URL: &str = "http://127.0.0.1:7878/students/ann";
+    let expect = |r: &CallToolResult| {
+        let v = r.structured_content.clone().expect("structured content");
+        assert_eq!(r.is_error, Some(false), "{v}");
+        assert_eq!(v["dashboard_url"], URL, "{v}");
+        let text = r.content[0].as_text().unwrap().text.clone();
+        let line = format!("\nDashboard: {URL}");
+        assert_eq!(text.matches("\nDashboard: ").count(), 1, "{text}");
+        assert!(text.ends_with(&line), "{text}");
+        assert_eq!(
+            serde_json::from_str::<Json>(&text[..text.len() - line.len()]).unwrap(),
+            v
+        );
+        v
+    };
+    let mut seen: Vec<&str> = Vec::new();
+
+    // submit_answer + grade_free_text first, so the grade has an answer to grade.
+    let a = call_raw(
+        &fx.client,
+        "submit_answer",
+        json!({"question_id": "q-ft", "answer": "A ratio compares two quantities."}),
+    )
+    .await;
+    let a = expect(&a);
+    seen.push("submit_answer");
+    let id = a["answer_id"].as_str().unwrap().to_string();
+    let r = call_raw(
+        &fx.client,
+        "grade_free_text",
+        json!({"answer_id": id, "correct": true}),
+    )
+    .await;
+    let g = expect(&r);
+    assert_eq!(g["links"]["page"], URL, "{g}");
+    seen.push("grade_free_text");
+
+    for (name, args) in [
+        ("add_material", json!({"id": "ch2", "title": "Chapter 2"})),
+        (
+            "add_concepts",
+            json!({"concepts": [
+                {"id": "decimals", "name": "Decimals", "prerequisites": ["fractions"], "materials": ["ch1"]},
+            ]}),
+        ),
+        (
+            "add_questions",
+            json!({"questions": [
+                {"kind": "mcq", "id": "q-dec", "concept_id": "decimals", "prompt": "Which is a tenth?",
+                 "choices": [{"id": "a", "text": "1/10"}, {"id": "b", "text": "1/100"}], "correct_choice": "a"},
+            ]}),
+        ),
+        ("get_question", json!({"question_id": "q-dec"})),
+        (
+            "submit_answer",
+            json!({"question_id": "q-dec", "answer": "a"}),
+        ),
+        ("why", json!({"concept_id": "decimals"})),
+        ("next_to_study", json!({})),
+        ("at_risk", json!({})),
+        ("due_for_review", json!({})),
+        ("recall", json!({"text": "fractions"})),
+        ("progress", json!({})),
+        (
+            "merge_concepts",
+            json!({"source": "decimals", "target": "fractions"}),
+        ),
+        (
+            "link_concepts",
+            json!({"source": "fractions", "target": "percentages"}),
+        ),
+    ] {
+        let r = call_raw(&fx.client, name, args).await;
+        let v = expect(&r);
+        // The per-tool links are unchanged: concept pages for concept tools, the student page
+        // (== dashboard_url) at the top level of the rest.
+        match name {
+            "get_question" => {
+                assert_eq!(v["links"]["page"], format!("{URL}?concept=decimals"), "{v}")
+            }
+            "add_questions" => {
+                assert_eq!(v["links"]["page"], URL, "{v}");
+                assert_eq!(
+                    v["questions"][0]["links"]["page"],
+                    format!("{URL}?concept=decimals"),
+                    "{v}"
+                );
+            }
+            "merge_concepts" | "link_concepts" => {
+                assert_eq!(v["links"]["page"], URL, "{v}");
+            }
+            _ => {}
+        }
+        seen.push(name);
+    }
+
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        [
+            "add_concepts",
+            "add_material",
+            "add_questions",
+            "at_risk",
+            "due_for_review",
+            "get_question",
+            "grade_free_text",
+            "link_concepts",
+            "merge_concepts",
+            "next_to_study",
+            "progress",
+            "recall",
+            "submit_answer",
+            "why",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn errors_carry_the_dashboard_url_when_the_student_is_known() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    const URL: &str = "http://127.0.0.1:7878/students/ann";
+    // A tool's own refusal.
+    for (name, args, code) in [
+        ("why", json!({"concept_id": "nope"}), "unknown_concept"),
+        (
+            "get_question",
+            json!({"question_id": "nope"}),
+            "unknown_question",
+        ),
+    ] {
+        let r = call_raw(&fx.client, name, args).await;
+        assert_eq!(r.is_error, Some(true), "{name}");
+        let v = structured(&r);
+        assert_eq!(v["code"], code, "{v}");
+        assert_eq!(v["dashboard_url"], URL, "{v}");
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert_eq!(text.matches("\nDashboard: ").count(), 1, "{text}");
+        assert!(text.ends_with(&format!("\nDashboard: {URL}")), "{text}");
+    }
+    // A refusal before the tool runs (arguments that do not match the schema) carries it too:
+    // the student is known, only the arguments are refused.
+    let r = fx
+        .client
+        .call_tool(
+            CallToolRequestParams::new("progress")
+                .with_arguments(json!({"verbose": true}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(true));
+    let v = structured(&r);
+    assert_eq!(v["code"], "invalid_input", "{v}");
+    assert_eq!(v["dashboard_url"], URL, "{v}");
 }
 
 // Embeddings --------------------------------------------------------------------------------------

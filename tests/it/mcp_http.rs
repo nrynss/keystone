@@ -504,11 +504,22 @@ async fn a_session_stays_with_the_student_it_started_with() {
     let (status, text) = raw(port, "POST", "/students/ann/mcp", &with_session, progress).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains(r#""isError":false"#), "{text}");
+    // The bound student is known, so the success carries her dashboard_url, in the structured
+    // content and as the text's Dashboard line.
+    let ann_url = format!("http://127.0.0.1:{port}/students/ann");
+    assert!(
+        text.contains(&format!(r#""dashboard_url":"{ann_url}""#)),
+        "{text}"
+    );
+    assert!(text.contains(&format!("Dashboard: {ann_url}")), "{text}");
     // The same session through another student's URL is refused, and bob gets no store.
     let (status, text) = raw(port, "POST", "/students/bob/mcp", &with_session, progress).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains(r#""isError":true"#), "{text}");
     assert!(text.contains("belongs to another student"), "{text}");
+    // The refusal names no student known to this session, so it carries no dashboard_url at all.
+    assert!(!text.contains("dashboard_url"), "{text}");
+    assert!(!text.contains("Dashboard:"), "{text}");
     assert_eq!(rl_files(dir.path()), vec!["ann.rl".to_string()]);
     server.shutdown().await.unwrap();
 }
