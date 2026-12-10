@@ -1,4 +1,4 @@
-// Fixtures shaped like the Rust API's responses (see tests/dashboard.rs), for the tests.
+// Fixtures shaped like the Rust API's responses (see tests/it/dashboard.rs), for the tests.
 import type { AnswersResponse, ConceptDetail, ConceptsResponse } from "./types";
 
 export const conceptsFixture: ConceptsResponse = {

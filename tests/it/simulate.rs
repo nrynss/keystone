@@ -172,7 +172,7 @@ fn the_default_run_matches_its_golden_digest() {
     assert_eq!(
         got, GOLDEN,
         "the seed-27, 56-day run changed. If that is intended (a rule or the simulation changed), \
-         set GOLDEN in tests/simulate.rs to {got:?} (answers, changes, slips, visits, FNV-1a of \
+         set GOLDEN in tests/it/simulate.rs to {got:?} (answers, changes, slips, visits, FNV-1a of \
          the dump plus the visit log). If it is not, something leaked into the run: a wall-clock \
          time, a hash-map order, or an unintended rule change."
     );
@@ -243,7 +243,7 @@ fn the_default_run_shows_every_rung_a_slip_and_a_due_review() {
 }
 
 #[test]
-#[ignore = "30 full simulations, several CPU-minutes; run with `cargo test --test simulate -- --ignored` after changing the ladder or the student"]
+#[ignore = "30 full simulations, several CPU-minutes; run with `cargo test --test it simulate:: -- --ignored` after changing the ladder or the student"]
 fn seeds_reach_every_rung_and_some_seed_shows_all_of_them_at_once_with_a_warning() {
     let scan = scan();
     for (seed, sum) in scan {

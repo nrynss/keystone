@@ -1,5 +1,5 @@
 //! T3.1: the MCP study tools, driven by an rmcp client over an in-process transport (the real
-//! stdio binary is in `tests/mcp_stdio.rs`).
+//! stdio binary is in `tests/it/mcp_stdio.rs`).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

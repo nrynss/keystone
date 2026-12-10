@@ -514,13 +514,17 @@ async fn sigterm_before_the_handshake_shuts_down_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let (mut child, log) = spawn_without_handshake(dir.path()).await;
     log.wait_for("waiting for the MCP handshake").await;
-    // Stdin stays open (held in `child`): only the signal can end it.
+    // Stdin stays open until the child has exited: only the signal can end it. (Held here,
+    // not in `child`: `Child::wait` closes the child's stdin first, and a child still between
+    // the signal and its shutdown would then see a closed stdin instead.)
+    let stdin = child.stdin.take().unwrap();
     let status = std::process::Command::new("kill")
         .args(["-TERM", &child.id().unwrap().to_string()])
         .status()
         .unwrap();
     assert!(status.success());
     let exit = child.wait().bounded().await.unwrap();
+    drop(stdin);
     let log = log.wait_for("store checkpointed and closed").await;
     assert!(exit.success(), "{exit:?}\n{log}");
     assert!(log.contains("signal received"), "{log}");

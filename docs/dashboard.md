@@ -119,7 +119,7 @@ cargo build --release
 
 ### Tests
 
-- Rust: `cargo test --test dashboard` (API, SSE, hardening, the page and its fallback; the
+- Rust: `cargo test --test it dashboard::` (API, SSE, hardening, the page and its fallback; the
   Done-when test is `sse_client_hears_an_answer_and_a_fresh_fetch_shows_it`).
 - `cd web && npm test`: vitest (error parser, the live-refresh logic against the exact SSE bytes
   the server writes, Chaaya's `contrastGate` and `checkTokens` on `app.css`). `npm run check` is

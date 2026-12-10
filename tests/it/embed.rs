@@ -5,11 +5,12 @@
 //! `BAAI/bge-small-en-v1.5` (the Xenova ONNX export); it is `#[ignore]`d because the first run
 //! downloads about 128 MB into fastembed's cache: `HF_HOME` if set, else `FASTEMBED_CACHE_DIR`,
 //! else `.fastembed_cache` in the crate directory (git-ignored). Run it with
-//! `cargo test --test embed -- --ignored`.
+//! `cargo test --test it embed:: -- --ignored`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::common::count;
 use keystone::embed::{self, Embedder, FastEmbedder, HashEmbedder};
 use keystone::graph::{self, NewConcept, NewMaterial};
 use keystone::queries::{self, params, s};
@@ -67,13 +68,6 @@ fn maths() -> Vec<NewConcept> {
             &[],
         ),
     ]
-}
-
-fn count(conn: &mut Connection, q: &str) -> i64 {
-    match conn.query(q).unwrap().rows[0][0] {
-        Value::Int(n) => n,
-        ref v => panic!("{v:?}"),
-    }
 }
 
 fn ids(hits: &[embed::ConceptHit]) -> Vec<&str> {

@@ -1,6 +1,7 @@
 //! T2.2 and T2.3 acceptance: mastery ladder earned from Keystone-graded evidence, forgetting,
 //! and spaced-repetition review intervals.
 
+use super::common::{col, count};
 use keystone::grade::{self, Choice, Key, NewQuestion};
 use keystone::mastery::{
     self, COOLDOWN_HOURS, Decision, DueConcept, EvidenceAnswer, INITIAL_REVIEW_INTERVAL_DAYS,
@@ -9,7 +10,7 @@ use keystone::mastery::{
     Transition,
 };
 use keystone::queries::{self, params, s};
-use keystone::relate::{Connection, Database, QueryResult, Value};
+use keystone::relate::{Connection, Database, Value};
 use keystone::schema::{self, StoreConfig};
 use keystone::{Error, graph};
 
@@ -116,11 +117,6 @@ fn submit_wrong(
     mastery::submit_and_evaluate(conn, qid, aid, "99", at, cid).unwrap()
 }
 
-fn col<'a>(r: &'a QueryResult, row: usize, name: &str) -> &'a Value {
-    let i = r.header.columns.iter().position(|c| c == name).unwrap();
-    &r.rows[row][i]
-}
-
 fn strs(v: &Value) -> Vec<String> {
     match v {
         Value::List(xs) => xs
@@ -131,13 +127,6 @@ fn strs(v: &Value) -> Vec<String> {
             })
             .collect(),
         other => panic!("{other:?}"),
-    }
-}
-
-fn count(conn: &mut Connection, q: &str) -> i64 {
-    match conn.query(q).unwrap().rows[0][0] {
-        Value::Int(n) => n,
-        ref v => panic!("{v:?}"),
     }
 }
 

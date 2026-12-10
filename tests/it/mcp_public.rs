@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::common::{Client, call_raw, ok, rl_files};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -26,8 +27,6 @@ use keystone::queries;
 use keystone::schema;
 use keystone::serve::{self, HttpConfig, HttpServer};
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, CallToolResult};
-use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::AuthorizationManager;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -164,6 +163,8 @@ struct Public {
     http: reqwest::Client,
 }
 
+/// A port that was free a moment ago. Another test may bind it before the server does (every
+/// test shares this process and binds port 0), so [`start_with`] retries on a bind failure.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -202,15 +203,12 @@ async fn start(dir: &Path) -> Public {
 
 async fn start_with(dir: &Path, host: &str, f: impl FnOnce(&mut HttpConfig, SocketAddr)) -> Public {
     let (gh_addr, gh) = start_github().await;
-    let port = free_port();
-    let base = format!("http://{host}:{port}");
     let offset = Arc::new(AtomicI64::new(0));
     let clock = {
         let offset = offset.clone();
         AuthClock::new(move || AuthClock::system().now() + offset.load(Ordering::SeqCst))
     };
     let mut public = PublicConfig::new(host);
-    public.base_url = Some(base.clone());
     public.github = Some(github_config(gh_addr));
     public.clock = clock;
     // Every test client is 127.0.0.1: the limits are generous unless a test sets its own, and a
@@ -221,19 +219,33 @@ async fn start_with(dir: &Path, host: &str, f: impl FnOnce(&mut HttpConfig, Sock
     public.limits.calls = Rate::new(10_000, Duration::from_millis(1));
     public.limits.mcp_inits = Rate::new(10_000, Duration::from_millis(1));
     public.limits.flows_per_client = 1000;
-    let mut cfg = HttpConfig::new(dir);
-    cfg.addr = SocketAddr::from(([127, 0, 0, 1], port));
-    cfg.public = Some(public);
-    f(&mut cfg, gh_addr);
-    let server = serve::start(cfg).await.unwrap();
-    Public {
-        server,
-        base,
-        offset,
-        gh_addr,
-        gh,
-        http: client_for(port, host),
+    let mut template = HttpConfig::new(dir);
+    template.public = Some(public);
+    f(&mut template, gh_addr);
+    // The base URL names the port, so the port is chosen before the server binds it.
+    for _ in 0..20 {
+        let port = free_port();
+        let base = format!("http://{host}:{port}");
+        let mut cfg = template.clone();
+        cfg.addr = SocketAddr::from(([127, 0, 0, 1], port));
+        cfg.public.as_mut().unwrap().base_url = Some(base.clone());
+        match serve::start(cfg).await {
+            Ok(server) => {
+                return Public {
+                    server,
+                    base,
+                    offset,
+                    gh_addr,
+                    gh,
+                    http: client_for(port, host),
+                };
+            }
+            // Taken by another test between `free_port` and the bind: pick another.
+            Err(e) if e.to_string().starts_with("cannot listen on") => continue,
+            Err(e) => panic!("{e}"),
+        }
     }
+    panic!("no free port after 20 tries");
 }
 
 impl Public {
@@ -556,8 +568,6 @@ async fn refresh(p: &Public, c: &OAuthClient, refresh: &str) -> (StatusCode, Jso
 
 // MCP ---------------------------------------------------------------------------------------------
 
-type Client = RunningService<RoleClient, ()>;
-
 async fn mcp(p: &Public, token: &str) -> Client {
     let cfg =
         StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", p.base)).auth_header(token);
@@ -566,26 +576,6 @@ async fn mcp(p: &Public, token: &str) -> Client {
         .await
         .expect("initialize timed out")
         .unwrap()
-}
-
-async fn call_raw(peer: &Peer<RoleClient>, name: &str, args: Json) -> CallToolResult {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        peer.call_tool(
-            CallToolRequestParams::new(name.to_string())
-                .with_arguments(args.as_object().unwrap().clone()),
-        ),
-    )
-    .await
-    .expect("tool call timed out")
-    .unwrap()
-}
-
-async fn ok(peer: &Peer<RoleClient>, name: &str, args: Json) -> Json {
-    let r = call_raw(peer, name, args).await;
-    let v = r.structured_content.clone().expect("structured content");
-    assert_eq!(r.is_error, Some(false), "{name}: {v}");
-    v
 }
 
 const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#;
@@ -613,18 +603,6 @@ async fn status_with_token(p: &Public, token: &str) -> (StatusCode, String) {
         .map(|v| v.to_str().unwrap().to_string())
         .unwrap_or_default();
     (status, challenge)
-}
-
-fn rl_files(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.unwrap().file_name().into_string().unwrap();
-            n.ends_with(".rl").then_some(n)
-        })
-        .collect();
-    v.sort();
-    v
 }
 
 /// Opens a student's store after the server has released it.

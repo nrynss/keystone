@@ -2,6 +2,9 @@
 name = "keystone"
 version = "0.1.0"
 edition = "2024"
+# One integration-test binary (tests/it/main.rs), not one per file: each binary links ONNX
+# Runtime, so separate ones dominated the build time and the size of target/.
+autotests = false
 
 [dependencies]
 axum = "0.8.9"
@@ -36,3 +39,7 @@ url = "2.5.9"
 [dev-dependencies]
 http-body-util = "0.1.5"
 rmcp = { version = "3.12.1", default-features = false, features = ["auth", "client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

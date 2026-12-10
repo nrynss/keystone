@@ -982,8 +982,8 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 /// [`Calibration::BGE_SMALL_EN_V15`] against them. Needs the model in the cache (see
 /// [`bge_cache`]); never downloads it.
 ///
-/// `env -u HF_HOME FASTEMBED_CACHE_DIR=$HOME/.cache/fastembed cargo test --release --test recall
-/// -- --ignored bge_calibration_with_the_real_model --nocapture`
+/// `env -u HF_HOME FASTEMBED_CACHE_DIR=$HOME/.cache/fastembed cargo test --release --test it
+/// recall::bge_calibration_with_the_real_model -- --ignored --nocapture`
 #[test]
 #[ignore = "needs the bge-small-en-v1.5 model in the local cache"]
 fn bge_calibration_with_the_real_model() {
@@ -1132,7 +1132,7 @@ fn bge_calibration_with_the_real_model() {
 /// Times recall on 2,000 concepts with 6 prerequisites each (12,000 `REQUIRES` edges). Run on a
 /// release build; the numbers are in `docs/graph-model.md`, "Recall".
 ///
-/// `cargo test --release --test recall -- --ignored recall_timing_at_2000_concepts --nocapture`
+/// `cargo test --release --test it recall::recall_timing_at_2000_concepts -- --ignored --nocapture`
 #[test]
 #[ignore = "a timing, for a release build"]
 fn recall_timing_at_2000_concepts() {

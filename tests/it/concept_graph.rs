@@ -5,26 +5,14 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use super::common::{Store, count, store};
 use keystone::graph::{self, NewConcept, NewMaterial, count_reachable};
 use keystone::queries::{self, params, s};
-use keystone::relate::{Connection, Database, Value};
+use keystone::relate::{Connection, Value};
 use keystone::schema::{self, StoreConfig};
 use keystone::{Error, grade, graph_walk};
 
 const NOW: &str = "2026-12-01T09:00:00Z";
-
-struct Store {
-    dir: tempfile::TempDir,
-    _db: Database,
-    conn: Connection,
-}
-
-fn store() -> Store {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _) = schema::open(dir.path().join("t.rl"), &StoreConfig::default()).unwrap();
-    let conn = db.connect().unwrap();
-    Store { dir, _db: db, conn }
-}
 
 fn concept(id: &str, prerequisites: &[&str], materials: &[&str]) -> NewConcept {
     NewConcept {
@@ -80,13 +68,6 @@ fn edges(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect()
-}
-
-fn count(conn: &mut Connection, q: &str) -> i64 {
-    match conn.query(q).unwrap().rows[0][0] {
-        Value::Int(n) => n,
-        ref v => panic!("{v:?}"),
-    }
 }
 
 /// The hand-counted DAG (arrows point at prerequisites):
@@ -904,7 +885,7 @@ fn avg(k: u32, mut f: impl FnMut()) -> Duration {
 }
 
 /// Measures the layer query (the T1.1 form against the index seek) and the dependents recompute.
-/// Run with `cargo test --release --test concept_graph -- --ignored --nocapture`.
+/// Run with `cargo test --release --test it concept_graph:: -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_layer_query_and_dependents_recompute() {
