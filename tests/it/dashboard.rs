@@ -827,7 +827,7 @@ async fn panels_match_study_reads_and_do_not_write() {
     assert_eq!(body["questions"][0]["prompt"], "What is 1/2 as a decimal?");
     assert_eq!(body["why"]["gates"]["distinct_days"]["current"], 2);
     // Every concept carries its own checklist at the snapshot time, in the same shape as
-    // `why.gates`, so the page can show "score 5/8 · days 1/3 · questions 2/2" per topic.
+    // `why.gates`, so the page can show "score 4/8 · days 2/3 · questions 1/2" per topic.
     // Fractions has two correct answers across two days on one question: score 2·1 + 1·2 = 4.
     let checklists = body["checklists"].as_array().unwrap();
     assert_eq!(checklists.len(), 2);

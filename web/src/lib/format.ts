@@ -389,9 +389,9 @@ export interface StudyLike {
  * points or questions still needed). A topic resting after needing practice again, or one
  * whose only remaining gates are time-based (distinct days, spacing) and which was already
  * practised today with a correct Keystone-graded answer — the only kind that advances
- * those gates — is not a today item; it sets the next useful day instead (the larger of
- * the days and spacing still needed, in calendar days in the study timezone; an
- * approximation, since spacing required can itself move). Pure: pass the snapshot time,
+ * those gates — is not a today item; it sets the next useful day instead: tomorrow (the
+ * earliest day another answer helps — mastery itself may need further days after that).
+ * Pure: pass the snapshot time,
  * the study timezone and the answers (with their recorded days, correctness and grader) in.
  * The answers snapshot is the newest 100, so in a very long history today's answer could
  * be missed here; that only ever offers a topic a day early, never hides a due check.
@@ -446,8 +446,9 @@ export function buildToday(input: {
         : Math.ceil(Math.max(0, cl.spread.required_secs - cl.spread.current_secs) / 86_400);
       if (already && (daysLeft > 0 || spreadLeftDays > 0) && questionsLeft <= 0 && scoreLeft <= 0) {
         // Another answer today cannot add a distinct day or more spacing, and every
-        // answer-fixable gate is already met.
-        waitUntil(addCalendarDays(input.nowIso, Math.max(daysLeft, spreadLeftDays, 1), tz));
+        // answer-fixable gate is already met. Tomorrow is the next useful day: an answer
+        // then advances both time-based gates (mastery may still need further days).
+        waitUntil(addCalendarDays(input.nowIso, 1, tz));
         continue;
       }
       if (daysLeft > 0) {
@@ -494,16 +495,63 @@ export function buildToday(input: {
 }
 
 export interface UnlockGroup {
-  /** Topics to master, by name. */
+  /** Topics in the exact set that unlocks these, by name. */
   missingNames: string[];
+  /** The subset due for a check first (stored or projected due), by name. */
+  missingDueNames: string[];
+  /** The rest, to master, by name. */
+  missingMasterNames: string[];
   /** Topics those unlock, by name. */
   unlockNames: string[];
   unlockIds: string[];
 }
 
 /**
- * What unlocks next: not-yet-mastered topics whose direct prerequisites are mastered
- * except for a small set (one to three topics). Mastering exactly that set unlocks them.
+ * Splits blocking prerequisites into due-for-a-check vs still-to-master, for the detail
+ * panel's next step. A blocker is due when its stored status is `due` or it is projected
+ * due at the snapshot — the same split the topic rows use, so both places word it alike.
+ */
+export function blockerSplit(
+  blockers: readonly { id: string; name: string }[],
+  concepts: readonly ConceptSummary[],
+  projectedDueIds: readonly string[] = []
+): { missingNames: string[]; missingDueNames: string[] } {
+  const byId = new Map(concepts.map((c) => [c.id, c]));
+  const projected = new Set(projectedDueIds);
+  const missingNames: string[] = [];
+  const missingDueNames: string[] = [];
+  for (const b of blockers) {
+    const name = byId.get(b.id)?.name ?? b.name;
+    missingNames.push(name);
+    if (byId.get(b.id)?.status === "due" || projected.has(b.id)) missingDueNames.push(name);
+  }
+  return { missingNames, missingDueNames };
+}
+
+/**
+ * The unlocks sentence lead, splitting the set by what each topic needs: due ones are
+ * checked, the rest mastered — "Check A and master C", "Check X", "Master X". With
+ * `targetNames` it appends "and you unlock …."; without, the caller renders the linked
+ * target names itself after the lead.
+ */
+export function unlockSentence(
+  missingDueNames: readonly string[],
+  missingMasterNames: readonly string[],
+  targetNames: readonly string[] = []
+): string {
+  const clauses: string[] = [];
+  if (missingDueNames.length) clauses.push(`Check ${joinNames(missingDueNames)}`);
+  if (missingMasterNames.length) {
+    clauses.push(`${missingDueNames.length ? "master" : "Master"} ${joinNames(missingMasterNames)}`);
+  }
+  const lead = clauses.join(" and ");
+  return targetNames.length ? `${lead} and you unlock ${joinNames(targetNames)}.` : lead;
+}
+
+/**
+ * What unlocks next: not-yet-mastered topics whose direct prerequisites are frontier-ready
+ * except for a small set (one to three topics; a due prerequisite is part of the set).
+ * Dealing with exactly that set — checking the due ones, mastering the rest — unlocks them.
  * Groups are ordered by set size, then by name, so the closest unlocks come first.
  */
 export function unlocksNext(
@@ -525,23 +573,31 @@ export function unlocksNext(
     groups.set(key, group);
   }
   const name = (id: string) => byId.get(id)?.name ?? id;
+  const projected = new Set(projectedDueIds);
+  const isDue = (id: string) => byId.get(id)?.status === "due" || projected.has(id);
   return [...groups.values()]
     .map((g) => ({
       missingIds: g.missingIds,
       unlockIds: [...g.unlockIds].sort((a, b) => name(a).localeCompare(name(b)))
     }))
     .sort((a, b) => a.missingIds.length - b.missingIds.length || a.missingIds.join().localeCompare(b.missingIds.join()))
-    .map((g) => ({
-      missingNames: g.missingIds.map(name),
-      unlockNames: g.unlockIds.map(name),
-      unlockIds: g.unlockIds
-    }));
+    .map((g) => {
+      const missingDueNames = g.missingIds.filter(isDue).map(name);
+      const dueSet = new Set(missingDueNames);
+      return {
+        missingNames: g.missingIds.map(name),
+        missingDueNames,
+        missingMasterNames: g.missingIds.map(name).filter((n) => !dueSet.has(n)),
+        unlockNames: g.unlockIds.map(name),
+        unlockIds: g.unlockIds
+      };
+    });
 }
 
 /**
  * Mastery gained and lost by study day, for the History section: transitions to mastered
  * (not from a due review) count as gained; transitions from mastered or due to needing
- * practice again count as lost. Days are the store-local days the panels already carry.
+ * practice again count as lost. Days are the study-local days the panels already carry.
  */
 export function progressByDay(
   history: readonly { day: string; from: string; to: string }[]

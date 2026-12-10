@@ -6,17 +6,18 @@
   import {
     ASSISTANT_CTA,
     DEV_DETAILS_KEY,
+    blockerSplit,
     buildToday,
     checklistById,
     failureText,
     formatChecklist,
     groupTopics,
-    joinNames,
     localDay,
     parseDevFlag,
     progressByDay,
     statusLabel,
     topicNotes,
+    unlockSentence,
     unlocksNext,
     verdict,
     when,
@@ -170,14 +171,19 @@
   const detailBlockers = $derived.by(() => {
     const chains = panels?.why?.blocking_chains ?? [];
     const roots = [...new Set(chains.map(ch => ch[ch.length - 1]).filter(Boolean))];
-    return roots.map(nameOf);
+    return blockerSplit(
+      roots.map(id => ({ id, name: nameOf(id) })),
+      concepts,
+      panels?.projected_due_ids ?? []
+    );
   });
   const detailNotes = $derived.by(() => {
     if (!detail) return [];
     return topicNotes({
       status: detail.concept.status,
       checklist: detailChecklist,
-      missingNames: detailBlockers,
+      missingNames: detailBlockers.missingNames,
+      missingDueNames: detailBlockers.missingDueNames,
       practisedToday: practisedTodayIds.has(detail.concept.id),
       dueToday: dueIds.has(detail.concept.id),
       recheckNames: recheckNames.get(detail.concept.id) ?? [],
@@ -368,7 +374,7 @@
     {:else}
       {#each unlocks.slice(0, 3) as group (group.missingNames.join("|"))}
         <p>
-          Master {joinNames(group.missingNames)} and you unlock
+          {unlockSentence(group.missingDueNames, group.missingMasterNames)} and you unlock
           {#each group.unlockNames as unlockName, i (unlockName)}{#if i > 0}, {/if}<a href={href(group.unlockIds[i])}>{unlockName}</a>{/each}.
         </p>
       {/each}

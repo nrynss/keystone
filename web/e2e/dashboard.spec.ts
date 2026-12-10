@@ -466,3 +466,61 @@ test("a practising-only student shows the other groups' empty sentences and an e
   await expect(detail.getByText(/No changes yet\. Changes appear here after answers move this topic/)).toBeVisible();
   await expectNoBannedTerms(page);
 });
+
+test("a due blocker reads check-first in the row, the detail and what unlocks next", async ({ page }) => {
+  const gates = {
+    distinct_days: { current: 1, required: 3, met: false },
+    distinct_questions: { current: 2, required: 2, met: true },
+    spread: { current_secs: 0, required_secs: 1209600, met: false },
+    score: { current: 5, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: false, slips: 0 },
+    cooldown: { in_cooldown: false, cooldown_until: null, required_hours: 48 }
+  };
+  await mockStudent(page, "due-blocker", {
+    concepts: {
+      student: "due-blocker",
+      concepts: [
+        { id: "fractions", name: "Fractions", status: "due", dependents: 1 },
+        { id: "plain", name: "Plain language sentences", status: "practising", dependents: 0 }
+      ],
+      edges: [{ from: "plain", to: "fractions" }]
+    },
+    answers: { student: "due-blocker", total: 0, answers: [] },
+    panels: {
+      student: "due-blocker",
+      ...emptyPanels,
+      checklists: [{ concept_id: "plain", ...gates }],
+      due: [{ concept_id: "fractions", name: "Fractions", due_at: "2026-12-01T09:00:00Z" }],
+      total_due: 1,
+      why: { concept_id: "plain", gates, blocking_chains: [["plain", "fractions"]] }
+    },
+    detail: {
+      student: "due-blocker",
+      concept: {
+        id: "plain",
+        name: "Plain language sentences",
+        description: "Short clear sentences.",
+        status: "practising",
+        dependents: 0,
+        review_interval_days: 3,
+        last_correct_at: null,
+        mastered_at: null,
+        slipped_at: null,
+        prerequisites: ["fractions"],
+        required_by: [],
+        questions: 0
+      },
+      history: [],
+      prerequisites: [{ id: "fractions", name: "Fractions", status: "due", depth: 1, via: "plain" }],
+      dependents: []
+    }
+  });
+  await page.goto(`${base}/students/due-blocker?concept=plain`);
+  const detail = page.locator('section[aria-labelledby="detail-h"]');
+  await expect(detail.getByText(/Check Fractions first\./)).toBeVisible();
+  await expect(detail).not.toContainText("Master Fractions first.");
+  await expect(page.getByTestId("concept-plain")).toContainText("Check Fractions first.");
+  await expect(page.locator('section[aria-labelledby="unlocks-h"]')).toContainText(
+    "Check Fractions and you unlock Plain language sentences."
+  );
+  await expectNoBannedTerms(page);
+});

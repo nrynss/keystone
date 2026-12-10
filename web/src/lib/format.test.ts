@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ASSISTANT_CTA,
   addCalendarDays,
+  blockerSplit,
   buildToday,
   failureText,
   formatChecklist,
@@ -13,6 +14,7 @@ import {
   statusLabel,
   topicGroupOf,
   topicNotes,
+  unlockSentence,
   unlocksNext,
   wrapLabel
 } from "./format";
@@ -45,6 +47,10 @@ describe("failureText", () => {
       "This student's page is open in another Keystone window; close that window, or use the dashboard from that window."
     );
     expect(text).not.toContain("Could not load");
+    // The plain window wording carries none of the banned internal terms (the e2e banned
+    // list guards the default view; this failure-only string is guarded here instead).
+    expect(text).not.toMatch(/process|store/i);
+    expect(failureText({ code: "not_found", message: "x" }, "ann")).not.toMatch(/process|store/i);
   });
   it("shows the server's message for anything else", () => {
     expect(failureText({ code: "internal", message: "internal error" }, "ann")).toBe("Could not load: internal error");
@@ -266,8 +272,9 @@ describe("buildToday", () => {
     });
     expect(plan.items).toEqual([]);
     expect(plan.sentence).toContain("Nothing useful to answer today. Come back on");
-    // Two distinct days still needed: today + 2 calendar days, at local noon.
-    expect(plan.nextDay).toBe("2026-12-03T12:00:00.000Z");
+    // Earliest useful day, not the completion estimate: tomorrow's answer adds distinct
+    // day 2 of 3 (mastery itself still needs a further day after that).
+    expect(plan.nextDay).toBe("2026-12-02T12:00:00.000Z");
   });
   it("a wrong answer today does not count as practised for the distinct-day gate", () => {
     const cl = checklist("plain", {
@@ -327,7 +334,8 @@ describe("buildToday", () => {
       answers: [{ concept_id: "plain", day: "2026-12-01", correct: true, grader: "keystone" }]
     });
     expect(practised.items).toEqual([]);
-    expect(practised.nextDay).toBe("2026-12-03T12:00:00.000Z");
+    // Earliest useful day (tomorrow advances the spacing), not the +2d completion estimate.
+    expect(practised.nextDay).toBe("2026-12-02T12:00:00.000Z");
     const notYet = buildToday({ ...base, answers: [] });
     expect(notYet.items.map((i) => i.reason)).toEqual([
       "Plain language sentences needs 2 more days of spacing to master."
@@ -408,8 +416,8 @@ describe("unlocksNext", () => {
   it("groups topics by the exact set that unlocks them, closest first", () => {
     const groups = unlocksNext(concepts, edges);
     expect(groups).toEqual([
-      { missingNames: ["Alpha"], unlockNames: ["X topic"], unlockIds: ["x"] },
-      { missingNames: ["Alpha", "Beta"], unlockNames: ["Y topic", "Z topic"], unlockIds: ["y", "z"] }
+      { missingNames: ["Alpha"], missingDueNames: [], missingMasterNames: ["Alpha"], unlockNames: ["X topic"], unlockIds: ["x"] },
+      { missingNames: ["Alpha", "Beta"], missingDueNames: [], missingMasterNames: ["Alpha", "Beta"], unlockNames: ["Y topic", "Z topic"], unlockIds: ["y", "z"] }
     ]);
   });
   it("ignores mastered topics and sets larger than three", () => {
@@ -441,14 +449,19 @@ describe("unlocksNext", () => {
       { from: "x", to: "a" },
       { from: "x", to: "c" }
     ];
-    expect(unlocksNext(cs, es)).toEqual([
-      { missingNames: ["Alpha", "Gamma"], unlockNames: ["X topic"], unlockIds: ["x"] }
-    ]);
+    const expected = [
+      {
+        missingNames: ["Alpha", "Gamma"],
+        missingDueNames: ["Alpha"],
+        missingMasterNames: ["Gamma"],
+        unlockNames: ["X topic"],
+        unlockIds: ["x"]
+      }
+    ];
+    expect(unlocksNext(cs, es)).toEqual(expected);
     // Same when Alpha is stored mastered but projected due at the snapshot.
     const projected = [concept("a", "Alpha", "mastered"), concept("c", "Gamma", "practising"), concept("x", "X topic", "not_started")];
-    expect(unlocksNext(projected, es, ["a"])).toEqual([
-      { missingNames: ["Alpha", "Gamma"], unlockNames: ["X topic"], unlockIds: ["x"] }
-    ]);
+    expect(unlocksNext(projected, es, ["a"])).toEqual(expected);
     // And unlocking works once both are truly mastered and not projected.
     const done = [concept("a", "Alpha", "mastered"), concept("c", "Gamma", "mastered"), concept("x", "X topic", "not_started")];
     expect(unlocksNext(done, es)).toEqual([]);
@@ -456,6 +469,60 @@ describe("unlocksNext", () => {
   it("nothing unlocks next when everything needed is mastered already", () => {
     expect(unlocksNext([concept("a", "Alpha", "mastered")], [])).toEqual([]);
     expect(unlocksNext([], [])).toEqual([]);
+  });
+});
+
+describe("unlockSentence", () => {
+  it("all-master set reads Master … and you unlock …", () => {
+    expect(unlockSentence([], ["Alpha"], ["X topic"])).toBe("Master Alpha and you unlock X topic.");
+    expect(unlockSentence([], ["Alpha", "Beta"], ["X topic"])).toBe("Master Alpha and Beta and you unlock X topic.");
+  });
+  it("all-due set reads Check … and you unlock …", () => {
+    expect(unlockSentence(["Alpha"], [], ["X topic"])).toBe("Check Alpha and you unlock X topic.");
+    expect(unlockSentence(["Alpha", "Beta"], [], ["X topic"])).toBe("Check Alpha and Beta and you unlock X topic.");
+  });
+  it("mixed set checks the due ones and masters the rest", () => {
+    expect(unlockSentence(["Alpha"], ["Gamma"], ["X topic"])).toBe("Check Alpha and master Gamma and you unlock X topic.");
+    expect(unlockSentence(["A", "B"], ["C", "D"], ["X topic", "Y topic"])).toBe(
+      "Check A and B and master C and D and you unlock X topic and Y topic."
+    );
+  });
+  it("without targets it returns just the lead (the page renders linked targets)", () => {
+    expect(unlockSentence(["Alpha"], ["Gamma"])).toBe("Check Alpha and master Gamma");
+    expect(unlockSentence([], ["Alpha"])).toBe("Master Alpha");
+  });
+});
+
+describe("blockerSplit", () => {
+  const cs = [
+    concept("a", "Alpha", "due"),
+    concept("b", "Beta", "practising"),
+    concept("c", "Gamma", "mastered")
+  ];
+  it("splits due blockers (stored or projected) from the rest, matching topic-row wording", () => {
+    expect(
+      blockerSplit(
+        [
+          { id: "a", name: "Alpha" },
+          { id: "b", name: "Beta" },
+          { id: "c", name: "Gamma" }
+        ],
+        cs,
+        ["c"]
+      )
+    ).toEqual({ missingNames: ["Alpha", "Beta", "Gamma"], missingDueNames: ["Alpha", "Gamma"] });
+    // And topicNotes words the split check-first / master-first:
+    const split = blockerSplit([{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], cs);
+    expect(topicNotes({ status: "not_started", ...split })).toEqual([
+      "Check Alpha first.",
+      "Master Beta first."
+    ]);
+  });
+  it("unknown blockers keep their given name and are not due", () => {
+    expect(blockerSplit([{ id: "gone", name: "Gone" }], cs)).toEqual({
+      missingNames: ["Gone"],
+      missingDueNames: []
+    });
   });
 });
 

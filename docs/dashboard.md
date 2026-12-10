@@ -134,7 +134,8 @@ still needed, or that one more good answer should master it. A topic in its post
 (`cooldown`) is not offered today, and neither is a topic already practised today (a correct
 Keystone-graded answer — the only kind that advances the distinct-day gate) whose remaining
 gates are only time-based (distinct days, spacing) — both instead set the next useful day
-(approximate for spacing, whose requirement can itself move), and the sentence says when to
+(tomorrow, the earliest day another answer helps; mastery may need further days after that),
+and the sentence says when to
 come back (`Nothing useful to answer today. Come back on …`). The server caps the frontier at
 5 topics and due checks at 20; the answers snapshot behind "practised today" is the newest 100,
 so in a very long history today's answer could be missed — that only ever offers a topic a day
@@ -173,12 +174,15 @@ older panels response has no `checklists`, rows show the status word only.
 
 Selecting a topic opens its detail panel here: the same checklist and next-step note, what it
 needs first, what needs it later, and how it got here as plain stage-to-stage transitions (the
-stored reason text is not shown). Still-to-master blockers come from `why.blocking_chains` roots.
+stored reason text is not shown). Blockers come from `why.blocking_chains` roots and get the
+same check-first / master-first split as the topic rows (`blockerSplit` in `format.ts`).
 
 **3. What unlocks next.** For every not-yet-mastered topic whose direct prerequisites are all
 frontier-ready except a set of one to three (a due prerequisite is part of that set — checking
-it is required too), mastering exactly that set unlocks it; topics are
-grouped by that exact set (`Master Alpha and Beta and you unlock …`), closest sets first, first
+it is required too), dealing with exactly that set unlocks it; topics are grouped by that exact
+set, worded by kind (`Master Alpha and Beta and you unlock …`, `Check Alpha and you unlock …`,
+or mixed: `Check Alpha and master Gamma and you unlock …` — `unlockSentence` in `format.ts`),
+closest sets first, first
 three groups shown. It is derived from the concepts-and-edges response; no extra API field was
 needed (the checklist above was the one genuine gap, and is why `checklists` exists).
 
