@@ -388,6 +388,18 @@ fn location(res: &reqwest::Response) -> String {
     res.headers()["location"].to_str().unwrap().to_string()
 }
 
+/// Where the consent answer sends the browser: never a redirect (Chromium would apply the
+/// consent page's `form-action` to every hop after it), but a page with a refresh and a link.
+fn continued(res: &reqwest::Response) -> String {
+    assert_eq!(res.status(), StatusCode::OK, "{res:?}");
+    assert!(res.headers().get("location").is_none(), "{res:?}");
+    let refresh = res.headers()["refresh"].to_str().unwrap();
+    refresh
+        .strip_prefix("0;url=")
+        .unwrap_or_else(|| panic!("refresh header {refresh}"))
+        .to_string()
+}
+
 fn query_of(url: &str) -> HashMap<String, String> {
     url::Url::parse(url)
         .unwrap()
@@ -442,7 +454,7 @@ async fn decide(p: &Public, b: &Browser, html: &str, decision: &str, tz: &str) -
             Some(&p.base),
         )
         .await;
-    location(&res)
+    continued(&res)
 }
 
 // Raw OAuth client --------------------------------------------------------------------------------
@@ -1117,7 +1129,7 @@ async fn pkce_and_redirect_uri_are_enforced() {
         .await;
     assert_eq!(res.status(), 200);
     assert!(res.text().await.unwrap().contains("unknown time zone"));
-    let back = location(
+    let back = continued(
         &b.post_form(
             &consent,
             &[("csrf", &csrf), ("decision", "allow"), ("tz", "UTC")],
@@ -2336,7 +2348,7 @@ async fn consent_is_explicit_and_single_use() {
         ("tz", "UTC"),
     ];
     let first = b.post_form(&consent, &form, Some(&p.base)).await;
-    assert!(query_of(&location(&first)).contains_key("code"));
+    assert!(query_of(&continued(&first)).contains_key("code"));
     // The same form again, with the flow cookie kept by hand, issues nothing.
     let second = p
         .http
@@ -2434,8 +2446,9 @@ async fn a_same_origin_null_origin_consent_issues_a_code() {
             &[("origin", "null"), ("sec-fetch-site", "same-origin")],
         )
         .await;
-    assert_eq!(res.headers()["referrer-policy"], "no-referrer");
-    let to = location(&res);
+    // An HTML page now (it sends the browser on): `same-origin`, so the client gets no referrer.
+    assert_eq!(res.headers()["referrer-policy"], "same-origin");
+    let to = continued(&res);
     assert!(to.starts_with(&format!("{CALLBACK}?")), "{to}");
     let q = query_of(&to);
     assert_eq!(q["state"], "st");
@@ -2501,7 +2514,7 @@ async fn form_pages_are_same_origin_and_their_forms_take_a_same_origin_null() {
             &same_origin_null,
         )
         .await;
-    assert!(query_of(&location(&res)).contains_key("code"));
+    assert!(query_of(&continued(&res)).contains_key("code"));
 
     // The dashboard: sign in the same way, the page, then the sign-out page and its form.
     let b = Browser::new(&p);
@@ -2584,7 +2597,7 @@ async fn a_doubled_consent_issues_one_code() {
     let (r1, r2) = tokio::join!(post(), post());
     let statuses = [r1.unwrap().status(), r2.unwrap().status()];
     assert_eq!(
-        statuses.iter().filter(|s| **s == StatusCode::FOUND).count(),
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
         1,
         "{statuses:?}"
     );

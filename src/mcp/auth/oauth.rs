@@ -484,12 +484,17 @@ pub(super) fn found(location: &str) -> Response {
 /// An error sent back to the client (after the redirect URI is known good), with `state` and
 /// `iss` (RFC 9207).
 fn error_redirect(auth: &Auth, req: &AuthzRequest, error: &str, description: &str) -> Response {
+    found(&error_location(auth, req, error, description))
+}
+
+/// Where [`error_redirect`] sends the browser.
+fn error_location(auth: &Auth, req: &AuthzRequest, error: &str, description: &str) -> String {
     let mut p = vec![("error", error), ("error_description", description)];
     if !req.state.is_empty() {
         p.push(("state", &req.state));
     }
     p.push(("iss", &auth.settings.base));
-    found(&redirect_with(&req.redirect_uri, &p))
+    redirect_with(&req.redirect_uri, &p)
 }
 
 /// `GET /oauth/authorize`: checks the client and its redirect URI (failures are shown to the
@@ -866,7 +871,8 @@ pub struct ConsentForm {
 /// `POST /oauth/consent`: the user's decision. Needs the flow cookie, its CSRF token and (when
 /// the browser sends one) this server's own `Origin`, or a same-origin `null`
 /// ([`Settings::origin_allowed`](super::Settings::origin_allowed)). Allow issues a code and
-/// redirects to the client; deny redirects with `access_denied`.
+/// sends the browser to the client with a page ([`pages::continue_to`]); deny does the same with
+/// `access_denied`.
 pub async fn consent(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
@@ -897,7 +903,12 @@ pub async fn consent(
     }
     if form.decision != "allow" {
         auth.flows.remove(&flow_id);
-        let mut res = error_redirect(&auth, req, "access_denied", "the user denied access");
+        let mut res = pages::continue_to(&error_location(
+            &auth,
+            req,
+            "access_denied",
+            "the user denied access",
+        ));
         clear_flow(&mut res);
         return res;
     }
@@ -948,14 +959,11 @@ pub async fn consent(
     }
     p.push(("iss", &auth.settings.base));
     let to = redirect_with(&req.redirect_uri, &p);
-    // A form's redirect must be allowed by the page's `form-action`; an IPv6 address cannot be
-    // named there (CSP host sources have no IPv6 syntax), so for one the browser is sent on by
-    // a page instead of a redirect.
-    let mut res = if pages::csp_source(&req.redirect_uri).is_some() {
-        found(&to)
-    } else {
-        pages::continue_to(&to)
-    };
+    // Never a redirect: Chromium applies the consent page's `form-action` to every hop of a
+    // form's redirect chain, and a client's callback may redirect on to an origin nobody can
+    // name in advance. Gemini's (oauth-redirect.googleusercontent.com) does, and its Allow did
+    // nothing (2026-12-10). A page that sends the browser on starts a fresh navigation.
+    let mut res = pages::continue_to(&to);
     clear_flow(&mut res);
     res
 }
