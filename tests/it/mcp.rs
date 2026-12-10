@@ -302,10 +302,15 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
     }
     assert!(schema("submit_answer").contains("\"maxLength\":4000"));
     assert!(schema("next_to_study").contains("\"maximum\":50"));
+    // Published in the Gemini subset above: maxLength survives, additionalProperties is
+    // dropped by the rewrite (src/mcp/schema.rs); strictness is enforced server-side in
+    // Rust regardless (deny_unknown_fields), as the schema-refusal cases below prove.
     let help_schema = schema("help");
-    for want in ["\"maxLength\":32", "\"additionalProperties\":false"] {
-        assert!(help_schema.contains(want), "{want} not in {help_schema}");
-    }
+    assert!(help_schema.contains("\"maxLength\":32"), "{help_schema}");
+    assert!(
+        !help_schema.contains("additionalProperties"),
+        "{help_schema}"
+    );
     let info = StudyServer::new(fx.tools.clone(), "ann").get_info();
     let instructions = info.instructions.unwrap();
     assert!(instructions.contains("never count toward mastery"));
