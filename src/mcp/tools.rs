@@ -30,6 +30,7 @@ use serde_json::{Value as Json, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::error::ToolError;
+use super::guide;
 use super::links::Links;
 use super::sync::Syncer;
 use crate::dashboard::{ChangeFeed, ChangeKind, json as rows};
@@ -328,6 +329,18 @@ pub struct RecallInput {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProgressInput {}
+
+/// `help`: which part of the student guide to return (`start`, `daily`, `mastery`,
+/// `dashboard` or `mistakes`). No topic returns the full guide.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HelpInput {
+    /// One of `start`, `daily`, `mastery`, `dashboard`, `mistakes`. Optional: no topic
+    /// returns the full guide.
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    pub topic: Option<String>,
+}
 
 // Clock and ids ----------------------------------------------------------------------------------
 
@@ -661,6 +674,21 @@ impl Tools {
     fn with_links(&self, mut v: Json, links: Option<Json>) -> Json {
         if let (Some(obj), Some(links)) = (v.as_object_mut(), links) {
             obj.insert("links".into(), links);
+        }
+        v
+    }
+
+    /// The `getting_started` block for a record with no topics yet (the student guide's
+    /// opening, from [`guide`]). Its `dashboard_url`, when the dashboard is running, is the
+    /// student's page -- the same value the MCP layer puts at the top level of the result;
+    /// with no dashboard running the block carries the guidance and no link.
+    fn with_getting_started(&self, student: &str, mut v: Json, empty: bool) -> Json {
+        if empty && let Some(obj) = v.as_object_mut() {
+            let url = self.links.as_ref().map(|l| l.dashboard_url(student));
+            obj.insert(
+                "getting_started".into(),
+                guide::getting_started_json(url.as_deref()),
+            );
         }
         v
     }
@@ -1175,24 +1203,36 @@ impl Tools {
         check_range("limit", limit, 1, MAX_NEXT)?;
         let now = self.now()?;
         let ids = self.ids.clone();
-        // Read first: only when a review is due does this call need the writer lock.
+        // Read first: only when a review is due does this call need the writer lock. Each
+        // path also says whether the record has no topics at all: an empty `items` alone
+        // cannot tell that from every topic being mastered, and only the former gets a
+        // `getting_started` block.
         let read_now = now.clone();
         let read = self
             .with_store(student, move |conn| {
                 if !mastery::list_due_for_review(conn, &read_now)?.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(study::next_to_study(conn, &read_now, limit as usize)?))
+                let items = study::next_to_study(conn, &read_now, limit as usize)?;
+                let empty = queries::LIST_CONCEPTS
+                    .run(conn, Default::default())?
+                    .rows
+                    .is_empty();
+                Ok(Some((empty, items)))
             })
             .await?;
-        let (newly_due, items) = match read {
-            Some(items) => (Vec::new(), items),
+        let (empty, newly_due, items) = match read {
+            Some((empty, items)) => (empty, Vec::new(), items),
             // Re-checked under the lock: another writer may have applied them meanwhile.
             None => {
                 self.with_writer(student, move |conn| {
                     let newly_due = apply_due(conn, &now, &ids)?;
                     let items = study::next_to_study(conn, &now, limit as usize)?;
-                    Ok((newly_due, items))
+                    let empty = queries::LIST_CONCEPTS
+                        .run(conn, Default::default())?
+                        .rows
+                        .is_empty();
+                    Ok((empty, newly_due, items))
                 })
                 .await?
             }
@@ -1229,7 +1269,10 @@ impl Tools {
                  none is due for review"
             );
         }
-        Ok(self.with_links(out, self.student_links(student)))
+        Ok(self.with_links(
+            self.with_getting_started(student, out, empty),
+            self.student_links(student),
+        ))
     }
 
     // why ---------------------------------------------------------------------------------------
@@ -1358,25 +1401,37 @@ impl Tools {
         check_range("limit", limit, 1, MAX_LIST)?;
         let now = self.now()?;
         let ids = self.ids.clone();
-        // Read first: only when a review is due does this call need the writer lock.
+        // Read first: only when a review is due does this call need the writer lock. Each
+        // path also says whether the record has no topics at all, for the `getting_started`
+        // block (an empty `due` list alone cannot tell that from nothing being due).
         let read_now = now.clone();
         let read = self
             .with_store(student, move |conn| {
                 if !mastery::list_due_for_review(conn, &read_now)?.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(list_due(conn, &read_now)?))
+                let due = list_due(conn, &read_now)?;
+                let empty = queries::LIST_CONCEPTS
+                    .run(conn, Default::default())?
+                    .rows
+                    .is_empty();
+                Ok(Some((empty, due)))
             })
             .await?;
-        let (newly_due, due) = match read {
-            Some(due) => (Vec::new(), due),
+        let (empty, newly_due, due) = match read {
+            Some((empty, due)) => (empty, Vec::new(), due),
             None => {
                 self.with_writer(student, move |conn| {
                     // Re-checked under the lock (another writer may have applied them):
                     // mastered concepts whose interval has elapsed become `due` now (recorded
                     // as MasteryChanges), then every `due` concept is listed.
                     let newly_due = apply_due(conn, &now, &ids)?;
-                    Ok((newly_due, list_due(conn, &now)?))
+                    let due = list_due(conn, &now)?;
+                    let empty = queries::LIST_CONCEPTS
+                        .run(conn, Default::default())?
+                        .rows
+                        .is_empty();
+                    Ok((empty, newly_due, due))
                 })
                 .await?
             }
@@ -1403,12 +1458,16 @@ impl Tools {
             })
             .collect();
         Ok(self.with_links(
-            json!({
-                "due": list,
-                "total": total,
-                "newly_due": self.transitions_json(student, &newly_due),
-                "note": "a due concept goes back to mastered after a correct Keystone-graded answer; a wrong one slips it",
-            }),
+            self.with_getting_started(
+                student,
+                json!({
+                    "due": list,
+                    "total": total,
+                    "newly_due": self.transitions_json(student, &newly_due),
+                    "note": "a due concept goes back to mastered after a correct Keystone-graded answer; a wrong one slips it",
+                }),
+                empty,
+            ),
             self.student_links(student),
         ))
     }
@@ -1628,7 +1687,25 @@ impl Tools {
             },
             "note": "only Keystone-graded answers (mcq, numeric, short_exact) count toward mastery",
         });
-        Ok(self.with_links(out, self.student_links(student)))
+        let empty = concepts.is_empty();
+        Ok(self.with_links(
+            self.with_getting_started(student, out, empty),
+            self.student_links(student),
+        ))
+    }
+
+    // help ----------------------------------------------------------------------------------------
+
+    /// The student guide ([`guide`]): the full guide, or one topic (`start`, `daily`,
+    /// `mastery`, `dashboard`, `mistakes`). Pure: it reads no store, takes no writer lock
+    /// and no in-flight permit (there is no store work to drain), so it also answers before
+    /// any store exists and creates none. An unknown topic is refused, naming the topics
+    /// there are. The student's dashboard page rides along in `links` when the dashboard
+    /// is running, like every other tool.
+    pub async fn help(&self, student: &str, input: HelpInput) -> ToolResult {
+        store::validate_student_id(student)?;
+        let text = guide::help_json(input.topic.as_deref())?;
+        Ok(self.with_links(text, self.student_links(student)))
     }
 
     fn transitions_json(&self, student: &str, list: &[(String, Transition)]) -> Vec<Json> {
