@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to the same branch or pull request cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Latest stable Rust (https://static.rust-lang.org/dist/channel-rust-stable.toml).
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  # Every test binary links ONNX Runtime statically, so debug info makes target/ tens of GB.
+  # Without it the whole test build is about 5 GB; panics still report file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: cargo fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - run: cargo fmt --check
+
+  test:
+    name: web build, cargo clippy and test
+    # 24.04, as for releases: its glibc 2.39 is the floor ONNX Runtime's prebuilt library needs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the dashboard (web/)
+        uses: ./.github/actions/web-build
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      # ~/.cargo registry and git, and target/ (dependencies only: rust-cache drops this crate's
+      # own artifacts and the linked test binaries, which are most of the size).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # ort downloads a static ONNX Runtime library (about 107 MB) at build time and keeps it here.
+      # Its version is pinned by Cargo.lock.
+      - name: Cache ONNX Runtime download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ort-${{ runner.os }}-
+
+      - name: Disk space before cargo
+        run: df -h / "$GITHUB_WORKSPACE"
+
+      # build.rs embeds web/build/ only when index.html is there, and a stub otherwise.
+      - name: Check the built page is in place
+        run: test -f web/build/index.html
+
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The real-model test (`cargo test --test embed -- --ignored`) downloads about 128 MB from
+      # Hugging Face, so it stays out of CI; the default run needs no model.
+      - run: cargo test --locked
+
+      - name: Smoke test the embedded dashboard
+        run: .github/scripts/smoke-dashboard.sh target/debug/keystone
+
+      # The Playwright checks drive target/debug/examples/dashboard_demo, which cargo test has
+      # already built (this build is a no-op), so they cost only the Chromium download.
+      - name: Build the e2e demo server
+        run: cargo build --locked --example dashboard_demo
+      - name: Install Chromium for Playwright
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Dashboard e2e tests (Playwright)
+        working-directory: web
+        run: npm run test:e2e
+
+      - name: Disk space after cargo
+        if: always()
+        run: |
+          df -h / "$GITHUB_WORKSPACE"
+          du -sh target || true
