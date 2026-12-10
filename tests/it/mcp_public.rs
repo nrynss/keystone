@@ -3081,6 +3081,116 @@ async fn one_account_cannot_fill_the_mcp_session_cap() {
     p.server.shutdown().await.unwrap();
 }
 
+/// A `DELETE /mcp` with the session header and no `Authorization` (as Gemini's connector sends).
+async fn delete_without_token(p: &Public, id: &str) -> reqwest::Response {
+    p.http
+        .delete(format!("{}/mcp", p.base))
+        .header("mcp-session-id", id)
+        .header("mcp-protocol-version", "2025-06-18")
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A POST on a session with no `Authorization`.
+async fn post_on_session_without_token(p: &Public, id: &str) -> reqwest::Response {
+    p.http
+        .post(format!("{}/mcp", p.base))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", id)
+        .header("mcp-protocol-version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A DELETE with only the session header ends the session as its owner, with the same status an
+/// authenticated DELETE gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_without_a_token_ends_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let t = sign_in(&p, &c, (120, "gemini")).await;
+
+    // The baseline: an authenticated DELETE.
+    let (s, id) = open_session(&p, &t.access).await;
+    assert_eq!(s, 200);
+    let authed = on_session(&p, reqwest::Method::DELETE, &t.access, &id.unwrap())
+        .send()
+        .await
+        .unwrap();
+    let authed_status = authed.status();
+    assert!(authed_status.is_success(), "{authed_status}");
+
+    // The same DELETE with no token.
+    let (s, id) = open_session(&p, &t.access).await;
+    assert_eq!(s, 200);
+    let id = id.unwrap();
+    let bare = delete_without_token(&p, &id).await;
+    assert_eq!(bare.status(), authed_status);
+
+    // The session is gone: a POST on it with the token is an unknown session.
+    let res = on_session(&p, reqwest::Method::POST, &t.access, &id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    let body: Json = res.json().await.unwrap();
+    assert_eq!(body["code"], "session_not_found");
+    p.server.shutdown().await.unwrap();
+}
+
+/// A token-less DELETE of an unknown session id is 404, as with a token; not 401.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_without_a_token_for_an_unknown_session_is_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let res = delete_without_token(&p, "no-such-session").await;
+    assert_eq!(res.status(), 404);
+    let body: Json = res.json().await.unwrap();
+    assert_eq!(body["code"], "session_not_found");
+    p.server.shutdown().await.unwrap();
+}
+
+/// Without a session header, a token-less DELETE is still 401: only a session's DELETE is exempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_without_a_token_or_session_is_401() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let res = p
+        .http
+        .delete(format!("{}/mcp", p.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    p.server.shutdown().await.unwrap();
+}
+
+/// A POST on a live session without a token is still 401, and the session survives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_without_a_token_is_401_and_the_session_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let t = sign_in(&p, &c, (121, "tokenless")).await;
+    let (s, id) = open_session(&p, &t.access).await;
+    assert_eq!(s, 200);
+    let id = id.unwrap();
+
+    let res = post_on_session_without_token(&p, &id).await;
+    assert_eq!(res.status(), 401);
+    let res = on_session(&p, reqwest::Method::POST, &t.access, &id)
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    p.server.shutdown().await.unwrap();
+}
+
 /// New MCP sessions are rate limited per account.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_session_starts_are_rate_limited_per_account() {

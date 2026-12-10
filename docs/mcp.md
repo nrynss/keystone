@@ -759,7 +759,7 @@ account's `initialize`s run one at a time (other accounts' do not wait), so conc
 cannot overshoot the cap or close a session another is still creating. A POST, GET or DELETE
 with that `Mcp-Session-Id` and another account's token is 404 `session_not_found` (the same as
 an unknown session, so a session id says nothing about who owns it), and the owner's session
-is untouched. Inside the tools the loopback pin still applies, with the message `this MCP
+is untouched. One exception: a `DELETE` with the `Mcp-Session-Id` header and no `Authorization` header ends that session as its owner (Gemini's connector ends sessions this way, and a 401 made it give up). The session id is random and unguessable, so it is the proof of ownership, and ending a session changes no study data; an unknown id gets the same 404, and every other request still needs the token. Inside the tools the loopback pin still applies, with the message `this MCP
 session belongs to another account: start a new session`.
 
 ### Connecting claude.ai
