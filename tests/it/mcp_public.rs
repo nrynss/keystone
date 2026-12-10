@@ -163,6 +163,8 @@ struct Public {
     http: reqwest::Client,
 }
 
+/// A port that was free a moment ago. Another test may bind it before the server does (every
+/// test shares this process and binds port 0), so [`start_with`] retries on a bind failure.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -201,15 +203,12 @@ async fn start(dir: &Path) -> Public {
 
 async fn start_with(dir: &Path, host: &str, f: impl FnOnce(&mut HttpConfig, SocketAddr)) -> Public {
     let (gh_addr, gh) = start_github().await;
-    let port = free_port();
-    let base = format!("http://{host}:{port}");
     let offset = Arc::new(AtomicI64::new(0));
     let clock = {
         let offset = offset.clone();
         AuthClock::new(move || AuthClock::system().now() + offset.load(Ordering::SeqCst))
     };
     let mut public = PublicConfig::new(host);
-    public.base_url = Some(base.clone());
     public.github = Some(github_config(gh_addr));
     public.clock = clock;
     // Every test client is 127.0.0.1: the limits are generous unless a test sets its own, and a
@@ -220,19 +219,33 @@ async fn start_with(dir: &Path, host: &str, f: impl FnOnce(&mut HttpConfig, Sock
     public.limits.calls = Rate::new(10_000, Duration::from_millis(1));
     public.limits.mcp_inits = Rate::new(10_000, Duration::from_millis(1));
     public.limits.flows_per_client = 1000;
-    let mut cfg = HttpConfig::new(dir);
-    cfg.addr = SocketAddr::from(([127, 0, 0, 1], port));
-    cfg.public = Some(public);
-    f(&mut cfg, gh_addr);
-    let server = serve::start(cfg).await.unwrap();
-    Public {
-        server,
-        base,
-        offset,
-        gh_addr,
-        gh,
-        http: client_for(port, host),
+    let mut template = HttpConfig::new(dir);
+    template.public = Some(public);
+    f(&mut template, gh_addr);
+    // The base URL names the port, so the port is chosen before the server binds it.
+    for _ in 0..20 {
+        let port = free_port();
+        let base = format!("http://{host}:{port}");
+        let mut cfg = template.clone();
+        cfg.addr = SocketAddr::from(([127, 0, 0, 1], port));
+        cfg.public.as_mut().unwrap().base_url = Some(base.clone());
+        match serve::start(cfg).await {
+            Ok(server) => {
+                return Public {
+                    server,
+                    base,
+                    offset,
+                    gh_addr,
+                    gh,
+                    http: client_for(port, host),
+                };
+            }
+            // Taken by another test between `free_port` and the bind: pick another.
+            Err(e) if e.to_string().starts_with("cannot listen on") => continue,
+            Err(e) => panic!("{e}"),
+        }
     }
+    panic!("no free port after 20 tries");
 }
 
 impl Public {
