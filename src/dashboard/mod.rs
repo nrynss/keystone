@@ -72,8 +72,9 @@
 //! serve` refuses anything else). Requests whose `Host` header is missing, empty, duplicated, has a non-numeric
 //! or out-of-range port, or is not a loopback name are refused (403), which stops DNS-rebinding
 //! pages from reading a student's data; there is no CORS header, so other origins cannot read
-//! responses either. Responses carry `nosniff`, `no-referrer`, a CSP with
-//! `frame-ancestors 'none'`, and API responses are `no-store`.
+//! responses either. Responses carry `nosniff`, a `Referrer-Policy` ([`referrer_policy`]:
+//! `same-origin` for the page, `no-referrer` for the rest), a CSP with `frame-ancestors 'none'`,
+//! and API responses are `no-store`.
 
 pub mod feed;
 pub mod json;
@@ -411,10 +412,7 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    h.insert(header::REFERRER_POLICY, referrer_policy(h));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     if is_api {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -485,6 +483,26 @@ pub fn check_listen_addr(addr: std::net::SocketAddr) -> std::result::Result<(), 
     Err(format!(
         "{addr} is not a loopback address: the MCP endpoint and the dashboard have no sign-in"
     ))
+}
+
+/// The `Referrer-Policy` for a response, by its type. Shared with the auth routes.
+///
+/// HTML is `same-origin`: a form a page posts back to Keystone then carries the page's real
+/// `Origin`. Under `no-referrer` a browser serializes the origin of a non-CORS request (a form
+/// POST) as `null`, even a same-origin one, which the forms' `Origin` check refused. Cross-origin
+/// requests from the page (links, the redirect back to an OAuth client) still send no referrer.
+/// Everything else (JSON, redirects, event streams, static files) stays `no-referrer`: none of it
+/// is a page that submits anything, and a redirect's policy applies to the request it starts.
+pub(crate) fn referrer_policy(headers: &HeaderMap) -> HeaderValue {
+    let html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+        });
+    HeaderValue::from_static(if html { "same-origin" } else { "no-referrer" })
 }
 
 /// The host allowlist (DNS rebinding): exactly one `Host` header (or, with none, the request

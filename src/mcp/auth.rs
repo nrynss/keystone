@@ -682,11 +682,45 @@ impl Settings {
             && matches!(u.path(), "/" | "" | MCP_PATH)
     }
 
-    /// A browser `Origin` that is this server's own (or none at all).
+    /// A browser `Origin` that is this server's own (or none at all), or `null` on a request
+    /// the browser itself marks `Sec-Fetch-Site: same-origin`.
+    ///
+    /// Why `null` can be ours: under the Fetch spec a non-CORS request (a form POST) whose
+    /// referrer policy is `no-referrer` serializes its origin as `null`, even same-origin, so a
+    /// form on a `no-referrer` page arrives with `Origin: null` (Chromium does exactly this).
+    /// Keystone's own form pages are `same-origin` now, but a cached page, an extension or a
+    /// user policy can still force `no-referrer`. `Sec-Fetch-Site` is a forbidden header name
+    /// that only the browser sets, so a page cannot forge `same-origin` on a request it starts
+    /// from another site. Every other `null` is refused: no `Sec-Fetch-Site` (an old browser, or
+    /// not a browser: we cannot tell where it came from), `cross-site`, `same-site` (a sibling
+    /// subdomain is another origin) and `none` (typed or bookmarked, which never POSTs a form).
+    /// Exactly one of each header, or refused. The CSRF token and the flow cookie are checked
+    /// as well, by the forms themselves.
+    ///
+    /// For Keystone's own forms. `/mcp` uses [`Settings::mcp_origin_allowed`].
     pub fn origin_allowed(&self, headers: &HeaderMap) -> bool {
+        self.origin_check(headers, true)
+    }
+
+    /// The `/mcp` endpoint's check: no `Origin` (claude.ai's servers, Claude Code: every
+    /// supported client) or exactly this server's own. Unlike the forms', `null` is always
+    /// refused, even `same-origin`: no Keystone page calls `/mcp` and MCP clients in a browser
+    /// are not supported, so nothing legitimate sends it, and the endpoint keeps its behaviour.
+    pub fn mcp_origin_allowed(&self, headers: &HeaderMap) -> bool {
+        self.origin_check(headers, false)
+    }
+
+    fn origin_check(&self, headers: &HeaderMap, same_origin_null: bool) -> bool {
         let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
         match origins.as_slice() {
             [] => true,
+            [o] if o.as_bytes() == b"null" => {
+                if !same_origin_null {
+                    return false;
+                }
+                let sites: Vec<_> = headers.get_all("sec-fetch-site").iter().collect();
+                matches!(sites.as_slice(), [s] if s.as_bytes() == b"same-origin")
+            }
             [o] => o
                 .to_str()
                 .ok()
@@ -1407,10 +1441,10 @@ async fn guard(State(auth): State<Arc<Auth>>, req: Request, next: Next) -> Respo
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    // The pages (consent, sign-in choice, code entry, sign-out) post forms back here:
+    // `same-origin`, so they carry a real `Origin`; JSON and redirects stay `no-referrer`.
+    let policy = crate::dashboard::referrer_policy(h);
+    h.insert(header::REFERRER_POLICY, policy);
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     if !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1618,7 +1652,58 @@ mod tests {
             "https://keystone.example.evil.example",
         ] {
             assert!(!s.origin_allowed(&h(bad)), "{bad}");
+            assert!(!s.mcp_origin_allowed(&h(bad)), "{bad}");
         }
+        assert!(s.mcp_origin_allowed(&HeaderMap::new()));
+        assert!(s.mcp_origin_allowed(&h("https://keystone.example")));
+        let mut two = h("https://keystone.example");
+        two.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://keystone.example"),
+        );
+        assert!(!s.origin_allowed(&two));
+        assert!(!s.mcp_origin_allowed(&two));
+    }
+
+    /// Chromium sends `Origin: null` for a same-origin form POST from a `no-referrer` page; with
+    /// `Sec-Fetch-Site: same-origin` (which a page cannot forge) the forms accept it.
+    #[test]
+    fn a_null_origin_passes_only_when_the_browser_says_same_origin() {
+        let s = settings(None);
+        let h = |origin: &str, sites: &[&str]| {
+            let mut m = HeaderMap::new();
+            m.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            for site in sites {
+                m.append("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            }
+            m
+        };
+        assert!(s.origin_allowed(&h("null", &["same-origin"])));
+        for sites in [
+            &["cross-site"][..],
+            &["same-site"],
+            &["none"],
+            &[],
+            &["SAME-ORIGIN"],
+            &["same-origin, cross-site"],
+            &["same-origin", "same-origin"],
+            &["same-origin", "cross-site"],
+        ] {
+            assert!(!s.origin_allowed(&h("null", sites)), "{sites:?}");
+        }
+        // A real origin must still be ours, whatever `Sec-Fetch-Site` claims.
+        assert!(!s.origin_allowed(&h("https://evil.example", &["same-origin"])));
+        assert!(!s.origin_allowed(&h("http://keystone.example", &["same-origin"])));
+        assert!(s.origin_allowed(&h("https://keystone.example", &["same-origin"])));
+        assert!(s.origin_allowed(&h("https://keystone.example", &["cross-site"])));
+        // Missing passes, as before (non-browser clients send no `Origin`).
+        assert!(s.origin_allowed(&HeaderMap::new()));
+        // Duplicate `Origin` headers are refused, `null` ones too.
+        let mut two = h("null", &["same-origin"]);
+        two.append(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!s.origin_allowed(&two));
+        // `/mcp` refuses `null` even same-origin.
+        assert!(!s.mcp_origin_allowed(&h("null", &["same-origin"])));
     }
 
     #[test]

@@ -830,8 +830,9 @@ pub struct ConsentForm {
 }
 
 /// `POST /oauth/consent`: the user's decision. Needs the flow cookie, its CSRF token and (when
-/// the browser sends one) this server's own `Origin`. Allow issues a code and redirects to the
-/// client; deny redirects with `access_denied`.
+/// the browser sends one) this server's own `Origin`, or a same-origin `null`
+/// ([`Settings::origin_allowed`](super::Settings::origin_allowed)). Allow issues a code and
+/// redirects to the client; deny redirects with `access_denied`.
 pub async fn consent(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,

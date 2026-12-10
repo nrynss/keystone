@@ -577,7 +577,12 @@ first and last sign-in) are kept.
 * **`Host`** must be the public host (any port, since the proxy may pass one). The one exception
   is a loopback `Host` for `GET /healthz`, for the container's health check; every other path on
   a loopback or foreign `Host` is 403 `forbidden_host`.
-* **`Origin`**, when present, must be `https://HOST` exactly, else 403 (`/mcp`, consent, logout).
+* **`Origin`**, when present, must be `https://HOST` exactly, else 403 (`/mcp`, consent, the
+  sign-in forms, logout). One exception, on the forms only: `Origin: null` passes when
+  `Sec-Fetch-Site` is exactly `same-origin`. A browser sends `null` for a same-origin form POST
+  from a page whose referrer policy is `no-referrer` (Chromium did, before the pages were
+  `same-origin`), and a page cannot forge `Sec-Fetch-Site`. `null` with any other or no
+  `Sec-Fetch-Site` is refused; `/mcp` refuses `null` always (nothing legitimate sends it there).
 * **`Host`** must name a numeric port if it names one (`HOST:http` is 403).
 * **`X-Forwarded-*` and `Forwarded` are ignored entirely.** The external URL is configuration
   (`https://` + `--public-host`), not something a request can claim, so a spoofed
@@ -621,7 +626,10 @@ first and last sign-in) are kept.
   servers, and Claude Code is not a browser, so nothing needs CORS; MCP clients that run in a
   browser are not supported.
 * Pages carry a CSP with script and style hashes, `frame-ancestors 'none'` and a per-page
-  `form-action`; every response is `no-store`, `nosniff`, `no-referrer`, `X-Frame-Options: DENY`.
+  `form-action`; every response is `no-store`, `nosniff`, `X-Frame-Options: DENY`. Pages are
+  `Referrer-Policy: same-origin`, so their forms post with a real `Origin` (under `no-referrer`
+  a browser sends `Origin: null`) and nothing leaks cross-site; JSON and redirects are
+  `no-referrer`.
 
 ### Configuration
 
