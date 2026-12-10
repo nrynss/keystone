@@ -11,7 +11,8 @@ keystone serve --data data --addr 127.0.0.1:7878   # then open http://127.0.0.1:
 ```
 
 `keystone serve --stdio --student ID` runs the MCP server and this dashboard together in one
-process (`docs/mcp.md`); MCP tool results link to its pages.
+process (`docs/mcp.md`); MCP tool results link to its pages. The student page is described under
+[The page](#the-page) below, in the order a student meets it.
 
 **Public mode** (`keystone serve --http --public-host HOST`, `docs/mcp.md`, *Hosted*) serves the
 same page and API on the public host, behind GitHub sign-in (`/auth/login`, a
@@ -42,7 +43,7 @@ All `GET` / `HEAD`, JSON, built from the named read queries (other methods recei
 | `/api/students/{id}/concepts` | `{"student", "concepts": [{id, name, status, dependents}], "edges": [{from, to}]}` |
 | `/api/students/{id}/concepts/{cid}` | the concept, `history`, and transitive `prerequisites` / `dependents` |
 | `/api/students/{id}/answers?limit=N` | `{"student", "total", "answers"}`, newest first (default 200, at most 1000) |
-| `/api/students/{id}/panels?concept=ID` | read-only study, risk, due, question prompts, mastery history and selected concept gates |
+| `/api/students/{id}/panels?concept=ID` | read-only study, risk, due, question prompts, mastery history, a per-concept mastery checklist for every concept (`checklists`), and the selected concept's gates (`why`) |
 | `/api/students/{id}/events` | server-sent events (below) |
 
 Errors: `{"code", "error"}` with 400 `bad_student_id`, 404 `not_found`, 403 `forbidden_host`,
@@ -114,7 +115,127 @@ Without that, an open stream would hold the HTTP server open indefinitely and pr
 index.html`) on `@nrynss/chaaya` 0.6: `createApi` with a `parseError` for our error body,
 `createEventStream` (named SSE over `fetch`, not `EventSource`) with `catchUp` refetching the
 snapshot on every open, `reactive`/`attach`, the three-state `theme`, and the token contract with
-Keystone's own values in `web/src/app.css`. Answers are rendered as text only.
+Keystone's own values in `web/src/app.css`. Answers are rendered as text only. The page keeps
+that subscription (`web/src/lib/live.ts`): every rebuilt panel below still refreshes on a change
+event, on reconnect, and once a minute so newly due reviews appear.
+
+### Order on the page
+
+The page answers three student questions first — what to do today, how close each topic is, and
+what unlocks next — then shows everything else. All of the derivations are pure functions in
+`web/src/lib/format.ts` (`buildToday`, `groupTopics`, `unlocksNext`, `formatChecklist`,
+`topicNotes`, `progressByDay`), unit-tested without a browser.
+
+**1. Today.** One sentence and a short list. Due checks (`due`, stored and projected elapsed
+reviews alike) come first, then the ready-to-study frontier (`study`: not mastered, every direct
+prerequisite mastered, server-ordered). Each item's reason comes from that topic's checklist:
+days still needed (`2 more days to master …`), spacing still needed, questions or score points
+still needed, or that one more good answer should master it. A topic in its post-slip rest
+(`cooldown`) is not offered today, and neither is a topic already practised today whose only
+remaining gate is another distinct day — both instead set the next useful day, and the sentence
+says when to come back (`Nothing useful to answer today. Come back on …`). With no topics, with
+everything mastered and nothing due, or with everything still blocked behind a prerequisite, the
+sentence says so plainly. The section ends with the shared call to action, exactly:
+`Open your assistant and say Keystone review` (the `ASSISTANT_CTA` constant in
+`web/src/lib/format.ts`).
+
+**2. Your topics.** One row per concept, grouped. Stored statuses map to student groups and
+words as follows (the mapping is `topicGroupOf`/`PLAIN_STATUS` in `format.ts`):
+
+| stored status | student group | shown as |
+|---|---|---|
+| `practising`, `seen`, `slipped` | Practising | Practising / Started / Needs practice again |
+| `not_started` | Ready to start if every direct prerequisite is mastered-like, else Not ready yet | Not started yet |
+| `mastered`, `due` | Mastered | Mastered / Mastered, due for a check |
+
+"Mastered-like" includes the snapshot's projected due topics (elapsed review not yet written).
+A Not ready yet row names the direct prerequisites still to master. Each row shows the plain
+status word and, where the panels checklist is present, the checklist as progress —
+`Score 5/8 · Days 1/3 · Questions 2/2` from `score.current`/`required_mastered`,
+`distinct_days` and `distinct_questions` at the snapshot time (`mastery::evaluate_concept` for
+every concept, from correct Keystone-graded answers only — the same gates the selected
+concept's `why` reports).
+A mastered or due topic appends `— complete`. The next-step note derives from the same numbers:
+resting until a date, come back tomorrow for the next distinct day once practised today, answer
+today for the next distinct day, spacing still needed, due for a quick check, or — for a mastered
+topic — worth rechecking because a topic it needs first needs practice again (the panels `risk`
+list; the graph uses the full `risk_ids`). A slipped topic other topics need first says so. If an
+older panels response has no `checklists`, rows show the status word only.
+
+Selecting a topic opens its detail panel here: the same checklist and next-step note, what it
+needs first, what needs it later, and how it got here as plain stage-to-stage transitions (the
+stored reason text is not shown). Still-to-master blockers come from `why.blocking_chains` roots.
+
+**3. What unlocks next.** For every not-yet-mastered topic whose direct prerequisites are all
+mastered-like except a set of one to three, mastering exactly that set unlocks it; topics are
+grouped by that exact set (`Master Alpha and Beta and you unlock …`), closest sets first, first
+three groups shown. It is derived from the concepts-and-edges response; no extra API field was
+needed (the checklist above was the one genuine gap, and is why `checklists` exists).
+
+**4. The map.** The concept graph, below the unlocks. Full topic names are wrapped onto several
+lines (never truncated), with the full name and status as the hover title and accessible name.
+Prerequisites are on the left, node size reflects how many topics need it, and the key uses the
+plain status words. A red outline means *worth rechecking*: a mastered topic a needed-first topic
+of which now needs practice again (the panels `risk_ids`, every such topic). The browser test
+records a wrong answer for Fractions and checks that its direct and transitive dependents become
+marked without a reload.
+[Screenshot after the simulated slip](media/concept-graph-slip.png)
+
+**5. History.** The answers table with plain columns — When, Topic, Question, Your answer,
+Result (correct / incorrect / ungraded; no grader column) — newest first, with the full total.
+Below it, progress by day in the store timezone: topics mastered that day, and topics that then
+needed practice again (transitions counted exactly as the old progress panel counted them;
+Keystone has no persisted study-session IDs).
+
+Dashboard GETs project elapsed reviews as due, so the study frontier matches MCP after it applies
+those reviews. The risk and load-bearing lists behind the notes show up to 20 entries each and
+report their full totals; `risk_ids` carries every marked topic for the map.
+
+**Empty states.** Every panel says when it fills:
+
+| panel | when empty, it says |
+|---|---|
+| Today | nothing to answer today (no topics yet / everything mastered / first master a Not ready yet topic), or the next useful day to come back on |
+| Your topics | no topics yet — topics appear when the assistant adds a chapter; each empty group says what appears there (topics started, topics ready, topics still waiting, topics mastered) |
+| Topic detail | nothing needed first / nothing needs it yet / no changes yet — each appears when such a topic or change exists |
+| What unlocks next | nothing is one step away yet; it fills in as soon as mastering a few topics would unlock another |
+| The map | no map yet; it appears once topics and what each needs first are added |
+| History (answers) | no answers yet; answers appear after the first session |
+| History (progress by day) | this fills in after a topic is mastered, or mastered and then needs practice again |
+
+### Developer details, and the words
+
+Every query disclosure sits behind one **Show developer details** checkbox in the page heading:
+off by default, remembered per browser in `localStorage` under `keystone-dashboard-dev-details`
+(`1`/`0`), and gating all disclosures at once (they are not rendered while it is off). When on,
+each disclosure shows the named read queries compiled from the query registry and POSIX-shell
+commands for Relate 1.6, using the panel snapshot's time and elapsed-due IDs and binding selected
+concept IDs as JSON parameters. For a different student store, replace `samples/algebra.rl` with
+the path to a copy of that store. If a writer holds the original file, close it first. Graph walks
+repeat layer queries with the newly reached IDs as the next frontier. Replay against the same
+unchanged store to match the displayed snapshot. The student-scoped panels response exposes a
+fixed allowlist of read query texts.
+
+Student words live in one place, `web/src/lib/format.ts` — the glossary `PLAIN_STATUS` and
+`TOPIC_GROUPS`, the grouping/checklist/today derivations, the `ASSISTANT_CTA` string above, and
+the developer-toggle key. Anything student-facing added later (notably #56) must reuse that
+glossary and that exact call-to-action wording rather than coining new terms.
+
+A Playwright test (`BANNED_TERMS` in `web/e2e/dashboard.spec.ts`) greps the rendered default
+view for internal words: `rests on`, `slipped`/`slipping`, `evidence`, `grader` (and the phrase
+`grader keystone`), `at risk`/`at-risk`, `load-bearing`, `Show the query` (default view only),
+and snake_case internal names such as `not_started` (`practising` stays: it is the student group
+word). The list is scoped so legitimate text does not false-positive: the brand *Keystone*
+(header, title, call to action) is allowed, and user data — a topic or material legitimately
+named with a word like "evidence", or text a student typed — is not chrome. The test therefore
+runs on the seeded demo students, whose names, prompts and answers contain none of the banned
+words; a store whose own words contain them would need the same scoping judgement, not a bigger
+denylist.
+
+**Outstanding owner check.** The structure above is built so a first-time student can answer
+"what today, how close, what next" in ten seconds, but that check on the owner's own record
+(27 concepts after a first real session) has **not** been done and must not be read as done;
+it needs the owner opening their dashboard and confirming.
 
 ### Building, and how the binary embeds it
 
@@ -138,37 +259,20 @@ cargo build --release
 ### Tests
 
 - Rust: `cargo test --test it dashboard::` (API, SSE, hardening, the page and its fallback; the
-  Done-when test is `sse_client_hears_an_answer_and_a_fresh_fetch_shows_it`).
+  Done-when test is `sse_client_hears_an_answer_and_a_fresh_fetch_shows_it`; the panels test
+  also asserts the per-concept `checklists`).
 - `cd web && npm test`: vitest (error parser, the live-refresh logic against the exact SSE bytes
-  the server writes, Chaaya's `contrastGate` and `checkTokens` on `app.css`). `npm run check` is
-  svelte-check.
+  the server writes, Chaaya's `contrastGate` and `checkTokens` on `app.css`, and the pure page
+  helpers in `format.ts`: status-to-group mapping, checklist formatting, today/next-day and
+  unlocks derivations). `npm run check` is svelte-check.
 - `cd web && npm run build && (cd .. && cargo build --example dashboard_demo --example
   public_demo) && npx playwright test`: drives the real binary in Chromium; a page loads a
   student, an answer is submitted by the writer, the page updates with no reload; axe finds no
-  serious violation in both themes. `e2e/public.spec.ts` runs public mode (`public_demo`) behind
-  a TLS proxy with a throwaway `openssl` certificate and submits Keystone's own sign-in, consent
-  and sign-out forms, checking the `Origin` and `Sec-Fetch-Site` Chromium sends, including from
-  pages forced to `no-referrer` (Chromium's `Origin: null`). The demo servers are started with
-  `timeout 120`.
-
-Dashboard GETs project elapsed reviews as due. The resulting study frontier matches MCP after it
-applies those reviews. The risk and load-bearing lists show up to 20 entries each and report their
-full totals. The panels response provides every at-risk concept ID in `risk_ids` for the graph.
-Prerequisites appear to the left, node size reflects transitive dependents, and labels identify
-each rung and at-risk node. The browser test records a wrong answer for Fractions and checks
-that both its direct and transitive dependents become marked without a reload.
-[Screenshot after the simulated slip](media/concept-graph-slip.png)
-
-The progress table groups recorded mastery gains and slips by study day in the store timezone.
-Keystone has no persisted study-session IDs, and MCP `progress` reports current totals.
-The page refreshes on change events and once a minute so newly due reviews appear.
-
-Each panel's query disclosure shows the named read queries compiled from the query registry and
-POSIX-shell commands for Relate 1.6. The commands use the panel snapshot's time and elapsed-due
-IDs, and bind selected concept IDs as JSON parameters. For a different student store, replace
-`samples/algebra.rl` with the path to a copy of that store. If a writer holds the original file,
-close it first. The disclosure describes how each panel turns the source rows into its view,
-including traversal, sorting, limits, grouping, and time calculations. Graph walks repeat
-layer queries with the newly reached IDs as the next frontier. Replay against the same unchanged
-store to match the displayed snapshot. The student-scoped panels response exposes a fixed
-allowlist of read query texts.
+  serious violation in both themes. `e2e/dashboard.spec.ts` also covers the new page order,
+  checklist progress, the developer toggle (off by default, remembered, revealing every query
+  disclosure), the banned-words default-view check, the mastered and slipped graph states, and
+  a zero-topic student fed by route interception (the demo seeds only `ann` and `graph-demo`).
+  `e2e/public.spec.ts` runs public mode (`public_demo`) behind a TLS proxy with a throwaway
+  `openssl` certificate and submits Keystone's own sign-in, consent and sign-out forms, checking
+  the `Origin` and `Sec-Fetch-Site` Chromium sends, including from pages forced to `no-referrer`
+  (Chromium's `Origin: null`). The demo servers are started with `timeout 120`.

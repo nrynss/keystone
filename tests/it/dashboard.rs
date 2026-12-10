@@ -817,6 +817,21 @@ async fn panels_match_study_reads_and_do_not_write() {
     assert_eq!(body["study"][0]["concept_id"], "fractions");
     assert_eq!(body["questions"][0]["prompt"], "What is 1/2 as a decimal?");
     assert_eq!(body["why"]["gates"]["distinct_days"]["current"], 0);
+    // Every concept carries its own checklist at the snapshot time, in the same shape as
+    // `why.gates`, so the page can show "score 0/8 · days 0/3 · questions 0/2" per topic.
+    let checklists = body["checklists"].as_array().unwrap();
+    assert_eq!(checklists.len(), 2);
+    let fractions = checklists
+        .iter()
+        .find(|c| c["concept_id"] == "fractions")
+        .expect("fractions checklist");
+    assert_eq!(fractions["score"]["current"], 0);
+    assert_eq!(fractions["score"]["required_mastered"], 8);
+    assert_eq!(fractions["distinct_days"]["current"], 0);
+    assert_eq!(fractions["distinct_days"]["required"], 3);
+    assert_eq!(fractions["distinct_questions"]["current"], 0);
+    assert_eq!(fractions["distinct_questions"]["required"], 2);
+    assert_eq!(fractions["cooldown"]["in_cooldown"], false);
     assert!(body["history"].as_array().unwrap().is_empty());
     assert!(!body.to_string().contains(SECRET));
     let (_, again) = get_json(&f.app, "/api/students/ann/panels?concept=fractions").await;

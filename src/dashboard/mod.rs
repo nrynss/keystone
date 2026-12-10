@@ -900,6 +900,34 @@ async fn panels(
         });
         let total_due = due.len();
         due.truncate(20);
+        // The per-topic mastery checklist ("score 5/8 · days 1/3 · questions 2/2") for every
+        // concept, evaluated at the same snapshot time as the rest of the panels. `why` below
+        // still gives the selected concept's gates in full; this exposes the same gate numbers
+        // for all topics so the page need not refetch (or guess from the newest 100 answers).
+        let mut checklists = Vec::with_capacity(concepts.len());
+        for c in &concepts {
+            let cid = c["id"].as_str().unwrap_or_default();
+            let r = crate::mastery::evaluate_concept(conn, cid, &now)?;
+            checklists.push(json!({"concept_id": cid,
+                "distinct_days": {"current": r.distinct_days,
+                    "required": crate::mastery::MIN_DISTINCT_DAYS,
+                    "met": r.distinct_days >= crate::mastery::MIN_DISTINCT_DAYS},
+                "distinct_questions": {"current": r.distinct_questions,
+                    "required": crate::mastery::MIN_DISTINCT_QUESTIONS,
+                    "met": r.distinct_questions >= crate::mastery::MIN_DISTINCT_QUESTIONS},
+                "spread": {"current_secs": r.concept_span_secs,
+                    "required_secs": r.required_span_secs,
+                    "met": r.spread_met},
+                "score": {"current": r.score,
+                    "required_practising": crate::mastery::PRACTISING_SCORE,
+                    "required_mastered": crate::mastery::MASTERED_SCORE,
+                    "practising_met": r.score >= crate::mastery::PRACTISING_SCORE,
+                    "mastered_met": r.score >= crate::mastery::MASTERED_SCORE,
+                    "slips": r.slips},
+                "cooldown": {"in_cooldown": r.in_cooldown,
+                    "cooldown_until": r.cooldown_until,
+                    "required_hours": crate::mastery::COOLDOWN_HOURS}}));
+        }
         let why = if let Some(cid) = selected {
             match crate::study::why(conn, &cid, &now) {
                 Ok(r) => {
@@ -946,6 +974,7 @@ async fn panels(
                     "total_due":total_due,
                     "history":history,
                     "timezone":timezone,
+                    "checklists":checklists,
                     "why":why,
                     "questions":questions}))
     })

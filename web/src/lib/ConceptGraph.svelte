@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { ConceptSummary, Edge } from "./types";
-  import { statusLabel } from "./format";
+  import { statusLabel, wrapLabel } from "./format";
   let { concepts, edges, riskIds, student, selected }: { concepts: ConceptSummary[]; edges: Edge[]; riskIds: string[]; student: string; selected: string | null } = $props();
+  const ROW_H = 170;
   const layout = $derived.by(() => {
     const depths = new Map(concepts.map(c => [c.id, 0]));
     const remaining = new Map(concepts.map(c => [c.id, 0]));
@@ -25,35 +26,40 @@
     const nodes = concepts.map(c => {
       const depth = depths.get(c.id) ?? 0, row = rows.get(depth) ?? 0;
       rows.set(depth, row + 1);
-      return { ...c, x: 110 + depth * 220, y: 70 + row * 130, radius: 22 + 16 * Math.sqrt(c.dependents / maxDependents) };
+      const radius = 22 + 16 * Math.sqrt(c.dependents / maxDependents);
+      const lines = wrapLabel(c.name);
+      return { ...c, x: 110 + depth * 220, y: 50 + row * ROW_H, radius, lines, linesY: 50 + row * ROW_H + radius + 20 };
     });
     const byId = new Map(nodes.map(n => [n.id, n]));
     return { nodes, lines: edges.flatMap(e => {
       const from = byId.get(e.from), to = byId.get(e.to);
       return from && to ? [{ from, to }] : [];
-    }), width: Math.max(360, 220 * (Math.max(0, ...depths.values()) + 1)), height: 130 * Math.max(1, ...rows.values()) + 25 };
+    }), width: Math.max(360, 220 * (Math.max(0, ...depths.values()) + 1)), height: ROW_H * Math.max(1, ...rows.values()) + 30 };
   });
   const risk = $derived(new Set(riskIds));
+  const nodeLabel = (n: { name: string; status: string; dependents: number; id: string }) =>
+    `${n.name}: ${risk.has(n.id) ? "worth rechecking, " : ""}${statusLabel(n.status)}, needed by ${n.dependents} other ${n.dependents === 1 ? "topic" : "topics"}`;
 </script>
 {#if !concepts.length}
-  <p class="muted">No concepts yet.</p>
+  <p class="muted">No map yet. The map appears once topics and what each one needs first are added.</p>
 {:else}
-  <p class="explanation">Prerequisites are on the left. Larger circles support more concepts; red outlines mark at-risk mastered concepts.</p>
-  <div class="legend" aria-label="Graph status legend">
+  <p class="explanation">Topics on the left are needed first. Bigger circles are needed by more topics. A red outline means worth rechecking: a topic it needs first needs practice again.</p>
+  <div class="legend" aria-label="Map key">
     {#each ["not_started", "seen", "practising", "mastered", "slipped", "due"] as status}
       <span><i class={status}></i>{statusLabel(status)}</span>
     {/each}
-    <span><i class="risk"></i>at risk</span>
+    <span><i class="risk"></i>worth rechecking</span>
   </div>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex: the region can be scrolled with a keyboard -->
-  <div class="graph-scroll" tabindex="0" role="region" aria-label="Scrollable concept graph">
-    <svg viewBox={`0 0 ${layout.width} ${layout.height}`} width={layout.width} height={layout.height} aria-label="Concept graph, prerequisites to the left">
+  <div class="graph-scroll" tabindex="0" role="region" aria-label="Scrollable topic map">
+    <svg viewBox={`0 0 ${layout.width} ${layout.height}`} width={layout.width} height={layout.height} aria-label="Topic map, topics needed first on the left">
       {#each layout.lines as line}<line x1={line.to.x} y1={line.to.y} x2={line.from.x} y2={line.from.y} />{/each}
       {#each layout.nodes as node (node.id)}
-        <a href={`/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(node.id)}`} aria-label={`${node.name.length > 23 ? node.name.slice(0, 22) + "…" : node.name} ${risk.has(node.id) ? "At risk" : statusLabel(node.status)}${node.name.length > 23 ? `, ${node.name}` : ""}${risk.has(node.id) ? `, ${statusLabel(node.status)}` : ""}, ${node.dependents} dependents`} aria-current={selected === node.id ? "true" : undefined} data-testid={`graph-node-${node.id}`} data-risk={risk.has(node.id)}>
+        <a href={`/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(node.id)}`} aria-label={nodeLabel(node)} aria-current={selected === node.id ? "true" : undefined} data-testid={`graph-node-${node.id}`} data-risk={risk.has(node.id)}>
+          <title>{nodeLabel(node)}</title>
           <circle class={`${node.status} ${risk.has(node.id) ? "risk" : ""}`} cx={node.x} cy={node.y} r={node.radius} />
-          <text x={node.x} y={node.y + 54} text-anchor="middle">{node.name.length > 23 ? node.name.slice(0, 22) + "…" : node.name}</text>{" "}
-          <text class:risk-label={risk.has(node.id)} class="status-label" x={node.x} y={node.y + 70} text-anchor="middle">{risk.has(node.id) ? "At risk" : statusLabel(node.status)}</text>
+          <text x={node.x} y={node.linesY} text-anchor="middle">{#each node.lines as line, i}<tspan x={node.x} dy={i === 0 ? 0 : 16}>{line}</tspan>{/each}</text>{" "}
+          <text class:risk-label={risk.has(node.id)} class="status-label" x={node.x} y={node.linesY + node.lines.length * 16 + 4} text-anchor="middle">{risk.has(node.id) ? "worth rechecking" : statusLabel(node.status)}</text>
         </a>
       {/each}
     </svg>

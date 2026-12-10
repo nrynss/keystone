@@ -1,6 +1,38 @@
-/** "not_started" as "not started". */
+import type { Checklist, ConceptSummary, Edge, Status } from "./types";
+
+/**
+ * Plain student words for the dashboard. This module is the one glossary for the student
+ * page: status words, topic groups, the assistant call to action and the developer-toggle
+ * storage key live here so other student-facing surfaces (for example #56) reuse the same
+ * words instead of inventing new ones. Internal names stay in the API and in attributes
+ * (`data-status`, CSS classes); they are never shown as text.
+ */
+
+/** The shared call to action. #56 must reuse this exact wording; see docs/dashboard.md. */
+export const ASSISTANT_CTA = "Open your assistant and say Keystone review";
+
+/** localStorage key remembering the one developer toggle (off by default). */
+export const DEV_DETAILS_KEY = "keystone-dashboard-dev-details";
+
+/** Whether a stored developer-toggle value means on. Anything else (including absent) is off. */
+export function parseDevFlag(value: string | null | undefined): boolean {
+  return value === "1" || value === "true";
+}
+
+/** Student words for each stored status. `slipped` is "needs practice again"; `due` is a
+ * mastered topic whose next check is due. */
+export const PLAIN_STATUS: Record<Status, string> = {
+  not_started: "Not started yet",
+  seen: "Started",
+  practising: "Practising",
+  mastered: "Mastered",
+  slipped: "Needs practice again",
+  due: "Mastered, due for a check"
+};
+
+/** "not_started" as "Not started yet"; an unknown status falls back to spaced words. */
 export function statusLabel(status: string | null | undefined): string {
-  return (status ?? "unknown").replaceAll("_", " ");
+  return PLAIN_STATUS[status as Status] ?? (status ?? "unknown").replaceAll("_", " ");
 }
 
 /** An ISO timestamp as local date and time, or the original text if it is not a date. */
@@ -8,6 +40,55 @@ export function when(iso: string | null | undefined): string {
   if (!iso) return "never";
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+/** The calendar day (`yyyy-mm-dd`) of an instant in `timezone`, for comparing with the
+ * store-local `day` an answer was recorded on. Falls back to the UTC date. */
+export function localDay(iso: string, timezone?: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(d);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+/** A short local date for a note ("3 Dec 2026"), in the store timezone when given. */
+export function dayLabel(iso: string | null | undefined, timezone?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  try {
+    return d.toLocaleDateString(undefined, { timeZone: timezone, day: "numeric", month: "short", year: "numeric" });
+  } catch {
+    return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  }
+}
+
+function addDaysIso(iso: string, days: number): string {
+  const d = new Date(iso);
+  d.setTime(d.getTime() + days * 86_400_000);
+  return d.toISOString();
+}
+
+/** "A", "A and B", "A, B and C". */
+export function joinNames(names: readonly string[]): string {
+  if (names.length === 0) return "";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+function plural(n: number, one: string, many: string): string {
+  return n === 1 ? one : many;
 }
 
 /** What an answer's `correct` flag means, in words. Null is an ungraded free-text answer. */
@@ -39,4 +120,413 @@ export function failureText(failure: { code: string; message: string }, student:
     default:
       return `Could not load: ${failure.message}`;
   }
+}
+
+/** Direct prerequisites by dependent id, from the edges (`from` needs `to` first). */
+export function directPrerequisites(
+  concepts: readonly ConceptSummary[],
+  edges: readonly Edge[]
+): Map<string, string[]> {
+  const known = new Set(concepts.map((c) => c.id));
+  const out = new Map<string, string[]>(concepts.map((c) => [c.id, []]));
+  for (const e of edges) {
+    if (known.has(e.from) && known.has(e.to)) out.get(e.from)?.push(e.to);
+  }
+  for (const list of out.values()) list.sort();
+  return out;
+}
+
+/** Concepts that count as mastered for readiness: stored mastered or due, plus any the
+ * panels snapshot projects as due (its review interval has elapsed but is not yet written). */
+export function masteredLikeIds(
+  concepts: readonly ConceptSummary[],
+  projectedDueIds: readonly string[] = []
+): Set<string> {
+  const out = new Set<string>();
+  for (const c of concepts) if (c.status === "mastered" || c.status === "due") out.add(c.id);
+  for (const id of projectedDueIds) out.add(id);
+  return out;
+}
+
+export type TopicGroup = "practising" | "ready" | "not-ready" | "mastered";
+
+/** Student group labels, in page order. */
+export const TOPIC_GROUPS: { id: TopicGroup; label: string; empty: string }[] = [
+  {
+    id: "practising",
+    label: "Practising",
+    empty: "Topics you have started practising will appear here."
+  },
+  {
+    id: "ready",
+    label: "Ready to start",
+    empty: "Topics with nothing left to master first will appear here."
+  },
+  {
+    id: "not-ready",
+    label: "Not ready yet",
+    empty: "Topics still waiting on an earlier topic will appear here."
+  },
+  {
+    id: "mastered",
+    label: "Mastered",
+    empty: "Topics you have mastered will appear here."
+  }
+];
+
+/**
+ * Maps a stored status to a student group. `mastered` and `due` (mastered, review due) are
+ * Mastered; `seen`, `practising` and `slipped` (needs practice again) are Practising — the
+ * student has started them; a `not_started` topic is Ready to start when every topic it
+ * needs first is mastered, otherwise Not ready yet.
+ */
+export function topicGroupOf(status: Status, ready: boolean): TopicGroup {
+  switch (status) {
+    case "mastered":
+    case "due":
+      return "mastered";
+    case "seen":
+    case "practising":
+    case "slipped":
+      return "practising";
+    case "not_started":
+      return ready ? "ready" : "not-ready";
+    default:
+      return ready ? "ready" : "not-ready";
+  }
+}
+
+export interface TopicRow {
+  concept: ConceptSummary;
+  /** Direct prerequisites not yet mastered, by name — what to master first. */
+  missingNames: string[];
+}
+
+export interface TopicSection {
+  id: TopicGroup;
+  label: string;
+  empty: string;
+  topics: TopicRow[];
+}
+
+/** The student's topics grouped for the page. Groups always appear in TOPIC_GROUPS order;
+ * rows are sorted by topic name. */
+export function groupTopics(
+  concepts: readonly ConceptSummary[],
+  edges: readonly Edge[],
+  projectedDueIds: readonly string[] = []
+): TopicSection[] {
+  const byId = new Map(concepts.map((c) => [c.id, c]));
+  const done = masteredLikeIds(concepts, projectedDueIds);
+  const prereqs = directPrerequisites(concepts, edges);
+  const sections: TopicSection[] = TOPIC_GROUPS.map((g) => ({ ...g, topics: [] }));
+  const sorted = [...concepts].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  for (const concept of sorted) {
+    const missing = (prereqs.get(concept.id) ?? [])
+      .filter((id) => !done.has(id))
+      .map((id) => byId.get(id)?.name ?? id);
+    const ready = missing.length === 0;
+    const group = topicGroupOf(concept.status, ready);
+    sections.find((s) => s.id === group)?.topics.push({ concept, missingNames: missing });
+  }
+  return sections;
+}
+
+/** Checklists by concept id, from a panels response (absent on older responses). */
+export function checklistById(checklists: readonly Checklist[] | undefined): Map<string, Checklist> {
+  return new Map((checklists ?? []).map((c) => [c.concept_id, c]));
+}
+
+/**
+ * The mastery checklist as plain progress: "Score 5/8 · Days 1/3 · Questions 2/2".
+ * A mastered (or review-due) topic appends "— complete". Empty when no checklist is known.
+ */
+export function formatChecklist(
+  checklist: Checklist | undefined | null,
+  status?: Status | string
+): string {
+  if (!checklist) return "";
+  const text =
+    `Score ${checklist.score.current}/${checklist.score.required_mastered}` +
+    ` · Days ${checklist.distinct_days.current}/${checklist.distinct_days.required}` +
+    ` · Questions ${checklist.distinct_questions.current}/${checklist.distinct_questions.required}`;
+  return status === "mastered" || status === "due" ? `${text} — complete` : text;
+}
+
+export interface TopicNoteInput {
+  status: Status | string;
+  checklist?: Checklist | null;
+  /** Names of direct prerequisites still to master. */
+  missingNames?: readonly string[];
+  /** Whether the student already answered this topic on the snapshot day. */
+  practisedToday?: boolean;
+  /** Whether a check of this mastered topic is due today. */
+  dueToday?: boolean;
+  /** Names of earlier topics that need practice again (for a mastered topic). */
+  recheckNames?: readonly string[];
+  timezone?: string;
+}
+
+/**
+ * The one next step for a topic row, in plain words, derived from its checklist: what is
+ * still missing (days, spacing, score), whether it is resting, or when to come back.
+ * At most one sentence per concern, in the order: master prerequisites first, resting,
+ * come back tomorrow, answer today for the next day, spacing, then review/recheck notes.
+ */
+export function topicNotes(input: TopicNoteInput): string[] {
+  const notes: string[] = [];
+  const cl = input.checklist ?? undefined;
+  if (input.missingNames?.length) {
+    notes.push(`Master ${joinNames(input.missingNames)} first.`);
+  }
+  if (cl?.cooldown.in_cooldown && cl.cooldown.cooldown_until) {
+    notes.push(`Resting until ${dayLabel(cl.cooldown.cooldown_until, input.timezone)}.`);
+  } else if (cl && cl.distinct_days.current < cl.distinct_days.required) {
+    if (input.practisedToday) {
+      notes.push(
+        `Come back tomorrow for day ${cl.distinct_days.current + 1} of ${cl.distinct_days.required}.`
+      );
+    } else if (input.status === "practising" || input.status === "seen" || input.status === "slipped") {
+      notes.push(
+        `Answer today for day ${cl.distinct_days.current + 1} of ${cl.distinct_days.required}.`
+      );
+    }
+  }
+  if (
+    cl &&
+    !cl.spread.met &&
+    cl.distinct_days.met &&
+    cl.distinct_questions.met &&
+    cl.score.mastered_met &&
+    !(input.missingNames?.length)
+  ) {
+    const left = Math.ceil(Math.max(0, cl.spread.required_secs - cl.spread.current_secs) / 86_400);
+    notes.push(`Needs ${left} more ${plural(left, "day", "days")} of spacing before it counts as mastered.`);
+  }
+  if ((input.status === "mastered" || input.status === "due") && input.dueToday) {
+    notes.push("Due for a quick check today.");
+  }
+  if (input.recheckNames?.length) {
+    notes.push(`Worth rechecking — ${joinNames(input.recheckNames)} needs practice again first.`);
+  }
+  return notes;
+}
+
+export interface TodayItem {
+  id: string;
+  name: string;
+  reason: string;
+  kind: "due" | "study";
+}
+
+export interface TodayPlan {
+  sentence: string;
+  items: TodayItem[];
+  /** ISO instant of the next useful day, when nothing is useful today; otherwise null. */
+  nextDay: string | null;
+}
+
+export interface StudyLike {
+  concept_id: string;
+  name: string;
+  status: Status | string;
+  last_practiced_at?: string | null;
+}
+
+/**
+ * What to answer today. Due checks come first, then the ready-to-study frontier from the
+ * panels snapshot, each with the reason its checklist gives (more days, more spacing,
+ * points or questions still needed). A topic resting after needing practice again, or one
+ * whose only remaining gate is another day and which was already practised today, is not a
+ * today item; it sets the next useful day instead. Pure: pass the snapshot time, the store
+ * timezone and the answers' recorded days in.
+ */
+export function buildToday(input: {
+  concepts: readonly ConceptSummary[];
+  study: readonly StudyLike[];
+  due: readonly { concept_id: string; name: string }[];
+  checklists?: readonly Checklist[];
+  answers?: readonly { concept_id: string; day: string }[];
+  nowIso: string;
+  timezone?: string;
+}): TodayPlan {
+  const tz = input.timezone;
+  const today = localDay(input.nowIso, tz);
+  const byId = checklistById(input.checklists);
+  const practisedToday = (id: string, lastPracticedAt?: string | null) =>
+    (input.answers ?? []).some((a) => a.concept_id === id && a.day === today) ||
+    (!!lastPracticedAt && localDay(lastPracticedAt, tz) === today);
+
+  const items: TodayItem[] = [];
+  const seen = new Set<string>();
+  for (const d of input.due) {
+    if (seen.has(d.concept_id)) continue;
+    seen.add(d.concept_id);
+    items.push({ id: d.concept_id, name: d.name, reason: "Mastered earlier and due for a quick check today.", kind: "due" });
+  }
+
+  let nextDay: string | null = null;
+  const waitUntil = (iso: string | null | undefined) => {
+    if (iso && (!nextDay || iso < nextDay)) nextDay = iso;
+  };
+
+  for (const item of input.study) {
+    if (seen.has(item.concept_id)) continue;
+    const cl = byId.get(item.concept_id);
+    if (cl?.cooldown.in_cooldown) {
+      waitUntil(cl.cooldown.cooldown_until);
+      continue;
+    }
+    const already = practisedToday(item.concept_id, item.last_practiced_at);
+    let reason: string;
+    if (!cl) {
+      reason = "Ready to practise today.";
+    } else {
+      const daysLeft = cl.distinct_days.required - cl.distinct_days.current;
+      const questionsLeft = cl.distinct_questions.required - cl.distinct_questions.current;
+      const scoreLeft = cl.score.required_mastered - cl.score.current;
+      if (already && daysLeft > 0 && questionsLeft <= 0 && scoreLeft <= 0) {
+        // Another answer today cannot add a distinct day, and every other gate is met.
+        waitUntil(addDaysIso(input.nowIso, 1));
+        continue;
+      }
+      if (daysLeft > 0) {
+        reason = `${daysLeft} more ${plural(daysLeft, "day", "days")} to master ${item.name}.`;
+      } else if (!cl.spread.met) {
+        const left = Math.ceil(Math.max(0, cl.spread.required_secs - cl.spread.current_secs) / 86_400);
+        reason = `${item.name} needs ${left} more ${plural(left, "day", "days")} of spacing to master.`;
+      } else if (questionsLeft > 0) {
+        reason = `${questionsLeft} more ${plural(questionsLeft, "question", "questions")} needed to master ${item.name}.`;
+      } else if (scoreLeft > 0) {
+        reason = `${scoreLeft} more ${plural(scoreLeft, "point", "points")} needed to master ${item.name}.`;
+      } else {
+        reason = `One more good answer should master ${item.name}.`;
+      }
+    }
+    seen.add(item.concept_id);
+    items.push({ id: item.concept_id, name: item.name, reason, kind: "study" });
+  }
+
+  if (items.length) {
+    return {
+      sentence: `You have ${items.length} ${plural(items.length, "topic", "topics")} to answer today.`,
+      items,
+      nextDay: null
+    };
+  }
+  if (nextDay) {
+    return { sentence: `Nothing useful to answer today. Come back on ${dayLabel(nextDay, tz)}.`, items, nextDay };
+  }
+  if (input.concepts.length === 0) {
+    return { sentence: "Nothing to answer today — there are no topics yet.", items, nextDay: null };
+  }
+  if (input.concepts.every((c) => c.status === "mastered" || c.status === "due")) {
+    return {
+      sentence: "Nothing to answer today — everything here is mastered and nothing is due.",
+      items,
+      nextDay: null
+    };
+  }
+  return {
+    sentence: "Nothing useful to answer today — first master a topic marked “Not ready yet” below.",
+    items,
+    nextDay: null
+  };
+}
+
+export interface UnlockGroup {
+  /** Topics to master, by name. */
+  missingNames: string[];
+  /** Topics those unlock, by name. */
+  unlockNames: string[];
+  unlockIds: string[];
+}
+
+/**
+ * What unlocks next: not-yet-mastered topics whose direct prerequisites are mastered
+ * except for a small set (one to three topics). Mastering exactly that set unlocks them.
+ * Groups are ordered by set size, then by name, so the closest unlocks come first.
+ */
+export function unlocksNext(
+  concepts: readonly ConceptSummary[],
+  edges: readonly Edge[],
+  projectedDueIds: readonly string[] = []
+): UnlockGroup[] {
+  const byId = new Map(concepts.map((c) => [c.id, c]));
+  const done = masteredLikeIds(concepts, projectedDueIds);
+  const prereqs = directPrerequisites(concepts, edges);
+  const groups = new Map<string, { missingIds: string[]; unlockIds: string[] }>();
+  for (const c of concepts) {
+    if (done.has(c.id)) continue;
+    const missing = (prereqs.get(c.id) ?? []).filter((id) => !done.has(id)).sort();
+    if (missing.length === 0 || missing.length > 3) continue;
+    const key = missing.join("\n");
+    const group = groups.get(key) ?? { missingIds: missing, unlockIds: [] };
+    group.unlockIds.push(c.id);
+    groups.set(key, group);
+  }
+  const name = (id: string) => byId.get(id)?.name ?? id;
+  return [...groups.values()]
+    .map((g) => ({
+      missingIds: g.missingIds,
+      unlockIds: [...g.unlockIds].sort((a, b) => name(a).localeCompare(name(b)))
+    }))
+    .sort((a, b) => a.missingIds.length - b.missingIds.length || a.missingIds.join().localeCompare(b.missingIds.join()))
+    .map((g) => ({
+      missingNames: g.missingIds.map(name),
+      unlockNames: g.unlockIds.map(name),
+      unlockIds: g.unlockIds
+    }));
+}
+
+/**
+ * Mastery gained and lost by study day, for the History section: transitions to mastered
+ * (not from a due review) count as gained; transitions from mastered or due to needing
+ * practice again count as lost. Days are the store-local days the panels already carry.
+ */
+export function progressByDay(
+  history: readonly { day: string; from: string; to: string }[]
+): [string, { mastered: number; lost: number }][] {
+  const days = new Map<string, { mastered: number; lost: number }>();
+  for (const h of history) {
+    const gained = h.to === "mastered" && h.from !== "due";
+    const lost = h.to === "slipped" && (h.from === "mastered" || h.from === "due");
+    if (!gained && !lost) continue;
+    const counts = days.get(h.day) ?? { mastered: 0, lost: 0 };
+    if (gained) counts.mastered++;
+    if (lost) counts.lost++;
+    days.set(h.day, counts);
+  }
+  return [...days].sort(([a], [b]) => a.localeCompare(b));
+}
+
+/** Wrap a topic name into lines of at most `maxChars` characters, splitting long words. */
+export function wrapLabel(name: string, maxChars = 18): string[] {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = "";
+  const pushLong = (word: string) => {
+    let rest = word;
+    while (rest.length > maxChars) {
+      lines.push(rest.slice(0, maxChars));
+      rest = rest.slice(maxChars);
+    }
+    line = rest;
+  };
+  for (const word of words) {
+    if (word.length > maxChars) {
+      if (line) lines.push(line);
+      line = "";
+      pushLong(word);
+    } else if (!line) {
+      line = word;
+    } else if (line.length + 1 + word.length <= maxChars) {
+      line += ` ${word}`;
+    } else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.length ? lines : [name];
 }
