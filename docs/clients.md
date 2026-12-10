@@ -196,9 +196,10 @@ which the verified run used, is still read: 2.4.6 normalises it to the form abov
 **Known issues: opencode keeps Keystone running.** `opencode run` hands the work to opencode's
 background service, which starts Keystone and keeps it alive after the run ends (#12, finding 3).
 So Keystone keeps holding the store, and a separate `keystone serve` dashboard on the same data
-directory gets `store_in_use` (before this release, a bare `internal`). Use the dashboard inside
-the stdio process (the default; tool results link to it), as the one-process rule says. Untested ways to end it: `opencode service stop` stops the background
-service, and `--standalone` runs with a private server instead of the service.
+directory gets `store_in_use`. Use the dashboard inside the stdio process (the default; tool
+results link to it), as the one-process rule says. Untested ways to end it: `opencode service stop`
+stops the background service, and `--standalone` runs with a private server instead of the
+service.
 
 ### Gemini CLI
 

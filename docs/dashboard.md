@@ -63,8 +63,7 @@ dashboard of the process that holds the store (`--stdio` serves one, see
 still lists the student; `/events` opens without the store, so a stream may be open while the JSON
 is refused.
 
-A GET never creates a store: an
-unknown student (or a directory or symlink named `<id>.rl`) is a 404, checked via
+A GET never creates a store: an unknown student (or a directory or symlink named `<id>.rl`) is a 404, checked via
 `symlink_metadata` and opened via `StoreManager::existing_store` (which re-checks under the slot
 lock). Relate's `Database::open` has no open-without-create flag, so a file deleted in the
 microsecond between that lock-held check and `Database::open` would still create an empty store;
