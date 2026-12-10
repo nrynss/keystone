@@ -22,7 +22,9 @@ Two ways in:
 
 Mirrors the matrix in #12. **Verified** means a real client ran the full scripted session (add
 material, concepts and questions, answer, then `next_to_study`, `why`, `at_risk`, `progress`)
-with no tool errors. Everything else is **untested** until #12 says otherwise; its config below
+with no tool errors. **Connected** means the client signed in to the hosted server and called
+Keystone's tools, but the full scripted session has not been run yet. Everything else is
+**untested** until #12 says otherwise; its config below
 comes from the client's own `--help` or official docs, as cited.
 
 | Client | Transport | Status | Run |
@@ -34,10 +36,10 @@ comes from the client's own `--help` or official docs, as cited.
 | Gemini CLI | stdio | untested | |
 | Cursor | stdio | untested | |
 | VS Code | stdio | untested | |
-| Claude (web, Desktop, mobile) | remote connector | untested | needs the hosted deploy |
-| ChatGPT | remote connector | untested | needs the hosted deploy |
+| Claude (web, Desktop, mobile) | remote connector | **connected** | claude.ai in Vivaldi, 2026-12-10: DCR, GitHub sign-in, `next_to_study` and `add_concepts` |
+| ChatGPT | remote connector | **connected** | Web, 2026-12-10, only with a user-defined client (see ChatGPT, below) |
 | Gemini app | remote connector | untested | needs the hosted deploy |
-| Grok | remote connector | untested | needs the hosted deploy |
+| Grok | remote connector | **connected** | grok.com, 2026-12-10: DCR, GitHub sign-in, tools listed |
 | Claude Code, Codex CLI, Cursor | remote | untested | needs the hosted deploy |
 
 ## The one-process rule
@@ -302,8 +304,36 @@ then install it.
 **Check it connected:** type `@` in a prompt, pick the plugin, ask for `progress`, and expand the
 tool call to see its input and output.
 
-**Known issues:** ChatGPT treats every tool without a `readOnlyHint` annotation as a write and asks
-for confirmation by default; Keystone's tools carry no annotations yet, so expect a confirmation
+**Known issue: Dynamic Client Registration fails (2026-12-10).**
+- **Symptom.** With *Registration method* set to *Dynamic Client Registration (DCR)*, *Create*
+  fails with "Some app settings were rejected. Check the server URL or tunnel ID, icon, and
+  authentication settings".
+- **Where it fails.** ChatGPT reads Keystone's metadata correctly: the advanced settings show
+  every endpoint, including the Registration URL. But it never calls `/oauth/register`; the
+  server logs show only metadata reads. So the refusal happens inside ChatGPT, not at Keystone.
+- **Why CIMD is no help.** ChatGPT's own client document (`https://chatgpt.com/oauth/client.json`)
+  asks for `private_key_jwt`, and Keystone accepts public clients only. So turning on
+  `--cimd-origin https://chatgpt.com/oauth/` would not help either.
+
+**Workaround: register the client yourself.** Run this once. It prints a `client_id`:
+
+```sh
+curl -s -X POST https://keystone.nryn.dev/oauth/register -H 'content-type: application/json' \
+  -d '{"client_name":"ChatGPT","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}'
+```
+
+Then, in *OAuth advanced settings*:
+1. Set *Registration method* to *User-Defined OAuth Client*.
+2. Paste the `client_id`. Leave the secret empty, and set *Token endpoint auth method* to `none`.
+3. Keep the default scope `keystone`.
+4. *Create*, then *Connect*, within an hour. Keystone removes a registered client that has never
+   been used after an hour; once you have signed in, it is kept.
+
+The callback ChatGPT shows, `https://chatgpt.com/connector_platform_oauth_redirect`, must match
+the one registered.
+
+**Known issue: confirmations on reads.** ChatGPT treats every tool without a `readOnlyHint`
+annotation as a write and asks for confirmation by default; Keystone's tools carry no annotations yet, so expect a confirmation
 on reads too (you can remember the choice for the conversation).
 
 ### Gemini app
