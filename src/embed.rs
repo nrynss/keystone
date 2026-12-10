@@ -100,7 +100,7 @@ pub struct Calibration {
 
 impl Calibration {
     /// `BAAI/bge-small-en-v1.5`, measured: 20 concepts across four subjects, 20 student search
-    /// texts (`bge_calibration_with_the_real_model` in `tests/recall.rs`, `#[ignore]`d: it needs
+    /// texts (`bge_calibration_with_the_real_model` in `tests/it/recall.rs`, `#[ignore]`d: it needs
     /// the model in the local cache). Gibberish against any concept peaked at 0.654 and a concept
     /// of another subject at 0.652, while every true match sharing a word scored 0.707 or more
     /// (median 0.814) and paraphrases had a median of 0.752. So a hit must beat 0.66, just above

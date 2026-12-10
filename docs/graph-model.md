@@ -300,7 +300,7 @@ key is fixed when it is created; no query changes a key.
 Review scheduling tracks when a `mastered` concept needs a refresher without running a background timer:
 
 - **Interval and anchor.** Every `Concept` starts with `review_interval_days = 3` (`INITIAL_REVIEW_INTERVAL_DAYS`) and is capped at `36_500` days (`MAX_REVIEW_INTERVAL_DAYS`, so `interval * 86_400` never overflows). The review anchor is `last_correct_at`, falling back to `mastered_at` when `last_correct_at` is null. For concepts in `mastered` or `due` with an anchor, `due_at = anchor + review_interval_days * 86_400s` (`None` for all other statuses).
-- **Detecting due concepts (`due_for_review`, `list_due_for_review`).** Read-only (works on `schema::open_read_only`). Queries `mastered` concepts with a non-null anchor whose elapsed time `duration.inSeconds(anchor, datetime($now)).seconds >= review_interval_days * 86_400`, ordered by overdue elapsed time `(elapsed_secs - review_interval_days * 86_400)` descending and `c.id` ascending on ties. (To keep `tests/guards.rs::every_temporal_call_argument_in_a_registered_query_is_checkable` happy, the query branches on `c.last_correct_at IS NOT NULL` rather than passing `coalesce(...)` inside `duration.inSeconds`.)
+- **Detecting due concepts (`due_for_review`, `list_due_for_review`).** Read-only (works on `schema::open_read_only`). Queries `mastered` concepts with a non-null anchor whose elapsed time `duration.inSeconds(anchor, datetime($now)).seconds >= review_interval_days * 86_400`, ordered by overdue elapsed time `(elapsed_secs - review_interval_days * 86_400)` descending and `c.id` ascending on ties. (To keep `tests/it/guards.rs::every_temporal_call_argument_in_a_registered_query_is_checkable` happy, the query branches on `c.last_correct_at IS NOT NULL` rather than passing `coalesce(...)` inside `duration.inSeconds`.)
 - **Applying `mastered` -> `due` (`apply_due_reviews`).** Runs inside one transaction (`in_tx`, retrying write conflicts up to `graph::MAX_ATTEMPTS` and rolling back joined transactions with `Error::RolledBack` on error). For each due concept returned by `list_due_for_review(conn, now)`, evaluates current ladder metrics at `now` (`evaluate_concept`) and writes a `MasteryChange` (`mastered` -> `due`, `evidence: []`, `cooldown_until: null`, reason naming the elapsed interval). Re-running at the same or a later timestamp is a no-op (`vec![]`) because `status` is now `due`.
 - **Doubling on-time reviews, keeping late reviews, and resetting on slip.**
   - Answering **correctly** while `mastered` on the newest Keystone answer strictly after the prior anchor and strictly before `due_at` (`anchor < answered_at < anchor + review_interval_days * 86_400s`) doubles `review_interval_days` (capped at `MAX_REVIEW_INTERVAL_DAYS`) via `mastery_set_review_interval` inside the evaluation transaction. Same-timestamp (`answered_at == anchor`) and backdated (`answered_at < anchor`) answers never inflate the interval.
@@ -431,8 +431,8 @@ returns every edge, and through `dependent_layer` that layer seeks the id index 
 frontier. So the recompute reads the edge list directly. A `count` over a variable-length walk is
 never used (it enumerates paths: 10 s on the 4 × 9 diamond).
 
-**Layer query, before and after the index seek** (`cargo test --release --test concept_graph --
---ignored --nocapture`, `bench_layer_query_and_dependents_recompute`):
+**Layer query, before and after the index seek** (`cargo test --release --test it
+concept_graph:: -- --ignored --nocapture`, `bench_layer_query_and_dependents_recompute`):
 
 | Store | 1-id frontier | 100-id frontier | 100-deep walk |
 |---|---|---|---|
@@ -545,16 +545,16 @@ the text is cut to 1,000 characters; the keyword half gets at most 32 distinct l
 with every quote, operator, wildcard, field prefix and parenthesis removed, because Relate's
 full-text parser rejects or interprets them (`"x`, `AND`, `name:`, `(` are syntax errors).
 
-**Cost** (one run, this machine, `cargo test --test embed -- --ignored --nocapture`; ONNX Runtime
+**Cost** (one run, this machine, `cargo test --test it embed:: -- --ignored --nocapture`; ONNX Runtime
 uses every core): loading the model from the cache about 1.1 s, embedding one short text about
 24 ms, 32 texts in one batch about 130 ms. So embed once per process (share the `FastEmbedder`;
 it is `Send + Sync`, a mutex serialises calls) and in batches. The vector scan is linear in the
 concepts, far below the model's cost at study-guide sizes.
 
-**Tests.** `tests/embed.rs` uses `HashEmbedder` except `real_model_embeds_on_add_persists_and_refuses_other_stores`,
+**Tests.** `tests/it/embed.rs` uses `HashEmbedder` except `real_model_embeds_on_add_persists_and_refuses_other_stores`,
 which is `#[ignore]` because its first run downloads about 128 MB (into `HF_HOME` if set, else
 `FASTEMBED_CACHE_DIR`, else `.fastembed_cache` in the crate directory, which is git-ignored): run
-it with `cargo test --test embed -- --ignored`.
+it with `cargo test --test it embed:: -- --ignored`.
 
 ## Recall
 
@@ -643,7 +643,7 @@ name):
 | `keystone/hashed-words` (tests) | 0.0 | 0.5 | unrelated texts share no word and are orthogonal; one shared word between a short query and a concept gives about 0.15 to 0.3 |
 | any other model | 0.70 | 0.90 | uncalibrated: strict, so it errs towards fewer vector hits (the keyword half still finds concepts by their words) |
 
-bge-small-en-v1.5 was measured with `bge_calibration_with_the_real_model` (`tests/recall.rs`,
+bge-small-en-v1.5 was measured with `bge_calibration_with_the_real_model` (`tests/it/recall.rs`,
 `#[ignore]`d because it needs the model in the local cache; it never downloads). The set: 20
 concepts in four subjects (maths, biology, chemistry, history), each embedded from its name and
 description as stored; 20 student search texts, 10 sharing a content word with their concept ("I
@@ -670,8 +670,8 @@ text returned nothing and every true match that shares a word was in the top 3 (
 both).
 
 The test runs as
-`env -u HF_HOME FASTEMBED_CACHE_DIR=$HOME/.cache/fastembed cargo test --release --test recall --
---ignored bge_calibration_with_the_real_model --nocapture` (fastembed prefers `HF_HOME` when it is
+`env -u HF_HOME FASTEMBED_CACHE_DIR=$HOME/.cache/fastembed cargo test --release --test it
+recall::bge_calibration_with_the_real_model -- --ignored --nocapture` (fastembed prefers `HF_HOME` when it is
 set; the test looks where fastembed will).
 
 **Cost.** Per call:
@@ -688,7 +688,7 @@ set; the test looks where fastembed will).
   0.125 anchor]` (`lb` the score with `slips = 0`), so a candidate whose upper bound is below the
   `limit`-th largest lower bound is dropped first. This is exact: it never drops a result.
 
-Measured on a release build (`recall_timing_at_2000_concepts`, `tests/recall.rs`, `#[ignore]`d),
+Measured on a release build (`recall_timing_at_2000_concepts`, `tests/it/recall.rs`, `#[ignore]`d),
 Relate 1.6.0, 2,000 concepts with 6 prerequisites each (11,979 `REQUIRES` edges), a tenth of them mastered or
 slipped, on a 12-thread desktop, 7 runs each after a warm-up:
 
@@ -851,8 +851,8 @@ the ladder numbers and to build the sample guide.
   by an ulp between math libraries. `SimReport.log` (one line per visit, with the study-order
   explanation) is the other output; a test pins a digest of the dump plus the log.
 - **Default run** (seed 27, 56 days) has all six rungs occupied at the end, slips, due reviews
-  waiting and passed, and an at-risk warning. `tests/simulate.rs` asserts that every rung is
+  waiting and passed, and an at-risk warning. `tests/it/simulate.rs` asserts that every rung is
   reached, with a slip and a due review, for the default seed on every `cargo test`. An ignored
-  test (`cargo test --test simulate -- --ignored`, four seeds at a time, several CPU-minutes) runs
+  test (`cargo test --test it simulate:: -- --ignored`, four seeds at a time, several CPU-minutes) runs
   seeds 1 to 30, checks each reaches every rung, and looks for one that ends with all six rungs
   occupied and one with an at-risk warning; run it after changing the ladder or the student.

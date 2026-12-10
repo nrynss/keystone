@@ -24,8 +24,9 @@ env:
   # Latest stable Rust (https://static.rust-lang.org/dist/channel-rust-stable.toml).
   RUST_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
-  # Every test binary links ONNX Runtime statically, so debug info makes target/ tens of GB.
-  # Without it the whole test build is about 5 GB; panics still report file and line.
+  # Test binaries link ONNX Runtime statically (so the integration tests are one binary,
+  # tests/it), and debug info would still add GB to target/. Without it the whole test build
+  # is about 2.5 GB; panics still report file and line.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
@@ -106,8 +107,8 @@ jobs:
       - uses: ./.github/actions/ort-cache
 
       # Plain cargo test, not nextest: on a 2-core runner nextest's process per test was slower
-      # (measured on PR #45). The real-model test (`--test embed -- --ignored`) downloads about
-      # 128 MB from Hugging Face, so it stays out.
+      # (measured on PR #45). The real-model test (`--test it embed:: -- --ignored`) downloads
+      # about 128 MB from Hugging Face, so it stays out.
       - run: cargo test --locked
 
       # cargo test has already built target/debug/keystone for the integration tests.

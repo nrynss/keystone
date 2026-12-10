@@ -121,7 +121,7 @@ its own peak RSS. Use an existing directory with space for thousands of temporar
 as the data parent. This example uses the current directory.
 
 ```sh
-cargo build --release --locked -j 2 --bin keystone --test recall \
+cargo build --release --locked -j 2 --bin keystone \
   && target/release/keystone bench --data . --students 1000 \
   && target/release/keystone bench --data . --students 5000
 ```
@@ -190,10 +190,12 @@ none: a tag's cache can't be read by later tags. The shared `.github/actions/ort
 keeps the ONNX Runtime library that `ort` downloads at build time (about 107 MB), keyed on
 `Cargo.lock`, so a pull request saves a new entry only when it changes `Cargo.lock`. `setup-node` caches npm's
 download cache. CI builds without debug info (`CARGO_PROFILE_DEV_DEBUG=0`,
-`CARGO_INCREMENTAL=0`). Every test binary links ONNX Runtime, and with debug info `target/`
-reaches tens of GB. Without it the test build is about 5 GB, which fits a standard runner.
+`CARGO_INCREMENTAL=0`). The integration tests are one binary (`tests/it/main.rs`, one module
+per area, run one with `cargo test --test it graph_model::`), because each test binary links
+ONNX Runtime and the crate: as 18 binaries they took most of the test build. Without debug info
+the whole test build is about 2.5 GB, which fits a standard runner.
 
-**Left out.** The real-model test (`cargo test --test embed -- --ignored`) downloads about
+**Left out.** The real-model test (`cargo test --test it embed:: -- --ignored`) downloads about
 128 MB from Hugging Face, so CI does not run it. Run it locally.
 
 **Secrets.** None. Every npm package, `@nrynss/chaaya` included, comes from the public npm

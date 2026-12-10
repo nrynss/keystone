@@ -62,7 +62,7 @@ Relate has no explicit close call: a `Database` closes when its last owner drops
 
 Release build, one machine: creating a new store (open plus schema) about 3 ms, opening an
 existing store about 2 ms, a cache hit about 190 ns, `Store::connect()` well under a microsecond
-(`open_and_access_cost` in `tests/store.rs`). A debug build is about 40 times slower on the open.
+(`open_and_access_cost` in `tests/it/store.rs`). A debug build is about 40 times slower on the open.
 
 ## Details added after review
 
