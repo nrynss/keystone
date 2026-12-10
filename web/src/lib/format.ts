@@ -575,7 +575,8 @@ export function blockerSplit(
 export interface UnlockTarget {
   id: string;
   name: string;
-  /** Started = status is not `not_started` (seen/practising/slipped/due all count). */
+  /** Started = status is not `not_started` (seen/practising/slipped). Mastered/due topics
+   * never reach this list — `unlocksNext` excludes them as targets. */
   started: boolean;
 }
 
@@ -632,6 +633,10 @@ export function unlockSentence(
  * except for a small set (one to three topics; a due prerequisite is part of the set).
  * Dealing with exactly that set — checking the due ones, mastering the rest — unlocks them.
  * Groups are ordered by set size, then by name, so the closest unlocks come first.
+ * Mastered and due topics are never targets: mastering a prerequisite again does not
+ * unlock or finish a topic already mastered — if its prerequisite slipped, it surfaces
+ * as worth rechecking (topic-row note and map outline) instead. A group left with no
+ * targets after that exclusion is dropped entirely.
  */
 export function unlocksNext(
   concepts: readonly ConceptSummary[],
@@ -644,6 +649,8 @@ export function unlocksNext(
   const groups = new Map<string, { missingIds: string[]; unlockIds: string[] }>();
   for (const c of concepts) {
     if (done.has(c.id)) continue;
+    // Mastered (incl. projected-due) and stored-due topics are not unlock targets.
+    if (c.status === "mastered" || c.status === "due") continue;
     const missing = (prereqs.get(c.id) ?? []).filter((id) => !done.has(id)).sort();
     if (missing.length === 0 || missing.length > 3) continue;
     const key = missing.join("\n");

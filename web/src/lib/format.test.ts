@@ -511,6 +511,42 @@ describe("unlocksNext", () => {
     const done = [concept("a", "Alpha", "mastered"), concept("c", "Gamma", "mastered"), concept("x", "X topic", "not_started")];
     expect(unlocksNext(done, es)).toEqual([]);
   });
+  it("mastered and due targets are excluded; a practising namesake-by-set still finishes", () => {
+    const cs = [
+      concept("a", "Alpha", "practising"),
+      concept("m", "Mastered topic", "mastered"),
+      concept("d", "Due topic", "due"),
+      concept("p", "Practising topic", "practising")
+    ];
+    const es: Edge[] = [
+      { from: "m", to: "a" },
+      { from: "d", to: "a" },
+      { from: "p", to: "a" }
+    ];
+    const groups = unlocksNext(cs, es);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].unlockIds).toEqual(["p"]);
+    expect(groups[0].targets).toEqual([{ id: "p", name: "Practising topic", started: true }]);
+    const parts = unlockParts(groups[0].missingDueNames, groups[0].missingMasterNames, groups[0].targets);
+    expect(parts.lead).toBe("Master Alpha, then you can finish");
+    expect(parts.finishTargets.map((t) => t.name)).toEqual(["Practising topic"]);
+    // Projected-due mastered is excluded too (stored mastered, in projectedDueIds).
+    const projected = cs.map((c) => (c.id === "m" ? concept("m", "Mastered topic", "mastered") : c));
+    expect(unlocksNext(projected, es, ["m"])[0].unlockIds).toEqual(["p"]);
+  });
+  it("a group whose only target is mastered (or due) is dropped, not rendered empty", () => {
+    const cs = [
+      concept("a", "Alpha", "practising"),
+      concept("m", "Mastered topic", "mastered"),
+      concept("d", "Due topic", "due")
+    ];
+    const es: Edge[] = [
+      { from: "m", to: "a" },
+      { from: "d", to: "a" }
+    ];
+    expect(unlocksNext(cs, es)).toEqual([]);
+    expect(unlocksNext(cs, es, ["m"])).toEqual([]);
+  });
   it("nothing unlocks next when everything needed is mastered already", () => {
     expect(unlocksNext([concept("a", "Alpha", "mastered")], [])).toEqual([]);
     expect(unlocksNext([], [])).toEqual([]);

@@ -188,8 +188,11 @@ frontier-ready except a set of one to three (a due prerequisite is part of that 
 it is required too), dealing with exactly that set unlocks it; topics are grouped by that exact
 set, worded by kind (`Master Alpha and Beta and you unlock …`, `Check Alpha and you unlock …`,
 or mixed: `Check Alpha and master Gamma and you unlock …` — `unlockSentence`/`unlockParts` in
-`format.ts`). Targets already started (any status but `not_started`) are not "unlocked" but
+`format.ts`). Targets already started (`seen`/`practising`/`slipped`) are not "unlocked" but
 finished: `…, then you can finish …`, or mixed `…, then you unlock X and can finish Y`.
+Mastered and due topics are not listed here at all (mastering a prerequisite again neither
+unlocks nor finishes them); a mastered topic whose prerequisite slipped appears instead with
+its worth-rechecking note on its row and the red outline on the map.
 Closest sets first, first
 three groups shown. It is derived from the concepts-and-edges response; no extra API field was
 needed (the checklist above was the one genuine gap, and is why `checklists` exists).

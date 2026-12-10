@@ -482,12 +482,14 @@ test("a due blocker reads check-first in the row, the detail and what unlocks ne
         { id: "fractions", name: "Fractions", status: "due", dependents: 3 },
         { id: "plain", name: "Plain language sentences", status: "practising", dependents: 0 },
         { id: "lists", name: "Lists and tables", status: "not_started", dependents: 0 },
-        { id: "tables", name: "Tables", status: "not_started", dependents: 0 }
+        { id: "tables", name: "Tables", status: "not_started", dependents: 0 },
+        { id: "rates", name: "Rates", status: "mastered", dependents: 0 }
       ],
       edges: [
         { from: "plain", to: "fractions" },
         { from: "lists", to: "fractions" },
-        { from: "tables", to: "fractions" }
+        { from: "tables", to: "fractions" },
+        { from: "rates", to: "fractions" }
       ]
     },
     answers: { student: "due-blocker", total: 0, answers: [] },
@@ -530,5 +532,7 @@ test("a due blocker reads check-first in the row, the detail and what unlocks ne
   await expect(page.locator('section[aria-labelledby="unlocks-h"]')).toContainText(
     "Check Fractions, then you unlock Lists and tables, Tables and can finish Plain language sentences."
   );
+  // The mastered Rates shares the missing set but is never an unlock target.
+  await expect(page.locator('section[aria-labelledby="unlocks-h"]')).not.toContainText("Rates");
   await expectNoBannedTerms(page);
 });
