@@ -165,7 +165,7 @@ always embeds the real page rather than the stub.
   - `web`: svelte-check, vitest and the page build;
   - `clippy`: `cargo clippy --all-targets -- -D warnings`, with no Node step (build.rs embeds a
     stub, which clippy doesn't need);
-  - `test`: `cargo nextest run`, doctests, and a smoke test that `keystone serve` returns
+  - `test`: `cargo test` and a smoke test that `keystone serve` returns
     `web/build/index.html` at `/`;
   - `e2e`: the Playwright checks in `web/e2e` against the `dashboard_demo` example, driving the
     runner's preinstalled Google Chrome (`PW_CHROME_CHANNEL=chrome`) instead of downloading

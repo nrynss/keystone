@@ -34,7 +34,7 @@ env:
 #   fmt     rustfmt only, seconds.
 #   web     svelte-check, vitest and the page build.
 #   clippy  needs no page (build.rs embeds a stub), so it skips Node entirely.
-#   test    builds the page (no checks: web does those), then nextest, doctests, smoke test.
+#   test    builds the page (no checks: web does those), then cargo test and the smoke test.
 #   e2e     builds the page and the demo server, then Playwright on the runner's Chrome.
 # Rust caches: only main saves them. A pull request's cache can't be read by other pull
 # requests and would evict main's. clippy keeps its own (check metadata); test and e2e share
@@ -99,25 +99,20 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: debug
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/ort-cache
 
-      # nextest runs every test binary's tests in parallel processes. The real-model test
-      # (`--test embed -- --ignored`) downloads about 128 MB from Hugging Face, so it stays out.
-      - run: cargo nextest run --locked --no-fail-fast
-      # nextest does not run doctests.
-      - run: cargo test --locked --doc
+      # Plain cargo test, not nextest: on a 2-core runner nextest's process per test was slower
+      # (measured on PR #45). The real-model test (`--test embed -- --ignored`) downloads about
+      # 128 MB from Hugging Face, so it stays out.
+      - run: cargo test --locked
 
+      # cargo test has already built target/debug/keystone for the integration tests.
       - name: Smoke test the embedded dashboard
-        run: |
-          cargo build --locked --bin keystone
-          .github/scripts/smoke-dashboard.sh target/debug/keystone
+        run: .github/scripts/smoke-dashboard.sh target/debug/keystone
 
   e2e:
     name: dashboard e2e (Playwright)
