@@ -857,7 +857,10 @@ impl Tools {
             .await?;
         self.feed.publish(student, ChangeKind::Graph);
         self.syncer.request(student);
-        Ok(json!({"source": input.source, "target": input.target, "dependents_changed": changed}))
+        Ok(self.with_links(
+            json!({"source": input.source, "target": input.target, "dependents_changed": changed}),
+            self.student_links(student),
+        ))
     }
 
     /// Explicitly mark two concepts as related.
@@ -874,7 +877,10 @@ impl Tools {
         if created {
             self.feed.publish(student, ChangeKind::Graph);
         }
-        Ok(json!({"source": input.source, "target": input.target, "created": created}))
+        Ok(self.with_links(
+            json!({"source": input.source, "target": input.target, "created": created}),
+            self.student_links(student),
+        ))
     }
 
     // add_questions -----------------------------------------------------------------------------
@@ -938,7 +944,9 @@ impl Tools {
                 )
             })
             .collect();
-        Ok(json!({ "questions": list }))
+        // Top-level student links like every other tool; each question also carries its own
+        // concept links.
+        Ok(self.with_links(json!({ "questions": list }), self.student_links(student)))
     }
 
     fn new_question(&self, q: QuestionInput) -> Result<NewQuestion, ToolError> {

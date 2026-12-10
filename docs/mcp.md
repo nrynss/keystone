@@ -830,23 +830,48 @@ texts, `correct_choice`, accepted answers) allows no control character at all; m
 (material `source`, concept `description`, question `prompt`, `rubric`, the student's `answer`)
 allows newline, carriage return and tab.
 
-Results are returned as `structuredContent` (and the same JSON as text). Most carry `links`
-(`page`: the dashboard page, `api`/`answers`: the JSON behind it) when the dashboard runs:
+Results are returned as `structuredContent`. The text content has two blocks when a
+`dashboard_url` is carried (below): the first is exactly the same JSON, so a client that only
+reads text can still parse it, and the second is `Dashboard: <dashboard_url>`. When the
+dashboard runs, every result whose student is known to the session carries a top-level
+`dashboard_url` (the student's dashboard home) in its structured content, success or refusal
+alike, and that second block names the same URL, so the link the student can click survives an
+assistant summarising the structured content. The server's `instructions` tell the assistant to
+show that URL as a clickable link whenever it mentions the student's progress in a session
+(starting with the first mention), and never to invent one.
+
+A successful result also carries `links` (`page`: the dashboard page, `api`/`answers`: the JSON
+behind it) when the dashboard runs: the student page at the top level, except `get_question`,
+`why` and `submit_answer`, whose top-level `links.page` is the page of the concept they are
+about (`?concept={id}`; `submit_answer`'s links also carry `answers`). Items about one concept
+carry that concept's page on the item too. A refusal carries no `links` at all — only `code`,
+`error` and, when the student is known, `dashboard_url`. With `--no-dashboard` neither
+`dashboard_url` nor `links` appears anywhere, and the text is exactly the JSON. (The URLs below
+are the loopback forms; in public mode the base is the configured public URL,
+`https://keystone.nryn.dev`.)
 
 | link | URL |
 |---|---|
-| student page | `http://127.0.0.1:PORT/students/{student}` |
+| dashboard home (every result's `dashboard_url` where the student is known; also the top-level `links.page` of a student-level success) | `http://127.0.0.1:PORT/students/{student}` |
 | concept page | `http://127.0.0.1:PORT/students/{student}?concept={id}` (the SPA selects it) |
 | concept JSON | `http://127.0.0.1:PORT/api/students/{student}/concepts/{id}` (history included) |
 | answer log | `http://127.0.0.1:PORT/api/students/{student}/answers` |
+
+No MCP resources are exposed: the server advertises only the tools capability, and the
+`resources/list` and `resources/read` methods are not implemented. The dashboard is linked from
+the results themselves, which every client surfaces in some form; a resource would carry the
+same URL, but clients differ in whether and how they show resources, and on a per-request server
+the session's student would have to be resolved for a resource list just as for a tool call. In
+public mode, a signed-out click on `dashboard_url` (or any page link) redirects to
+`/auth/login?next=<the page, percent-encoded>` and lands back on the same page after signing in.
 
 | tool | input | output |
 |---|---|---|
 | `add_material` | `id`, `title` (1-200), `source` (≤ 20 000, optional) | `material_id`, `title` (the **stored** title), `created`. An existing id keeps its stored fields (`created: false`, the input title ignored) and publishes nothing |
 | `add_concepts` | `concepts`: 1-100 of `{id, name (1-200), description (≤ 4000), prerequisites (≤ 32 ids), materials (≤ 32 ids)}` | `new_concepts`, `existing_concepts` (each `{id, links}`), `new_requires`, `existing_requires` (`{concept, requires}`), `dependents_changed`, `embedding` (`queued` or `off`). All or nothing; prerequisites and materials may be earlier entries or stored ones; a prerequisite or material repeated within one concept counts once. Publishes `graph` only when a concept or edge is new. Candidates are advisory only: `duplicate_candidates` gives up to five vector matches per concept for the first 20 newly created concepts, and `duplicate_search` is `available` or `unavailable`. Existing IDs and retries have no candidate lookup; unavailable models or incompatible embeddings do not undo a successful write. Candidates are drawn from current stored vectors outside this add batch, so newly added concepts are not compared with each other. Lookup has a short deadline and can be unavailable; the student confirms any merge or link. |
-| `merge_concepts` | `source`, `target`: concept IDs | Explicitly merges source into target, preserving the target identity and mastery state and moving questions, history, materials and compatible edges atomically. Direct prerequisites between them are removed; cycles are refused. |
-| `link_concepts` | `source`, `target`: concept IDs | Creates a single undirected `RELATED_TO` association; repeated or reversed calls are harmless. |
-| `add_questions` | `questions`: 1-50, each `{kind, id?, concept_id, prompt (1-4000), ...}`: `mcq` + `choices` (2-10 of `{id, text}`) + `correct_choice`; `numeric` + `value` + `tolerance` (≥ 0, default 0); `short_exact` + `accepted` (1-20, each ≤ 200) + `case_sensitive` (default false); `free_text` + `rubric` (1-4000) | `questions`: `{id, concept_id, kind, links}`. **No key.** All or nothing; an existing question id is `already_exists` (keys are fixed once made) |
+| `merge_concepts` | `source`, `target`: concept IDs | `source`, `target`, `dependents_changed`, `links` (the student page). Explicitly merges source into target, preserving the target identity and mastery state and moving questions, history, materials and compatible edges atomically. Direct prerequisites between them are removed; cycles are refused. |
+| `link_concepts` | `source`, `target`: concept IDs | `source`, `target`, `created`, `links` (the student page). Creates a single undirected `RELATED_TO` association; repeated or reversed calls are harmless. |
+| `add_questions` | `questions`: 1-50, each `{kind, id?, concept_id, prompt (1-4000), ...}`: `mcq` + `choices` (2-10 of `{id, text}`) + `correct_choice`; `numeric` + `value` + `tolerance` (≥ 0, default 0); `short_exact` + `accepted` (1-20, each ≤ 200) + `case_sensitive` (default false); `free_text` + `rubric` (1-4000) | `questions`: `{id, concept_id, kind, links}` (each question's concept links), plus the top-level student `links`. **No key.** All or nothing; an existing question id is `already_exists` (keys are fixed once made) |
 | `get_question` | `question_id` | `question_id`, `concept_id`, `kind`, `prompt`, `choices`, `answer_with` (how to answer). **Never a key** |
 | `submit_answer` | `question_id`, `answer` (the student's words, ≤ 4000) | `answer_id`, `concept_id`, `kind`, `correct` (`null` for free text), `grader` (`keystone` / `model`), `counts_as_evidence`, `day`, `key` (now that it is answered), `mastery` (`status`, `changed`, `transition {from, to, at, reason, evidence, cooldown_until}`, `score`, `distinct_questions`, `distinct_days`, `slips`, `spread_met`, `gates_met`, `in_cooldown`, `cooldown_until`, `review_interval_days`, `due_at`; `null` for free text), `next_step` (free text) |
 | `grade_free_text` | `answer_id`, `correct` | `answer_id`, `correct`, `counts_as_evidence: false` |
@@ -917,7 +942,13 @@ the rubric only after the student has answered.)
 
 A refusal is a tool result with `isError: true` and structured content
 `{"code": "...", "error": "..."}`. `code` is stable; `error` is for people. Nothing is written by a
-refused call.
+refused call. When the dashboard runs and the student is known, the structured content also
+carries `dashboard_url` and the text has its second `Dashboard: …` block, exactly as a success
+does — including a refusal for arguments that never reached the tool — but no `links`, which
+successes carry and refusals never do. Two refusals carry neither: one
+from binding, where no student is known to the session (no student in the request URL, or the
+session is pinned to another student), and every refusal when the dashboard is not running
+(`--no-dashboard`).
 
 | code | when |
 |---|---|

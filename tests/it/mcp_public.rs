@@ -716,7 +716,27 @@ async fn rmcp_client_signs_in_through_github_and_lands_in_its_own_store() {
     assert!(token.starts_with("ksa_"), "{token}");
 
     let client = mcp(&p, &token).await;
-    let added = ok(&client, "add_concepts", concept("fractions")).await;
+    let added_r = call_raw(&client, "add_concepts", concept("fractions")).await;
+    let added = added_r
+        .structured_content
+        .clone()
+        .expect("structured content");
+    assert_eq!(added_r.is_error, Some(false), "{added}");
+    // The public-mode dashboard_url on a real MCP result: the configured base (this fixture's
+    // http loopback stand-in for https://keystone.test) plus the signed-in student's page.
+    // Text: block 0 is exactly the JSON, block 1 is exactly the Dashboard line naming it.
+    assert_eq!(
+        added["dashboard_url"],
+        format!("{}/students/gh-1001", p.base)
+    );
+    let texts: Vec<&str> = added_r
+        .content
+        .iter()
+        .map(|c| c.as_text().unwrap().text.as_str())
+        .collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], added.to_string());
+    assert_eq!(texts[1], format!("Dashboard: {}/students/gh-1001", p.base));
     let link = added["new_concepts"][0]["links"]["page"].as_str().unwrap();
     assert_eq!(
         link,
@@ -1297,16 +1317,24 @@ async fn account_a_cannot_reach_account_bs_store_or_dashboard() {
     let browser = Browser::new(&p);
     let api = |path: &str| format!("{}{path}", p.base);
     assert_eq!(browser.get(&api("/api/students")).await.status(), 401);
-    let to_login = location(&browser.get(&api("/students/gh-100")).await);
-    assert!(
-        to_login.starts_with(&api("/auth/login?next=")),
+    // A signed-out click on a dashboard link (the dashboard_url every tool result carries, or a
+    // concept page link with ?concept=) goes to sign-in with the page encoded in `next`, and
+    // signing in lands back on that same page, query included.
+    let to_login = location(
+        &browser
+            .get(&api("/students/gh-100?concept=fractions"))
+            .await,
+    );
+    assert_eq!(
+        to_login,
+        api("/auth/login?next=%2Fstudents%2Fgh-100%3Fconcept%3Dfractions"),
         "{to_login}"
     );
     p.signs_in_next(100, "alice");
     let to_github = location(&browser.get(&to_login).await);
     let back = location(&browser.get(&to_github).await);
     let home = location(&browser.get(&back).await);
-    assert_eq!(home, api("/students/gh-100"));
+    assert_eq!(home, api("/students/gh-100?concept=fractions"));
     assert!(
         browser
             .jar

@@ -41,6 +41,13 @@ impl Links {
         format!("{}/students/{student}", self.base)
     }
 
+    /// The student's dashboard home URL: the `dashboard_url` every tool result carries at the top
+    /// level, so the student can open their dashboard from any answer. The same page as
+    /// [`Links::student_page`].
+    pub fn dashboard_url(&self, student: &str) -> String {
+        self.student_page(student)
+    }
+
     /// The student's dashboard page with one concept selected.
     pub fn concept_page(&self, student: &str, concept: &str) -> String {
         format!("{}/students/{student}?concept={concept}", self.base)
@@ -70,5 +77,30 @@ impl Links {
             "page": self.student_page(student),
             "answers": self.answers_api(student),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_url_is_the_student_page_on_both_schemes() {
+        let local = Links::new("127.0.0.1:7878".parse().unwrap());
+        assert_eq!(
+            local.dashboard_url("ann"),
+            "http://127.0.0.1:7878/students/ann"
+        );
+        assert_eq!(local.dashboard_url("ann"), local.student_page("ann"));
+        // Public mode keeps the https base as configured; local mode is never forced to https.
+        let public = Links::with_base("https://keystone.nryn.dev/");
+        assert_eq!(
+            public.dashboard_url("gh-123"),
+            "https://keystone.nryn.dev/students/gh-123"
+        );
+        assert_eq!(
+            public.student("gh-123")["page"],
+            "https://keystone.nryn.dev/students/gh-123"
+        );
     }
 }

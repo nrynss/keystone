@@ -283,6 +283,12 @@ async fn a_client_drives_add_answer_next_over_stdio_and_answers_persist_after_sh
     let answers = right["links"]["answers"].as_str().unwrap();
     let answers_res = http_get(port, &answers[format!("http://127.0.0.1:{port}").len()..]).await;
     assert!(answers_res.contains(r#""total":2"#), "{answers_res}");
+    // Every result's top-level dashboard_url is the student's dashboard home, and it resolves.
+    let dash = right["dashboard_url"].as_str().unwrap();
+    assert_eq!(dash, format!("http://127.0.0.1:{port}/students/ann"));
+    assert_eq!(next["dashboard_url"], dash);
+    let dash_res = http_get(port, &dash[format!("http://127.0.0.1:{port}").len()..]).await;
+    assert!(dash_res.starts_with("HTTP/1.1 200"), "{dash_res}");
 
     // Close stdin; the server shuts down on EOF (not on a signal), ending the SSE stream and
     // checkpointing the store.
@@ -363,6 +369,10 @@ async fn sigterm_shuts_down_cleanly_and_the_answer_persists() {
     .await;
     assert_eq!(a["correct"], true);
     assert!(a.get("links").is_none(), "no dashboard, no links: {a}");
+    assert!(
+        a.get("dashboard_url").is_none(),
+        "no dashboard, no dashboard_url: {a}"
+    );
 
     // Stdin stays open: only the signal stops it.
     let status = std::process::Command::new("kill")
