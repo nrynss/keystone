@@ -711,17 +711,20 @@ async fn rmcp_client_signs_in_through_github_and_lands_in_its_own_store() {
         .expect("structured content");
     assert_eq!(added_r.is_error, Some(false), "{added}");
     // The public-mode dashboard_url on a real MCP result: the configured base (this fixture's
-    // http loopback stand-in for https://keystone.test) plus the signed-in student's page,
-    // named again by the text's Dashboard line.
+    // http loopback stand-in for https://keystone.test) plus the signed-in student's page.
+    // Text: block 0 is exactly the JSON, block 1 is exactly the Dashboard line naming it.
     assert_eq!(
         added["dashboard_url"],
         format!("{}/students/gh-1001", p.base)
     );
-    let text = added_r.content[0].as_text().unwrap().text.clone();
-    assert_eq!(
-        text,
-        format!("{}\nDashboard: {}/students/gh-1001", added, p.base)
-    );
+    let texts: Vec<&str> = added_r
+        .content
+        .iter()
+        .map(|c| c.as_text().unwrap().text.as_str())
+        .collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], added.to_string());
+    assert_eq!(texts[1], format!("Dashboard: {}/students/gh-1001", p.base));
     let link = added["new_concepts"][0]["links"]["page"].as_str().unwrap();
     assert_eq!(
         link,

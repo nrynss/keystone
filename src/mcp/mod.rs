@@ -55,10 +55,10 @@ concepts and the weak prerequisites under them. free_text \
 answers are graded by you with grade_free_text and never count as mastery evidence. Responses \
 carry dashboard links (links.page) the student can open to check any claim. When a dashboard \
 is running and the student is known to this session, every result also carries dashboard_url \
-(and a 'Dashboard: …' line in its text) for the student's dashboard page: show that URL as a \
-clickable link the first time you mention \
-progress in a session, and again whenever you cite progress, so the student can open their \
-dashboard. Never invent a dashboard URL; use the one in the result.";
+(and a 'Dashboard: …' text block) for the student's dashboard page: show the student that \
+URL as a clickable link whenever you mention their progress in a session (starting with the \
+first mention), so they can open their dashboard. Never invent a dashboard URL; use the one in \
+the result.";
 
 /// The study tools as an MCP server. Cloned per session by `rmcp`.
 ///
@@ -166,10 +166,12 @@ impl StudyServer {
 /// When `dashboard_url` is given (the dashboard is running and the student is known), the
 /// top-level structured content also carries it as `dashboard_url` — success and error alike,
 /// inserted once at the top level only, never overwriting a value a tool set — and the text
-/// content gains a final `Dashboard: …` line after the JSON naming the `dashboard_url` actually
-/// in the structured content (the tool's own, if it set one), so the link survives an assistant
-/// summarising the structured content. A non-object value cannot carry one, so it gets no line
-/// either. `None` is byte-for-byte the plain result.
+/// content gains a second block, `Dashboard: …`, naming the `dashboard_url` actually in the
+/// structured content (the tool's own, if it set one), so the link survives an assistant
+/// summarising the structured content. The first text block stays exactly the JSON `rmcp`
+/// produced, so a client that only reads text can still parse it. A non-object value cannot
+/// carry a `dashboard_url`, so it gets no second block either. `None` is byte-for-byte the
+/// plain result.
 pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolResult {
     let (mut value, error) = match r {
         Ok(v) => (v, false),
@@ -198,8 +200,10 @@ pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolRes
     } else {
         CallToolResult::structured(value)
     };
-    if let (Some(url), Some(ContentBlock::Text(text))) = (&effective, result.content.first_mut()) {
-        text.text.push_str(&format!("\nDashboard: {url}"));
+    if let Some(url) = &effective {
+        result
+            .content
+            .push(ContentBlock::text(format!("Dashboard: {url}")));
     }
     result
 }
@@ -401,8 +405,29 @@ mod tests {
 
     const URL: &str = "http://127.0.0.1:7878/students/ann";
 
-    fn text(r: &CallToolResult) -> &str {
-        &r.content[0].as_text().unwrap().text
+    /// The text blocks' texts, in order.
+    fn texts(r: &CallToolResult) -> Vec<&str> {
+        r.content
+            .iter()
+            .map(|c| c.as_text().unwrap().text.as_str())
+            .collect()
+    }
+
+    /// The strict text contract: block 0 is exactly the structured JSON (string-equal, so a
+    /// client that only reads text can parse it); block 1, when `effective` is given, is exactly
+    /// `Dashboard: <effective>` — and there is no other block.
+    fn assert_blocks(r: &CallToolResult, effective: Option<&str>) {
+        let v = r.structured_content.clone().unwrap();
+        let t = texts(r);
+        assert_eq!(t[0], v.to_string(), "block 0 is exactly the JSON");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(t[0]).unwrap(), v);
+        match effective {
+            Some(url) => {
+                assert_eq!(t.len(), 2, "exactly one Dashboard block: {t:?}");
+                assert_eq!(t[1], format!("Dashboard: {url}"));
+            }
+            None => assert_eq!(t.len(), 1, "no Dashboard block: {t:?}"),
+        }
     }
 
     #[test]
@@ -413,26 +438,23 @@ mod tests {
         assert_eq!(v["dashboard_url"], URL);
         // Top level only: the nested object is untouched.
         assert_eq!(v["nested"].get("dashboard_url"), None);
-        assert_eq!(text(&r), format!("{}\nDashboard: {URL}", v));
+        assert_blocks(&r, Some(URL));
 
         let r = to_call_result(Err(ToolError::invalid("nope")), Some(URL));
         assert_eq!(r.is_error, Some(true));
         let v = r.structured_content.clone().unwrap();
         assert_eq!(v["code"], "invalid_input");
         assert_eq!(v["dashboard_url"], URL);
-        assert_eq!(text(&r), format!("{}\nDashboard: {URL}", v));
-        // An existing dashboard_url is never overwritten, and the text line names the tool's
-        // own value, not the one passed in.
+        assert_blocks(&r, Some(URL));
+        // An existing dashboard_url is never overwritten, and the Dashboard block names the
+        // tool's own value, not the one passed in.
         let r = to_call_result(
             Ok(json!({"dashboard_url": "https://example.invalid/x"})),
             Some(URL),
         );
         let v = r.structured_content.clone().unwrap();
         assert_eq!(v["dashboard_url"], "https://example.invalid/x");
-        assert_eq!(
-            text(&r),
-            format!("{}\nDashboard: https://example.invalid/x", v)
-        );
+        assert_blocks(&r, Some("https://example.invalid/x"));
     }
 
     #[test]
@@ -440,8 +462,7 @@ mod tests {
         for v in [json!(42), json!([1, 2]), json!("text")] {
             let r = to_call_result(Ok(v.clone()), Some(URL));
             assert_eq!(r.structured_content, Some(v.clone()));
-            assert_eq!(text(&r), v.to_string());
-            assert!(!text(&r).contains("Dashboard:"), "{v}");
+            assert_blocks(&r, None);
         }
     }
 
@@ -449,18 +470,19 @@ mod tests {
     fn a_result_without_a_dashboard_url_is_unchanged() {
         let r = to_call_result(Ok(json!({"a": 1})), None);
         assert_eq!(r.structured_content, Some(json!({"a": 1})));
-        assert_eq!(text(&r), r#"{"a":1}"#);
+        assert_eq!(texts(&r), [r#"{"a":1}"#]);
+        assert_blocks(&r, None);
         let r = to_call_result(Err(ToolError::invalid("nope")), None);
         let v = r.structured_content.clone().unwrap();
         assert_eq!(v.get("dashboard_url"), None);
-        assert_eq!(text(&r), v.to_string());
+        assert_blocks(&r, None);
         // Even a value that already carries a dashboard_url of its own: with `None` passed in,
-        // structured content and text are exactly the plain result — no line is appended.
+        // structured content and text are exactly the plain result — one block, no Dashboard
+        // block appended.
         let own = json!({"dashboard_url": "https://example.invalid/x", "a": 1});
         let r = to_call_result(Ok(own.clone()), None);
         assert_eq!(r.structured_content, Some(own.clone()));
-        assert_eq!(text(&r), own.to_string());
-        assert!(!text(&r).contains("\nDashboard:"), "{}", text(&r));
+        assert_blocks(&r, None);
     }
 
     #[test]
@@ -468,6 +490,8 @@ mod tests {
         for want in [
             "dashboard_url",
             "clickable link",
+            "whenever you mention their progress",
+            "starting with the first mention",
             "Never invent",
             "known to this session",
         ] {

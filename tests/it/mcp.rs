@@ -132,23 +132,28 @@ async fn call_raw(client: &Peer<RoleClient>, name: &str, args: Json) -> CallTool
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// The text content is the structured JSON, for clients that ignore structured content — plus,
-/// when the result carries a `dashboard_url`, one final `Dashboard: …` line naming it.
+/// The text content, for clients that ignore structured content, is the exact JSON in the
+/// first block. When the structured content carries a `dashboard_url`, a second block carries
+/// exactly its `Dashboard: <url>` line — and there are no other blocks.
 fn assert_text_matches(r: &CallToolResult, v: &Json) {
-    let text = r.content[0].as_text().unwrap().text.clone();
-    let json = v.to_string();
+    let texts: Vec<&str> = r
+        .content
+        .iter()
+        .map(|c| c.as_text().unwrap().text.as_str())
+        .collect();
+    assert!(!texts.is_empty(), "no text blocks");
+    assert_eq!(
+        texts[0],
+        v.to_string(),
+        "first text block is exactly the JSON"
+    );
+    assert_eq!(serde_json::from_str::<Json>(texts[0]).unwrap(), *v);
     match v.get("dashboard_url").and_then(Json::as_str) {
         Some(url) => {
-            let line = format!("\nDashboard: {url}");
-            assert!(
-                text.ends_with(&line),
-                "text lacks its dashboard line: {text}"
-            );
-            let head = &text[..text.len() - line.len()];
-            assert_eq!(head, json, "text before the dashboard line");
-            assert_eq!(serde_json::from_str::<Json>(head).unwrap(), *v);
+            assert_eq!(texts.len(), 2, "exactly two text blocks: {texts:?}");
+            assert_eq!(texts[1], format!("Dashboard: {url}"));
         }
-        None => assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), *v),
+        None => assert_eq!(texts.len(), 1, "exactly one text block: {texts:?}"),
     }
 }
 
@@ -297,6 +302,14 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
     assert!(instructions.contains("never count as mastery evidence"));
     assert!(instructions.contains("dashboard_url"), "{instructions}");
     assert!(instructions.contains("clickable link"), "{instructions}");
+    assert!(
+        instructions.contains("whenever you mention their progress"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("starting with the first mention"),
+        "{instructions}"
+    );
     assert!(
         instructions.contains("known to this session"),
         "{instructions}"
@@ -744,8 +757,8 @@ fn keys(v: &Json) -> Vec<String> {
     k
 }
 
-/// The structured content of a result, after checking the text content says the same (plus its
-/// `Dashboard: …` line when there is one).
+/// The structured content of a result, after checking the text content says the same (the exact
+/// JSON first, plus its `Dashboard: …` block when there is one).
 fn structured(r: &CallToolResult) -> Json {
     let v = r.structured_content.clone().expect("structured content");
     assert_text_matches(r, &v);
@@ -1571,14 +1584,15 @@ async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
         let v = r.structured_content.clone().expect("structured content");
         assert_eq!(r.is_error, Some(false), "{v}");
         assert_eq!(v["dashboard_url"], URL, "{v}");
-        let text = r.content[0].as_text().unwrap().text.clone();
-        let line = format!("\nDashboard: {URL}");
-        assert_eq!(text.matches("\nDashboard: ").count(), 1, "{text}");
-        assert!(text.ends_with(&line), "{text}");
-        assert_eq!(
-            serde_json::from_str::<Json>(&text[..text.len() - line.len()]).unwrap(),
-            v
-        );
+        // Two text blocks: the exact JSON first, then exactly the Dashboard line.
+        let texts: Vec<&str> = r
+            .content
+            .iter()
+            .map(|c| c.as_text().unwrap().text.as_str())
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert_eq!(texts[0], v.to_string());
+        assert_eq!(texts[1], format!("Dashboard: {URL}"));
         v
     };
     let mut seen: Vec<&str> = Vec::new();
@@ -1704,9 +1718,14 @@ async fn errors_carry_the_dashboard_url_when_the_student_is_known() {
         let v = structured(&r);
         assert_eq!(v["code"], code, "{v}");
         assert_eq!(v["dashboard_url"], URL, "{v}");
-        let text = r.content[0].as_text().unwrap().text.clone();
-        assert_eq!(text.matches("\nDashboard: ").count(), 1, "{text}");
-        assert!(text.ends_with(&format!("\nDashboard: {URL}")), "{text}");
+        let texts: Vec<&str> = r
+            .content
+            .iter()
+            .map(|c| c.as_text().unwrap().text.as_str())
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert_eq!(texts[0], v.to_string());
+        assert_eq!(texts[1], format!("Dashboard: {URL}"));
     }
     // A refusal before the tool runs (arguments that do not match the schema) carries it too:
     // the student is known, only the arguments are refused.

@@ -505,21 +505,24 @@ async fn a_session_stays_with_the_student_it_started_with() {
     assert_eq!(status, 200, "{text}");
     assert!(text.contains(r#""isError":false"#), "{text}");
     // The bound student is known, so the success carries her dashboard_url, in the structured
-    // content and as the text's Dashboard line.
+    // content and as the second text block's Dashboard line (block 0 stays the exact JSON).
     let ann_url = format!("http://127.0.0.1:{port}/students/ann");
     assert!(
         text.contains(&format!(r#""dashboard_url":"{ann_url}""#)),
         "{text}"
     );
     assert!(text.contains(&format!("Dashboard: {ann_url}")), "{text}");
+    assert_eq!(text.matches(r#""type":"text""#).count(), 2, "{text}");
     // The same session through another student's URL is refused, and bob gets no store.
     let (status, text) = raw(port, "POST", "/students/bob/mcp", &with_session, progress).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains(r#""isError":true"#), "{text}");
     assert!(text.contains("belongs to another student"), "{text}");
-    // The refusal names no student known to this session, so it carries no dashboard_url at all.
+    // The refusal names no student known to this session, so it carries no dashboard_url at all
+    // and exactly one text block (the JSON).
     assert!(!text.contains("dashboard_url"), "{text}");
     assert!(!text.contains("Dashboard:"), "{text}");
+    assert_eq!(text.matches(r#""type":"text""#).count(), 1, "{text}");
     assert_eq!(rl_files(dir.path()), vec!["ann.rl".to_string()]);
     server.shutdown().await.unwrap();
 }

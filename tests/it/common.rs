@@ -69,12 +69,30 @@ pub async fn ok(peer: &Peer<RoleClient>, name: &str, args: Json) -> Json {
     let r = call_raw(peer, name, args).await;
     let v = r.structured_content.clone().expect("structured content");
     assert_eq!(r.is_error, Some(false), "{name}: {v}");
-    // The text content is the same JSON, plus a final `Dashboard: …` line when the structured
-    // content carries a dashboard_url.
-    let text = r.content[0].as_text().unwrap();
+    // The text content is the exact JSON in the first block; when the structured content
+    // carries a dashboard_url, a second block carries exactly its `Dashboard: <url>` line.
+    let texts: Vec<&str> = r
+        .content
+        .iter()
+        .map(|c| c.as_text().unwrap().text.as_str())
+        .collect();
+    let json = v.to_string();
+    assert_eq!(
+        texts.first().copied(),
+        Some(json.as_str()),
+        "{name}: first text block is exactly the JSON"
+    );
+    assert_eq!(
+        serde_json::from_str::<Json>(texts[0]).unwrap(),
+        v,
+        "{name}: first text block parses to the structured content"
+    );
     match v.get("dashboard_url").and_then(Json::as_str) {
-        Some(url) => assert_eq!(text.text, format!("{}\nDashboard: {url}", v), "{name}"),
-        None => assert_eq!(text.text, v.to_string(), "{name}: no dashboard_url"),
+        Some(url) => {
+            assert_eq!(texts.len(), 2, "{name}: exactly two text blocks");
+            assert_eq!(texts[1], format!("Dashboard: {url}"), "{name}");
+        }
+        None => assert_eq!(texts.len(), 1, "{name}: exactly one text block"),
     }
     v
 }

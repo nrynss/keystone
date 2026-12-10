@@ -828,14 +828,15 @@ texts, `correct_choice`, accepted answers) allows no control character at all; m
 (material `source`, concept `description`, question `prompt`, `rubric`, the student's `answer`)
 allows newline, carriage return and tab.
 
-Results are returned as `structuredContent`. The text content is the same JSON, plus — when a
-`dashboard_url` is carried (below) — one final `Dashboard: <dashboard_url>` line after it, for
-clients that ignore structured content. When the dashboard runs, every result whose student is
-known to the session carries a top-level `dashboard_url` (the student's dashboard home) in its
-structured content, success or refusal alike, and the text line names that same URL, so the link
-the student can click survives an assistant summarising the structured content. The server's
-`instructions` tell the assistant to show that URL as a clickable link the first time it mentions
-progress in a session and whenever it cites progress, and never to invent one.
+Results are returned as `structuredContent`. The text content has two blocks when a
+`dashboard_url` is carried (below): the first is exactly the same JSON, so a client that only
+reads text can still parse it, and the second is `Dashboard: <dashboard_url>`. When the
+dashboard runs, every result whose student is known to the session carries a top-level
+`dashboard_url` (the student's dashboard home) in its structured content, success or refusal
+alike, and that second block names the same URL, so the link the student can click survives an
+assistant summarising the structured content. The server's `instructions` tell the assistant to
+show that URL as a clickable link whenever it mentions the student's progress in a session
+(starting with the first mention), and never to invent one.
 
 A successful result also carries `links` (`page`: the dashboard page, `api`/`answers`: the JSON
 behind it) when the dashboard runs: the student page at the top level, except `get_question`,
@@ -940,9 +941,9 @@ the rubric only after the student has answered.)
 A refusal is a tool result with `isError: true` and structured content
 `{"code": "...", "error": "..."}`. `code` is stable; `error` is for people. Nothing is written by a
 refused call. When the dashboard runs and the student is known, the structured content also
-carries `dashboard_url` and the text ends with its `Dashboard: …` line, exactly as a success does
-— including a refusal for arguments that never reached the tool — but no `links`, which successes
-carry and refusals never do. Two refusals carry neither: one
+carries `dashboard_url` and the text has its second `Dashboard: …` block, exactly as a success
+does — including a refusal for arguments that never reached the tool — but no `links`, which
+successes carry and refusals never do. Two refusals carry neither: one
 from binding, where no student is known to the session (no student in the request URL, or the
 session is pinned to another student), and every refusal when the dashboard is not running
 (`--no-dashboard`).
