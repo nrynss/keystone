@@ -314,8 +314,10 @@ test("the choice and consent pages request nothing from another host", async () 
  * and 375px, under `docs/media/signin/` (#52). Skipped unless SIGNIN_SCREENSHOTS=1.
  * One combination per invocation, because the demo server lives 120s:
  * `SIGNIN_SCREENSHOTS=1 npx playwright test e2e/public.spec.ts -g "capture sign-in pages light-1280"`.
- * `not_allowed` is not reachable here (the demo has no allowlist, so nobody is
- * refused), and `too-many` has its own tests, asking for emailed codes until
+ * `not_allowed` is not reachable here (the shared demo has no allowlist, so
+ * nobody is refused; its captures were driven through a temporary
+ * refusal-configured copy of the demo — see docs/media/signin/README.md), and
+ * `too-many` has its own tests, asking for emailed codes until
  * the per-network send limit answers with that page, since an early burst
  * would refuse the flows the other pages need. The client's callback is held for a few seconds so the
  * continue page (an instant refresh away) can be photographed.

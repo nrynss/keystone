@@ -612,10 +612,157 @@ mod tests {
                 "https://user:pw@claude.ai:443/cb?state=x",
                 "https://claude.ai",
             ),
+            // Uppercase scheme and host canonicalise (and the port still goes).
+            ("HTTPS://CLIENT.EXAMPLE:443/Path", "https://client.example"),
+            ("HTTP://LOCALHOST:80/cb", "http://localhost"),
             ("not a url", ""),
         ] {
             assert_eq!(display_origin(uri), shown, "{uri}");
         }
+    }
+
+    /// Every colour token the inline `STYLE` defines: the drift test below holds each
+    /// one to the same-named token in `web/src/app.css`, so a dashboard re-theme
+    /// cannot silently strand these pages on the old colours.
+    const COLOUR_TOKENS: [&str; 12] = [
+        "--ground",
+        "--surface",
+        "--raised",
+        "--sunken",
+        "--line",
+        "--text",
+        "--dim",
+        "--accent",
+        "--on-accent",
+        "--warn",
+        "--warn-soft",
+        "--stop",
+    ];
+
+    fn token_in<'a>(segment: &'a str, token: &str) -> Option<&'a str> {
+        let at = segment.find(&format!("{token}:"))? + token.len() + 1;
+        let rest = &segment[at..];
+        // A value ends at its `;`, or at the block's `}` for a block's last token
+        // (the minified `STYLE` has no `;` there).
+        let end = rest.find([';', '}'])?;
+        Some(rest[..end].trim())
+    }
+
+    /// The light (`:root`) and dark (`prefers-color-scheme` media) segments of a
+    /// stylesheet in `app.css`'s shape: light first, then the media block. The
+    /// forced-theme blocks that follow in `app.css` fall outside the dark segment.
+    fn theme_segments(css: &str) -> (&str, &str) {
+        let dark = css
+            .find("@media (prefers-color-scheme:")
+            .expect("a dark media block");
+        let dark_end = css[dark..]
+            .find(":root[data-theme")
+            .map_or(css.len(), |i| dark + i);
+        (&css[..dark], &css[dark..dark_end])
+    }
+
+    /// The custom properties a stylesheet defines (`--name:`), not its `var(--name)` uses.
+    fn defined_properties(css: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = css;
+        while let Some(at) = rest.find("--") {
+            let tail = &rest[at + 2..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                .unwrap_or(tail.len());
+            if tail[end..].starts_with(':') {
+                out.push(format!("--{}", &tail[..end]));
+            }
+            rest = &tail[end..];
+        }
+        out
+    }
+
+    #[test]
+    fn inline_tokens_match_the_dashboard_theme() {
+        let app_css = include_str!("../../../web/src/app.css");
+        let (style_light, style_dark) = theme_segments(STYLE);
+        let (app_light, app_dark) = theme_segments(app_css);
+        for token in COLOUR_TOKENS {
+            for (theme, style_seg, app_seg) in [
+                ("light", style_light, app_light),
+                ("dark", style_dark, app_dark),
+            ] {
+                assert_eq!(
+                    token_in(style_seg, token),
+                    token_in(app_seg, token),
+                    "{token} ({theme}) drifted between pages.rs STYLE and web/src/app.css"
+                );
+            }
+        }
+        // And `STYLE` defines no custom property this list does not know about, so a
+        // new colour token cannot slip in untracked.
+        let known = [
+            "--radius-control",
+            "--radius-panel",
+            "--font-ui",
+            "--font-numeric",
+        ];
+        for name in defined_properties(STYLE) {
+            assert!(
+                COLOUR_TOKENS.contains(&name.as_str()) || known.contains(&name.as_str()),
+                "{name} is defined in STYLE but not tracked by this test"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_field_values_stay_escaped() {
+        let s = settings();
+        // A crafted time zone and CSRF token cannot break out of their attributes:
+        // both are interpolated into `value="…"`.
+        let (_, body) = rendered(consent(
+            &s,
+            &request("Test client", "dcr", "c1", "https://client.example/cb"),
+            &github(1, "ann"),
+            "tok\"en<x>",
+            "\"><script>alert(1)</script>",
+            None,
+        ))
+        .await;
+        assert!(
+            body.contains("name=\"csrf\" value=\"tok&quot;en&lt;x&gt;\""),
+            "{body}"
+        );
+        assert!(
+            body.contains("value=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\""),
+            "{body}"
+        );
+        assert!(!body.contains("\"><script>alert(1)"), "{body}");
+
+        // A CIMD client id is shown in the identified-by line: escaped there too.
+        let (_, body) = rendered(consent(
+            &s,
+            &request(
+                "Metadata client",
+                "cimd",
+                "<b>https://x.example/m.json</b>",
+                "https://client.example/cb",
+            ),
+            &github(1, "ann"),
+            "tok",
+            "UTC",
+            None,
+        ))
+        .await;
+        assert!(!body.contains("<b>https://x.example/m.json</b>"), "{body}");
+        assert!(
+            body.contains("&lt;b&gt;https://x.example/m.json&lt;/b&gt;"),
+            "{body}"
+        );
+
+        // A quote in a continue target cannot break out of the href.
+        let (_, body) = rendered(continue_to("https://example.com/\" onclick=\"alert(1)")).await;
+        assert!(
+            body.contains("href=\"https://example.com/&quot; onclick=&quot;alert(1)\""),
+            "{body}"
+        );
+        assert!(!body.contains("href=\"https://example.com/\""), "{body}");
     }
 
     #[tokio::test]
