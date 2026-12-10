@@ -135,7 +135,7 @@ jobs:
           shared-key: debug
           save-if: "false"
       - uses: ./.github/actions/ort-cache
-      - run: cargo build --locked --example dashboard_demo
+      - run: cargo build --locked --example dashboard_demo --example public_demo
       # The runner image ships Google Chrome, so Playwright drives it instead of downloading
       # Chromium and its system packages (see web/playwright.config.ts).
       - name: Dashboard e2e tests

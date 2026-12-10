@@ -1,7 +1,8 @@
 import { defineConfig } from "@playwright/test";
 
 // The check drives the real binary: it needs `npm run build` here and
-// `cargo build --example dashboard_demo` at the repository root first (see docs/dashboard.md).
+// `cargo build --example dashboard_demo --example public_demo` at the repository root first (see
+// docs/dashboard.md). e2e/public.spec.ts also needs `openssl` for its throwaway certificate.
 export default defineConfig({
   testDir: "e2e",
   timeout: 30_000,
