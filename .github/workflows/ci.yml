@@ -1,14 +1,21 @@
 name: CI
 
+# Changes that only touch prose skip CI entirely.
 on:
   pull_request:
+    paths-ignore: &prose
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
   push:
     branches: [main]
+    paths-ignore: *prose
 
-# A newer push to the same branch or pull request cancels the run it supersedes.
+# A newer push to a pull request cancels the run it supersedes; runs on main always finish.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -23,6 +30,15 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
 
+# Five jobs run side by side; the slowest (test) sets the wall time.
+#   fmt     rustfmt only, seconds.
+#   web     svelte-check, vitest and the page build.
+#   clippy  needs no page (build.rs embeds a stub), so it skips Node entirely.
+#   test    builds the page (no checks: web does those), then nextest, doctests, smoke test.
+#   e2e     builds the page and the demo server, then Playwright on the runner's Chrome.
+# Rust caches: only main saves them. A pull request's cache can't be read by other pull
+# requests and would evict main's. clippy keeps its own (check metadata); test and e2e share
+# one debug-build cache, saved by test.
 jobs:
   fmt:
     name: cargo fmt
@@ -38,8 +54,37 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - run: cargo fmt --check
 
+  web:
+    name: web check, test and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/web-build
+
+  clippy:
+    name: cargo clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/ort-cache
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
   test:
-    name: web build, cargo clippy and test
+    name: cargo test and smoke test
     # 24.04, as for releases: its glibc 2.39 is the floor ONNX Runtime's prebuilt library needs.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -47,57 +92,58 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Build the dashboard (web/)
-        uses: ./.github/actions/web-build
-
+      - uses: ./.github/actions/web-build
+        with:
+          checks: "false"
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
-
-      # ~/.cargo registry and git, and target/ (dependencies only: rust-cache drops this crate's
-      # own artifacts and the linked test binaries, which are most of the size).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      # ort downloads a static ONNX Runtime library (about 107 MB) at build time and keeps it here.
-      # Its version is pinned by Cargo.lock.
-      - name: Cache ONNX Runtime download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
-          path: ~/.cache/ort.pyke.io
-          key: ort-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ort-${{ runner.os }}-
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/ort-cache
 
-      - name: Disk space before cargo
-        run: df -h / "$GITHUB_WORKSPACE"
-
-      # build.rs embeds web/build/ only when index.html is there, and a stub otherwise.
-      - name: Check the built page is in place
-        run: test -f web/build/index.html
-
-      - run: cargo clippy --locked --all-targets -- -D warnings
-
-      # The real-model test (`cargo test --test embed -- --ignored`) downloads about 128 MB from
-      # Hugging Face, so it stays out of CI; the default run needs no model.
-      - run: cargo test --locked
+      # nextest runs every test binary's tests in parallel processes. The real-model test
+      # (`--test embed -- --ignored`) downloads about 128 MB from Hugging Face, so it stays out.
+      - run: cargo nextest run --locked --no-fail-fast
+      # nextest does not run doctests.
+      - run: cargo test --locked --doc
 
       - name: Smoke test the embedded dashboard
-        run: .github/scripts/smoke-dashboard.sh target/debug/keystone
-
-      # The Playwright checks drive target/debug/examples/dashboard_demo, which cargo test has
-      # already built (this build is a no-op), so they cost only the Chromium download.
-      - name: Build the e2e demo server
-        run: cargo build --locked --example dashboard_demo
-      - name: Install Chromium for Playwright
-        working-directory: web
-        run: npx playwright install --with-deps chromium
-      - name: Dashboard e2e tests (Playwright)
-        working-directory: web
-        run: npm run test:e2e
-
-      - name: Disk space after cargo
-        if: always()
         run: |
-          df -h / "$GITHUB_WORKSPACE"
-          du -sh target || true
+          cargo build --locked --bin keystone
+          .github/scripts/smoke-dashboard.sh target/debug/keystone
+
+  e2e:
+    name: dashboard e2e (Playwright)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/web-build
+        with:
+          checks: "false"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: "false"
+      - uses: ./.github/actions/ort-cache
+      - run: cargo build --locked --example dashboard_demo
+      # The runner image ships Google Chrome, so Playwright drives it instead of downloading
+      # Chromium and its system packages (see web/playwright.config.ts).
+      - name: Dashboard e2e tests
+        working-directory: web
+        env:
+          PW_CHROME_CHANNEL: chrome
+        run: npm run test:e2e

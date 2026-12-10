@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]*"]
   workflow_dispatch:
 
 concurrency:
@@ -29,11 +29,9 @@ jobs:
           # own glibc floor there too.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            ort-cache: ~/.cache/ort.pyke.io
           # ort ships a static CoreML build for Apple silicon; ONNX Runtime needs macOS >= 13.4.
           - target: aarch64-apple-darwin
             os: macos-26
-            ort-cache: ~/Library/Caches/ort.pyke.io
             macos-deployment-target: "13.4"
           # x86_64-pc-windows-msvc is left out: ort's Windows library is always built with DirectML
           # and links D3D12 and DirectML.dll from the system, needs a recent Windows 11 and MSVC
@@ -56,22 +54,10 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}"
           rustup default "$RUST_TOOLCHAIN"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-
-      # ort downloads a static ONNX Runtime library (about 107 MB) at build time and keeps it here.
-      - name: Cache ONNX Runtime download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ matrix.ort-cache }}
-          key: ort-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ort-${{ matrix.target }}-
-
-      # build.rs embeds web/build/ only when index.html is there, and a stub otherwise.
-      - name: Check the built page is in place
-        shell: bash
-        run: test -f web/build/index.html
+      # No Rust build cache: a tag's cache is scoped to that tag and no later tag can read it, and
+      # main's CI caches debug builds, not release ones. Saving would only spend multi-GB of the
+      # repository's cache quota. The ONNX Runtime download is shared with CI (same key).
+      - uses: ./.github/actions/ort-cache
 
       - name: cargo build --release
         shell: bash
@@ -99,9 +85,9 @@ jobs:
                 esac
               done
               ldd "$bin"
-              glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-              glibcxx=$(objdump -T "$bin" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)
-              cxxabi=$(objdump -T "$bin" | grep -o 'CXXABI_[0-9.]*' | sort -uV | tail -1)
+              glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)
+              glibcxx=$(objdump -T "$bin" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1 || true)
+              cxxabi=$(objdump -T "$bin" | grep -o 'CXXABI_[0-9.]*' | sort -uV | tail -1 || true)
               echo "needs $glibc, $glibcxx, $cxxabi"
               { echo "$needed"; echo "needs $glibc, $glibcxx, $cxxabi"; } >> "$GITHUB_STEP_SUMMARY"
               ;;
@@ -145,6 +131,8 @@ jobs:
             dist/${{ steps.package.outputs.name }}.tar.gz
             dist/${{ steps.package.outputs.name }}.tar.gz.sha256
           if-no-files-found: error
+          # Already gzip-compressed.
+          compression-level: 0
 
   release:
     name: GitHub Release

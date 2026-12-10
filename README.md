@@ -154,16 +154,25 @@ Btrfs on NVMe, with the release profile and other activity on the host, produced
 ## CI and releases
 
 GitHub Actions run two workflows from `.github/workflows/`. Both build the dashboard with the
-shared `.github/actions/web-build` action first: Node 24, `npm ci`, `npm run check`
-(svelte-check), `npm test` (vitest) and `npm run build`. `web/package.json` has no lint script,
+shared `.github/actions/web-build` action: Node 24, `npm ci`, `npm run check` (svelte-check),
+`npm test` (vitest) and `npm run build`; jobs that only need the page pass `checks: "false"`. `web/package.json` has no lint script,
 so there is no lint step. The action fails unless `web/build/index.html` exists, so the binary
 always embeds the real page rather than the stub.
 
-- **`ci.yml`**, on pull requests and pushes to `main`: `cargo fmt --check`, then
-  `cargo clippy --all-targets -- -D warnings` and `cargo test` against the built page, a smoke
-  test that `keystone serve` returns `web/build/index.html` at `/`, and the Playwright checks in
-  `web/e2e` against the `dashboard_demo` example. A newer push cancels the older run.
-- **`release.yml`**, on `v*` tags and by hand: `cargo build --release` for
+- **`ci.yml`**, on pull requests and pushes to `main`, except changes that touch only Markdown,
+  `docs/`, `LICENSE` or `.gitignore`. Five jobs run side by side:
+  - `fmt`: `cargo fmt --check`;
+  - `web`: svelte-check, vitest and the page build;
+  - `clippy`: `cargo clippy --all-targets -- -D warnings`, with no Node step (build.rs embeds a
+    stub, which clippy doesn't need);
+  - `test`: `cargo nextest run`, doctests, and a smoke test that `keystone serve` returns
+    `web/build/index.html` at `/`;
+  - `e2e`: the Playwright checks in `web/e2e` against the `dashboard_demo` example, driving the
+    runner's preinstalled Google Chrome (`PW_CHROME_CHANNEL=chrome`) instead of downloading
+    Chromium.
+
+  A newer push to a pull request cancels its older run; runs on `main` always finish.
+- **`release.yml`**, on `v1.2.3`-style tags (`v[0-9]*`) and by hand: `cargo build --release` for
   `x86_64-unknown-linux-gnu` (Ubuntu 24.04) and `aarch64-apple-darwin` (macOS 26), a check of
   the run-time libraries, the same smoke test, and a `.tar.gz` with a SHA-256 file per target
   as a workflow artifact. A tag also creates a GitHub Release with those files.
@@ -174,8 +183,12 @@ newer. The macOS binary needs macOS 13.4 or later. Windows is not built. ort's W
 always includes DirectML and needs a recent Windows 11, and Keystone has not been run there.
 
 **Caches.** `Swatinem/rust-cache` keeps `~/.cargo` (registry and git) and the dependency part of
-`target/`. `actions/cache` keeps the ONNX Runtime library that `ort` downloads at build time
-(about 107 MB, `~/.cache/ort.pyke.io`), keyed on `Cargo.lock`. `setup-node` caches npm's
+`target/`: one cache for `clippy`, and one debug-build cache shared by `test` and `e2e`. Only
+runs on `main` save them, because a pull request's cache can't be read by other pull requests
+and would push `main`'s out of the 10 GB quota. Release runs restore no Rust cache and save
+none: a tag's cache can't be read by later tags. The shared `.github/actions/ort-cache` action
+keeps the ONNX Runtime library that `ort` downloads at build time (about 107 MB), keyed on
+`Cargo.lock`, so a pull request saves a new entry only when it changes `Cargo.lock`. `setup-node` caches npm's
 download cache. CI builds without debug info (`CARGO_PROFILE_DEV_DEBUG=0`,
 `CARGO_INCREMENTAL=0`). Every test binary links ONNX Runtime, and with debug info `target/`
 reaches tens of GB. Without it the test build is about 5 GB, which fits a standard runner.

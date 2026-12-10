@@ -8,5 +8,10 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: "list",
-  use: { browserName: "chromium" }
+  // CI sets PW_CHROME_CHANNEL=chrome to drive the runner's preinstalled Google Chrome instead of
+  // downloading Chromium; locally the default Playwright Chromium is used.
+  use: {
+    browserName: "chromium",
+    ...(process.env.PW_CHROME_CHANNEL ? { channel: process.env.PW_CHROME_CHANNEL } : {})
+  }
 });

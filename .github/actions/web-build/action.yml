@@ -11,6 +11,12 @@ inputs:
     required: false
     # Latest 24.x (https://nodejs.org/dist/index.json).
     default: "24.24.0"
+  checks:
+    description: >-
+      Run svelte-check and vitest before building. Jobs that only need the built page pass
+      "false"; CI's web job runs the checks once.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -30,6 +36,7 @@ runs:
       run: npm ci
 
     - name: Type check (svelte-check)
+      if: inputs.checks == 'true'
       shell: bash
       working-directory: web
       run: npm run check
@@ -37,6 +44,7 @@ runs:
     # web/package.json has no lint script; add a step here if one is added.
 
     - name: Unit tests (vitest)
+      if: inputs.checks == 'true'
       shell: bash
       working-directory: web
       run: npm test
