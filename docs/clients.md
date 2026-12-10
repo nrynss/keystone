@@ -348,6 +348,8 @@ app.
 **Check it connected:** type `@`, pick the app, ask for `progress`. Gemini asks you to confirm
 write actions.
 
+Status: it signs in and lists tools, then reported it could not connect. Schema subset applied on 2026-12-10 (see `docs/mcp.md`, Tools); result pending.
+
 ### Grok
 
 From the [Grok connectors docs](https://docs.grok.com/grok/connectors) (read 2026-12-10, no date
