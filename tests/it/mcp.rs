@@ -10,12 +10,13 @@ use axum::http::{Request, header};
 use http_body_util::BodyExt;
 use keystone::dashboard::{self, ChangeFeed, ChangeKind};
 use keystone::embed::{self, Embedder, HashEmbedder};
+use keystone::mcp::guide::{ASSISTANT_CTA, DAILY_RHYTHM, WHAT};
 use keystone::mcp::stdio::HASH_DIM;
 use keystone::mcp::{EmbedderSource, Ids, Links, StudyServer, SyncOptions, Syncer, Tools};
 use keystone::queries;
 use keystone::schema::{EmbeddingContract, StoreConfig};
 use keystone::store::StoreManager;
-use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::model::{CallToolRequestParams, CallToolResult, GetPromptRequestParams, Role};
 use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::{ServiceExt, handler::server::ServerHandler};
 use serde_json::{Value as Json, json};
@@ -260,6 +261,7 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
             "due_for_review",
             "get_question",
             "grade_free_text",
+            "help",
             "link_concepts",
             "merge_concepts",
             "next_to_study",
@@ -300,9 +302,15 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
     }
     assert!(schema("submit_answer").contains("\"maxLength\":4000"));
     assert!(schema("next_to_study").contains("\"maximum\":50"));
+    let help_schema = schema("help");
+    for want in ["\"maxLength\":32", "\"additionalProperties\":false"] {
+        assert!(help_schema.contains(want), "{want} not in {help_schema}");
+    }
     let info = StudyServer::new(fx.tools.clone(), "ann").get_info();
     let instructions = info.instructions.unwrap();
-    assert!(instructions.contains("never count as mastery evidence"));
+    assert!(instructions.contains("never count toward mastery"));
+    assert!(instructions.contains(DAILY_RHYTHM), "{instructions}");
+    assert!(instructions.contains(ASSISTANT_CTA), "{instructions}");
     assert!(instructions.contains("dashboard_url"), "{instructions}");
     assert!(instructions.contains("clickable link"), "{instructions}");
     assert!(
@@ -318,12 +326,12 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
         "{instructions}"
     );
     assert!(instructions.contains("Never invent"), "{instructions}");
-    // Only the tools capability is advertised: no resources (see docs/mcp.md), prompts,
-    // completions, logging or anything else.
+    // Only the tools and prompts capabilities are advertised: no resources (see
+    // docs/mcp.md), completions, logging or anything else.
     let caps = &info.capabilities;
     assert!(caps.tools.is_some(), "tools capability enabled");
     assert!(caps.resources.is_none(), "no resources capability");
-    assert!(caps.prompts.is_none(), "no prompts capability");
+    assert!(caps.prompts.is_some(), "prompts capability enabled");
     assert!(caps.completions.is_none(), "no completions capability");
     assert!(caps.logging.is_none(), "no logging capability");
     assert!(caps.experimental.is_none(), "no experimental capability");
@@ -350,6 +358,7 @@ async fn unknown_fields_and_wrong_types_are_refused_by_the_schema() {
             json!({"questions": [{"kind": "numeric", "concept_id": "c", "prompt": "p", "value": 1, "rubric": "r"}]}),
         ),
         ("progress", json!({"verbose": true})),
+        ("help", json!({"text": "daily"})),
     ] {
         let args = args.as_object().unwrap().clone();
         let r = fx
@@ -372,6 +381,242 @@ async fn unknown_fields_and_wrong_types_are_refused_by_the_schema() {
     // Nothing was written.
     let p = ok(&fx, "progress", json!({})).await;
     assert_eq!(p["concepts"]["total"], 0);
+}
+
+// The student guide: help, getting_started and prompts ------------------------------------------
+
+/// One prompt expanded: its single user-role text message.
+async fn prompt_text_of(fx: &Fx, name: &str) -> String {
+    let r = fx
+        .client
+        .get_prompt(GetPromptRequestParams::new(name))
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(r.messages.len(), 1, "{name}: one message");
+    assert_eq!(r.messages[0].role, Role::User, "{name}: user role");
+    r.messages[0]
+        .content
+        .as_text()
+        .unwrap_or_else(|| panic!("{name}: text content"))
+        .text
+        .clone()
+}
+
+#[tokio::test]
+async fn help_returns_the_guide_by_topic_and_opens_no_store() {
+    let fx = fixture().await;
+    // No topic: the full guide, every section. `ok` also checks the two text blocks and
+    // the top-level dashboard_url the MCP layer adds.
+    let full = ok(&fx, "help", json!({})).await;
+    assert_eq!(full["dashboard_url"], "http://127.0.0.1:7878/students/ann");
+    assert_eq!(full["what"], WHAT);
+    assert_eq!(full["start_ways"].as_array().unwrap().len(), 3);
+    assert_eq!(full["examples"].as_array().unwrap().len(), 3);
+    for (key, want) in [
+        ("daily", "at least 3 different days"),
+        ("mastery", "a score of at least 8"),
+        ("mastery", "never count toward mastery"),
+        ("dashboard", "web page in your browser"),
+        ("mistakes", "cannot delete a topic yet"),
+        ("mistakes", "merge it into the right one"),
+    ] {
+        assert!(
+            full[key].as_str().unwrap().contains(want),
+            "{key} lacks {want:?}: {}",
+            full[key]
+        );
+    }
+    assert_eq!(
+        full["topics"],
+        json!(["start", "daily", "mastery", "dashboard", "mistakes"])
+    );
+    // One topic at a time, with its own section's words.
+    for (topic, want) in [
+        ("start", "Paste material you are studying"),
+        ("daily", "A little each day works best"),
+        ("mastery", "score of at least 8"),
+        ("dashboard", "web page in your browser"),
+        ("mistakes", "merge it into the right one"),
+    ] {
+        let v = ok(&fx, "help", json!({"topic": topic})).await;
+        assert_eq!(v["topic"], topic);
+        assert!(v.to_string().contains(want), "{topic}: {v}");
+    }
+    // Case-insensitive, and the start section carries no other section's text.
+    let daily = ok(&fx, "help", json!({"topic": "Daily"})).await;
+    assert_eq!(daily["topic"], "daily");
+    let start = ok(&fx, "help", json!({"topic": "start"})).await;
+    assert!(
+        !start.to_string().contains("cannot delete"),
+        "start leaked another section: {start}"
+    );
+    // An unknown topic is refused, naming the topics there are.
+    let (code, msg) = refused(&fx, "help", json!({"topic": "nope"})).await;
+    assert_eq!(code, "invalid_input");
+    for t in ["start", "daily", "mastery", "dashboard", "mistakes"] {
+        assert!(msg.contains(t), "{msg}");
+    }
+    // Nothing above touched a store: the data directory is still empty.
+    assert_eq!(std::fs::read_dir(fx.dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn getting_started_appears_only_on_an_empty_record() {
+    let fx = fixture().await;
+    for name in ["progress", "next_to_study", "due_for_review"] {
+        let v = ok(&fx, name, json!({})).await;
+        let block = &v["getting_started"];
+        assert!(
+            block.is_object(),
+            "{name} has no getting_started block: {v}"
+        );
+        assert_eq!(block["what"], WHAT, "{name}");
+        assert_eq!(block["start_ways"].as_array().unwrap().len(), 3, "{name}");
+        assert_eq!(block["examples"].as_array().unwrap().len(), 3, "{name}");
+        assert!(
+            block["daily"].as_str().unwrap().contains(DAILY_RHYTHM),
+            "{name}: {block}"
+        );
+        // The block's link is the result's top-level dashboard_url, exactly.
+        assert_eq!(block["dashboard_url"], v["dashboard_url"], "{name}");
+        assert_eq!(
+            block["dashboard_url"], "http://127.0.0.1:7878/students/ann",
+            "{name}"
+        );
+    }
+    // With topics in the record none of the three carries the block.
+    seed(&fx).await;
+    for name in ["progress", "next_to_study", "due_for_review"] {
+        let v = ok(&fx, name, json!({})).await;
+        assert_eq!(
+            v.get("getting_started"),
+            None,
+            "{name} grew a getting_started block on a seeded record: {v}"
+        );
+    }
+    // With no dashboard running the block is still there, just without its link.
+    let fx = fixture_with(Opts {
+        links: false,
+        ..Opts::default()
+    })
+    .await;
+    let v = ok(&fx, "progress", json!({})).await;
+    assert!(v["getting_started"].is_object(), "{v}");
+    assert_eq!(v["getting_started"].get("dashboard_url"), None, "{v}");
+    assert_eq!(v.get("dashboard_url"), None, "{v}");
+    assert_eq!(v["getting_started"]["what"], WHAT);
+}
+
+#[tokio::test]
+async fn prompts_list_with_titles_and_expand_to_instructions() {
+    let fx = fixture().await;
+    let prompts = fx.client.list_all_prompts().await.unwrap();
+    let got: Vec<(&str, Option<&str>)> = prompts
+        .iter()
+        .map(|p| (p.name.as_str(), p.title.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("start_studying", Some("Start studying a topic")),
+            ("todays_review", Some("Today's review")),
+            ("what_am_i_stuck_on", Some("What am I stuck on?")),
+            ("show_my_progress", Some("Show my progress")),
+        ]
+    );
+    for p in &prompts {
+        assert!(p.arguments.is_none(), "{} carries arguments", p.name);
+        assert!(
+            p.description.as_deref().is_some_and(|d| !d.is_empty()),
+            "{} has no description",
+            p.name
+        );
+    }
+    let start = prompt_text_of(&fx, "start_studying").await;
+    for want in [
+        "add_material",
+        "add_concepts",
+        "add_questions",
+        "get_question",
+        "at least 3 different days",
+    ] {
+        assert!(
+            start.contains(want),
+            "start_studying lacks {want:?}: {start}"
+        );
+    }
+    let today = prompt_text_of(&fx, "todays_review").await;
+    for want in [
+        "due_for_review",
+        "next_to_study",
+        "submit_answer",
+        ASSISTANT_CTA,
+    ] {
+        assert!(
+            today.contains(want),
+            "todays_review lacks {want:?}: {today}"
+        );
+    }
+    let stuck = prompt_text_of(&fx, "what_am_i_stuck_on").await;
+    for want in ["recall", "why"] {
+        assert!(
+            stuck.contains(want),
+            "what_am_i_stuck_on lacks {want:?}: {stuck}"
+        );
+    }
+    let progress = prompt_text_of(&fx, "show_my_progress").await;
+    for want in ["progress", "due_for_review", "Practising", "Not ready yet"] {
+        assert!(
+            progress.contains(want),
+            "show_my_progress lacks {want:?}: {progress}"
+        );
+    }
+    // An unknown prompt is an error, not an empty expansion.
+    let e = fx
+        .client
+        .get_prompt(GetPromptRequestParams::new("nope"))
+        .await
+        .unwrap_err();
+    let text = e.to_string();
+    assert!(text.contains("unknown prompt"), "{text}");
+    assert!(text.contains("-32602"), "{text}");
+}
+
+/// The guide's surfaces share one source (`src/mcp/guide.rs`): the same sentences, word for
+/// word, in the `help` tool, the `getting_started` block, the prompts and the server
+/// instructions. Editing one surface without the others fails here.
+#[tokio::test]
+async fn the_guide_surfaces_do_not_drift() {
+    let fx = fixture().await;
+    let help = ok(&fx, "help", json!({})).await;
+    let empty = ok(&fx, "progress", json!({})).await;
+    let started = &empty["getting_started"];
+    assert_eq!(help["what"], WHAT);
+    assert_eq!(started["what"], help["what"]);
+    assert_eq!(started["start_ways"], help["start_ways"]);
+    assert_eq!(started["examples"], help["examples"]);
+    for surface in [&help["daily"], &started["daily"]] {
+        assert!(
+            surface.as_str().unwrap().contains(DAILY_RHYTHM),
+            "daily text lost the rhythm sentence: {surface}"
+        );
+    }
+    assert_eq!(started["dashboard_url"], help["dashboard_url"]);
+    // The prompts reuse the same sentences.
+    let start = prompt_text_of(&fx, "start_studying").await;
+    assert!(start.contains(DAILY_RHYTHM), "{start}");
+    let today = prompt_text_of(&fx, "todays_review").await;
+    assert!(today.contains(ASSISTANT_CTA), "{today}");
+    // And so do the instructions the server hands every client.
+    let server = StudyServer::new(fx.tools.clone(), "ann");
+    let instructions = server.get_info().instructions.unwrap();
+    assert!(instructions.contains(DAILY_RHYTHM), "{instructions}");
+    assert!(instructions.contains(ASSISTANT_CTA), "{instructions}");
+    assert!(instructions.contains("clickable link"), "{instructions}");
+    assert!(
+        instructions.contains("whenever you mention their progress"),
+        "{instructions}"
+    );
 }
 
 // The study loop ----------------------------------------------------------------------------------

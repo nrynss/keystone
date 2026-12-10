@@ -1,6 +1,8 @@
 //! The MCP server: Keystone's study tools for the chat the student already uses.
 //!
 //! * [`tools`]: the tools themselves, transport-free and student-agnostic ([`Tools`]).
+//! * [`guide`]: the student guide text shared by the `help` tool, the `getting_started`
+//!   block on an empty record, the MCP prompts, and the shared sentences in `INSTRUCTIONS`.
 //! * [`StudyServer`]: an `rmcp` server handler exposing them for one student.
 //! * [`stdio`]: `keystone serve --stdio`, the MCP server on stdin/stdout with the dashboard
 //!   on loopback in the same process.
@@ -14,6 +16,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod guide;
 pub mod http;
 pub mod links;
 pub mod schema;
@@ -27,8 +30,9 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult, PaginatedRequestParams,
+    Prompt, PromptMessage, Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -40,26 +44,39 @@ pub use tools::{Clock, Ids, ToolResult, Tools, wall_clock};
 
 use tools::{
     AddConceptsInput, AddMaterialInput, AddQuestionsInput, ConceptPairInput, GetQuestionInput,
-    GradeFreeTextInput, ListInput, NextToStudyInput, ProgressInput, RecallInput, SubmitAnswerInput,
-    WhyInput,
+    GradeFreeTextInput, HelpInput, ListInput, NextToStudyInput, ProgressInput, RecallInput,
+    SubmitAnswerInput, WhyInput,
 };
 
 /// What the server tells the client about itself (`initialize`'s `instructions`).
-pub const INSTRUCTIONS: &str = "Keystone is the student's study record. Mastery has to be earned: \
-only answers Keystone grades itself (mcq, numeric, short_exact) count, spread over days. \
-Typical flow: add_material and add_concepts (with prerequisites) from what the student is \
-studying, add_questions for each concept, then next_to_study to pick a concept, get_question to \
-ask (never invent the answer key in chat), submit_answer with the student's answer exactly as \
-given, and why / progress / at_risk / due_for_review to explain where they stand. When the \
-student says what they are stuck on (\"confused about rates\"), recall finds the matching \
-concepts and the weak prerequisites under them. free_text \
-answers are graded by you with grade_free_text and never count as mastery evidence. Responses \
-carry dashboard links (links.page) the student can open to check any claim. When a dashboard \
-is running and the student is known to this session, every result also carries dashboard_url \
-(and a 'Dashboard: …' text block) for the student's dashboard page: show the student that \
-URL as a clickable link whenever you mention their progress in a session (starting with the \
-first mention), so they can open their dashboard. Never invent a dashboard URL; use the one in \
-the result.";
+///
+/// The student-experience sentences here (the daily rhythm, the shared call to action, the
+/// dashboard-link rule) are also in [`guide`]; a drift test pins them across the surfaces,
+/// so edit them there first and keep this text in step.
+pub const INSTRUCTIONS: &str = "Keystone is the student's study record, organised as topics \
+(concepts in the tools). Mastery has to be earned: only answers Keystone grades itself \
+(mcq, numeric, short_exact) count toward mastery, spread over days. A little each day \
+works best: mastering a topic takes correct answers that count on at least 3 different \
+days, spread over time, so coming back tomorrow is part of the plan, not falling behind. \
+Explain that rhythm once, early in a session, in plain words. Typical flow: add_material \
+and add_concepts (with prerequisites) from what the student is studying, add_questions \
+for each topic, then next_to_study to pick a topic, get_question to ask (never invent the \
+answer key in chat), submit_answer with the student's answer exactly as given, and why / \
+progress / due_for_review to explain where they stand. When the student says what they \
+are stuck on (\"confused about rates\"), recall finds the matching topics and the weak \
+earlier topics under them. free_text answers are graded by you with grade_free_text and \
+never count toward mastery. Results also carry links (links.page) the student can open \
+to check any claim. If the student asks how Keystone works, or a result carries a \
+getting_started block because the record has no topics yet, call help or use that block \
+and explain from it rather than improvising. Describe what a topic still needs in plain \
+words \u{2014} for example \"Not ready yet: needs answers on 2 more days\", or which earlier \
+topics to master or check first \u{2014} never as sealed off. End a session by saying when \
+to come back and what that unlocks; the shared words for starting a review are: Open your \
+assistant and say Keystone review. When a dashboard is running and the student is known \
+to this session, every result also carries dashboard_url (and a 'Dashboard: \u{2026}' text \
+block) for the student's dashboard page: show the student that URL as a clickable link \
+whenever you mention their progress in a session (starting with the first mention), so \
+they can open their dashboard. Never invent a dashboard URL; use the one in the result.";
 
 /// The study tools as an MCP server. Cloned per session by `rmcp`.
 ///
@@ -311,7 +328,8 @@ impl StudyServer {
     #[tool(
         description = "What to study next: concepts whose prerequisites are mastered, most urgent \
         first (slipped, due, then most depended on), each with Keystone's explanation. Also moves \
-        mastered concepts whose review interval has elapsed to due."
+        mastered concepts whose review interval has elapsed to due. On a record with no topics \
+        yet it also carries a getting_started block explaining how to begin."
     )]
     async fn next_to_study(
         &self,
@@ -338,7 +356,8 @@ impl StudyServer {
 
     #[tool(
         description = "Concepts due for review (mastered, review interval elapsed), most depended on \
-        first. Moves newly due concepts to due and lists them in newly_due."
+        first. Moves newly due concepts to due and lists them in newly_due. On a record with no \
+        topics yet it also carries a getting_started block explaining how to begin."
     )]
     async fn due_for_review(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
         self.call_result(self.tools.due_for_review(&self.student, input).await)
@@ -357,10 +376,22 @@ impl StudyServer {
 
     #[tool(
         description = "A summary of the student's progress: concepts per rung, questions, answers \
-        (Keystone-graded and model-graded), and review counts."
+        (Keystone-graded and model-graded), and review counts. On a record with no topics yet \
+        it also carries a getting_started block explaining how to begin."
     )]
     async fn progress(&self, Parameters(input): Parameters<ProgressInput>) -> CallToolResult {
         self.call_result(self.tools.progress(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "Explain how Keystone works to the student, in plain words: how to start, \
+        the daily rhythm, how mastery is earned, the dashboard, and what to do about mistakes. \
+        Call this when the student asks how Keystone works, how to start, how mastery works, \
+        or what to do about a topic added by mistake. With no topic it returns the full guide; \
+        topics are start, daily, mastery, dashboard and mistakes. Read-only; it opens no store."
+    )]
+    async fn help(&self, Parameters(input): Parameters<HelpInput>) -> CallToolResult {
+        self.call_result(self.tools.help(&self.student, input).await)
     }
 }
 
@@ -399,10 +430,55 @@ impl ServerHandler for StudyServer {
         }
     }
 
+    /// The prompts of [`guide::PROMPTS`], for clients that present them in a menu. One
+    /// page, no cursor: the list is fixed and short.
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(ListPromptsResult::with_all_items(
+            guide::PROMPTS
+                .iter()
+                .map(|p| Prompt::new(p.name, Some(p.description), None).with_title(p.title))
+                .collect(),
+        ))
+    }
+
+    /// One prompt expanded to a single user-role text message (see [`guide::prompt_text`]).
+    /// The prompts need no student and read no store, so they are the same for every
+    /// session. An unknown name is an invalid-params error naming the prompts there are.
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let Some(text) = guide::prompt_text(&request.name) else {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "unknown prompt `{}`: prompts are {}",
+                    request.name,
+                    guide::prompt_names()
+                ),
+                None,
+            ));
+        };
+        let mut result = GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]);
+        if let Some(def) = guide::prompt_def(&request.name) {
+            result = result.with_description(def.description);
+        }
+        Ok(GetPromptResponse::Complete(result))
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("keystone", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("keystone", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 }
 

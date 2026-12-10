@@ -848,7 +848,11 @@ dashboard runs, every result whose student is known to the session carries a top
 alike, and that second block names the same URL, so the link the student can click survives an
 assistant summarising the structured content. The server's `instructions` tell the assistant to
 show that URL as a clickable link whenever it mentions the student's progress in a session
-(starting with the first mention), and never to invent one.
+(starting with the first mention), and never to invent one. They also tell it to explain the
+daily rhythm once, early; to describe what a topic still needs in plain words; to use the
+`help` tool or a `getting_started` block rather than improvising; and to end a session saying
+when to come back and what that unlocks (see
+[Getting started, help and prompts](#getting-started-help-and-prompts)).
 
 A successful result also carries `links` (`page`: the dashboard page, `api`/`answers`: the JSON
 behind it) when the dashboard runs: the student page at the top level, except `get_question`,
@@ -867,8 +871,9 @@ are the loopback forms; in public mode the base is the configured public URL,
 | concept JSON | `http://127.0.0.1:PORT/api/students/{student}/concepts/{id}` (history included) |
 | answer log | `http://127.0.0.1:PORT/api/students/{student}/answers` |
 
-No MCP resources are exposed: the server advertises only the tools capability, and the
-`resources/list` and `resources/read` methods are not implemented. The dashboard is linked from
+No MCP resources are exposed: the server advertises the tools and prompts capabilities (the
+prompts are the student-facing shortcuts below), and the `resources/list` and
+`resources/read` methods are not implemented. The dashboard is linked from
 the results themselves, which every client surfaces in some form; a resource would carry the
 same URL, but clients differ in whether and how they show resources, and on a per-request server
 the session's student would have to be resolved for a resource list just as for a tool call. In
@@ -885,16 +890,111 @@ public mode, a signed-out click on `dashboard_url` (or any page link) redirects 
 | `get_question` | `question_id` | `question_id`, `concept_id`, `kind`, `prompt`, `choices`, `answer_with` (how to answer). **Never a key** |
 | `submit_answer` | `question_id`, `answer` (the student's words, ≤ 4000) | `answer_id`, `concept_id`, `kind`, `correct` (`null` for free text), `grader` (`keystone` / `model`), `counts_as_evidence`, `day`, `key` (now that it is answered), `mastery` (`status`, `changed`, `transition {from, to, at, reason, evidence, cooldown_until}`, `score`, `distinct_questions`, `distinct_days`, `slips`, `spread_met`, `gates_met`, `in_cooldown`, `cooldown_until`, `review_interval_days`, `due_at`; `null` for free text), `next_step` (free text) |
 | `grade_free_text` | `answer_id`, `correct` | `answer_id`, `correct`, `counts_as_evidence: false` |
-| `next_to_study` | `limit` (1-50, default 5) | `items`: `{concept_id, name, status, dependents, evidence_count, last_practiced_at, days_since_last_practice, rests_on_path, explanation, links}` in `study::next_to_study` order; `newly_due` (review transitions it applied first); `note` when empty |
+| `next_to_study` | `limit` (1-50, default 5) | `items`: `{concept_id, name, status, dependents, evidence_count, last_practiced_at, days_since_last_practice, rests_on_path, explanation, links}` in `study::next_to_study` order; `newly_due` (review transitions it applied first); `note` when empty; `getting_started` when the record has no topics yet (below) |
 | `why` | `concept_id` | `study::why`: status, dates, `evidence_count`, `direct_prerequisites`, `required_by`, `gates` (`distinct_days`, `distinct_questions`, `spread`, `score`, `cooldown`, each with current, required and met), `prerequisites`, `blocking`, `blocking_chains` |
 | `at_risk` | `limit` (1-100, default 20) | `at_risk` (`study::at_risk`: mastered concepts with `slipped_prerequisites`, each with its `path`), `total`, `load_bearing` (`study::load_bearing_warnings` with their `message`), `total_load_bearing` |
-| `due_for_review` | `limit` (1-100, default 20) | `due`: `{concept_id, name, dependents, review_interval_days, due_at, links}`, most depended on first; `total`; `newly_due`: the `mastered -> due` transitions it applied (`{concept_id, from, to, at, reason}`) |
+| `due_for_review` | `limit` (1-100, default 20) | `due`: `{concept_id, name, dependents, review_interval_days, due_at, links}`, most depended on first; `total`; `newly_due`: the `mastered -> due` transitions it applied (`{concept_id, from, to, at, reason}`); `getting_started` when the record has no topics yet (below) |
 | `recall` | `text` (one line, 1-1000), `limit` (1-50, default 10), `depth` (0-4, default 2) | `search` (`hybrid` or `keyword`), `limit`, `depth`, `results`: `{concept_id, name, description, status, dependents, recent_slips, why (direct_hit / prerequisite), reason ("direct hit", "prerequisite of Rates (depth 2, via Ratios)", "prerequisite of Ratios and Percentages (depth 1)"), depth, prerequisite_of [{id, name}] (every hit it is a prerequisite of; [] for a hit), via {id, name} or null, score, relevance, structure, anchor, signals {vector, keyword, cosine, keyword_score, matched_terms, need, slips, load}, links}` best first; `scoring` (the formula in words); `note` when keyword-only (no embedder, still loading, another model, the model failed) or nothing matched. Read-only, no writer lock. See below |
-| `progress` | none | `concepts {total, by_status}` (every rung), `questions`, `answers {total, keystone_graded {total, correct, wrong}, model_graded {total, correct, wrong, ungraded}, first_at, last_at}`, `review {due, becoming_due}` |
+| `progress` | none | `concepts {total, by_status}` (every rung), `questions`, `answers {total, keystone_graded {total, correct, wrong}, model_graded {total, correct, wrong, ungraded}, first_at, last_at}`, `review {due, becoming_due}`; `getting_started` when the record has no topics yet (below) |
+| `help` | `topic` (at most 32 chars, optional): `start`, `daily`, `mastery`, `dashboard`, `mistakes` | The student guide from `src/mcp/guide.rs` (below): with no topic, `what`, `start_ways` (3), `examples` (3), `daily`, `mastery`, `dashboard`, `mistakes`, `topics`; with a topic, that section (`topic`, `title` and `text`, except `start`, which carries `what`/`start_ways`/`examples`, and `daily`, which carries `daily_rhythm`/`text`). An unknown topic is `invalid_input`, naming the topics there are. Read-only; it opens no store |
 
 `next_to_study` and `due_for_review` first apply `mastery::apply_due_reviews` (a write): a mastered
 concept whose review interval has elapsed becomes `due`, with a `MasteryChange` saying why, so the
 study order sees it. `progress` only reads; its `becoming_due` counts those not yet moved.
+
+### Getting started, help and prompts
+
+The student-facing explanation of how Keystone works lives once, in `src/mcp/guide.rs`, and is
+reused by every surface below (and, in time, by a `/help` web page, #46). A drift test
+(`tests/it/mcp.rs`, `the_guide_surfaces_do_not_drift`) pins the shared sentences across the
+surfaces, so editing one without the others fails the build. The words are the dashboard's
+(#58): topics, Practising / Ready to start / Not ready yet / Mastered, "needs practice again",
+and correct answers that count toward mastery. Every factual claim is checked against the code
+it describes: the mastery gates and score in `src/mastery.rs` (score 8, at least 2 questions,
+at least 3 days, the spread rule, `PRACTISING_SCORE` 3, the 48-hour wait) and
+`docs/graph-model.md` ("Mastery ladder", "Forgetting and review intervals": first interval
+3 days, doubling on an on-time check, kept on a late one, reset on needing practice again;
+free-text answers never counting; keys hidden until answered); merging in `src/graph.rs`
+(`merge_concepts` keeps the surviving topic's progress and moves its questions, history,
+materials and edges). Two things the guide is careful about: "a little each day" is guidance,
+not a Keystone limit (the distinct-days gate is what forces spacing), and topics cannot be
+deleted yet (#53 is not built), so the mistakes section says to merge a duplicate into the
+right topic or leave an unneeded one alone. When #53 lands, only that section changes.
+
+**A new student's first answers are never a dead end.** When the record has *no topics yet*
+(not when every topic is mastered and none is due — an empty study list alone cannot tell
+those apart), `next_to_study`, `progress` and `due_for_review` carry a top-level
+`getting_started` block alongside their normal result:
+
+```
+getting_started: {what, start_ways[3], examples[3], daily, dashboard[, dashboard_url]}
+```
+
+`what` is one sentence on what Keystone does; `start_ways` are the three ways to begin (paste
+material, name a topic, describe a course); `examples` are three things to say; `daily` opens
+with the daily-rhythm sentence; `dashboard` explains the dashboard page. `dashboard_url` is
+inside the block only when a dashboard is running and the student is known to the session,
+and is then the same value as the top-level `dashboard_url` every result carries (the block
+is built in the tool layer from its links; the top-level one is added centrally in
+`src/mcp/mod.rs`). With no dashboard running the block is still present, just with no link in
+it — never a dead one. Once the record has any topic, none of the three carries the block.
+Detection stays inside each tool's existing store work: `progress` reuses the concept list it
+already loads, and the other two make one no-topics check on the same connection in the same
+read (or, when a review is due, writer) closure whose result they already compute.
+
+**`help` reaches every client.** The `help` tool returns the same guide (`guide::help_json`):
+the full guide with no topic, one section for `topic` (`start`, `daily`, `mastery`,
+`dashboard`, `mistakes`, matched trimmed and case-insensitively), and an `invalid_input`
+refusal naming the topics for anything else. It is pure: it validates the student id, reads no
+store, takes no writer lock and no in-flight permit (there is no store work to drain), so it
+answers before any store exists and creates none — a test checks that calling it on a fresh
+data directory writes nothing. (On a per-request HTTP server, binding a new student can still
+create that student's store before the call, as it does for every tool.) Like every other
+tool it goes through the central result path, so with a dashboard running its result carries
+the top-level `dashboard_url` and the `Dashboard: …` text block, and at the tool layer its
+`links` name the student's page. The assistant is told to call it whenever the student asks
+how Keystone works.
+
+**Prompts, for clients that present them.** The server also advertises the prompts capability
+(`enable_prompts()` in `get_info`) and answers `prompts/list` and `prompts/get`. Four fixed
+prompts, no arguments (so every client handles them the same way), each expanding to one
+user-role text message composed from the guide constants in `src/mcp/guide.rs`:
+
+| name | title | expands to |
+|---|---|---|
+| `start_studying` | Start studying a topic | Call `help` (topic `start`) or read a `getting_started` block, explain how Keystone works including the daily rhythm, then add topics and questions (`add_material`, `add_concepts`, `add_questions`) and ask the first with `get_question` |
+| `todays_review` | Today's review | Call `due_for_review` and `next_to_study`, ask one question at a time with `get_question`, submit each answer exactly as given; carries the shared call to action (below) verbatim, and ends with when to come back and what that unlocks |
+| `what_am_i_stuck_on` | What am I stuck on? | Call `recall` with the student's own words, explain which earlier topics may be behind it and what to practise first, and `why` for what a topic still needs |
+| `show_my_progress` | Show my progress | Call `progress` and `due_for_review`, group topics as Practising / Ready to start / Not ready yet / Mastered, say what is due and what to do first, with the dashboard link shown as a clickable link |
+
+An unknown prompt name is a JSON-RPC `invalid_params` (-32602) error naming the prompts there
+are, not an empty expansion. The prompts need no student and read no store, so they are the
+same in every session. Clients vary in whether they show prompts at all, which is why the
+same guidance also sits in the `help` tool and the `getting_started` block, reachable
+everywhere.
+
+**`INSTRUCTIONS`** (what `initialize` hands the assistant) now covers the student experience
+as well as the tool flow: explain the daily rhythm once, early (the guide's rhythm sentence,
+verbatim); show the dashboard URL as a clickable link whenever progress is mentioned in a
+session, starting with the first mention, when a dashboard is running and the student is
+known, and never invent one; describe what a topic still needs in plain words ("Not ready
+yet: needs answers on 2 more days", or which earlier topics to master or check first), never
+as sealed off; use `help` or a `getting_started` block rather than improvising when the record
+is empty or the student asks how it works; and end a session by saying when to come back and
+what that unlocks, closing with the shared words for starting a review.
+
+**Shared words.** The call to action "Open your assistant and say Keystone review" is shared
+with the web dashboard's `ASSISTANT_CTA` (`web/src/lib/format.ts`, also in
+`docs/dashboard.md`): today's-review prompt, the daily section and `INSTRUCTIONS` all carry
+it word for word. Rust and TypeScript cannot be compile-checked against each other, so a Rust
+test pins the exact string (`guide::ASSISTANT_CTA`) — change both together.
+
+**Not yet verified live (owner checks).** The tests cover the protocol (tools, prompts,
+capabilities over an in-process client). Still outstanding, because they need a real client
+and account: on claude.ai a new student saying "use Keystone" gets a clear next step and a
+clickable dashboard link without the assistant improvising; the four prompts appear in
+Claude's connector menu; and a second real session is recorded on #12. None of that is claimed
+by the tests here.
 
 ### Recall
 
