@@ -3,13 +3,50 @@
   import { page } from "$app/state";
   import { attach, reactive } from "@nrynss/chaaya/svelte";
   import { createLive, type Snapshot } from "./live";
-  import { countByStatus, failureText, statusLabel, verdict, when } from "./format";
+  import {
+    ASSISTANT_CTA,
+    DEV_DETAILS_KEY,
+    blockerSplit,
+    buildToday,
+    checklistById,
+    failureText,
+    formatChecklist,
+    groupTopics,
+    localDay,
+    parseDevFlag,
+    progressByDay,
+    statusLabel,
+    topicNotes,
+    unlockParts,
+    unlocksNext,
+    verdict,
+    when,
+    type TopicRow
+  } from "./format";
   import ConceptGraph from "./ConceptGraph.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import QueryReveal from "./QueryReveal.svelte";
-  import { STATUSES } from "./types";
 
   let { student }: { student: string } = $props();
+
+  // The one developer toggle: off by default, remembered in this browser, and gates every
+  // query disclosure on the page. Read once at startup; written back whenever it changes.
+  let devOn = $state(
+    parseDevFlag((() => {
+      try {
+        return typeof localStorage === "undefined" ? null : localStorage.getItem(DEV_DETAILS_KEY);
+      } catch {
+        return null;
+      }
+    })())
+  );
+  $effect(() => {
+    try {
+      localStorage.setItem(DEV_DETAILS_KEY, devOn ? "1" : "0");
+    } catch {
+      // A browser that refuses storage simply does not remember the toggle.
+    }
+  });
 
   let snapshot = $state.raw<Snapshot | null>(null);
   let failure = $state<{ code: string; message: string } | null>(null);
@@ -50,34 +87,111 @@
     }
   });
 
-  const counts = $derived(countByStatus(snapshot?.concepts.concepts ?? []));
   const connection = $derived(stream.connection);
   const detail = $derived(snapshot?.detail ?? null);
   const panels = $derived(snapshot?.panels);
-  const firstSlip = $derived(snapshot?.concepts.concepts.find(c => c.status === "slipped"));
-  const firstStoredDue = $derived(snapshot?.concepts.concepts.find(c => c.status === "due"));
+  const concepts = $derived(snapshot?.concepts.concepts ?? []);
+  const edges = $derived(snapshot?.concepts.edges ?? []);
+  const firstSlip = $derived(concepts.find(c => c.status === "slipped"));
+  const firstStoredDue = $derived(concepts.find(c => c.status === "due"));
   const firstStudyItem = $derived(panels?.study[0]);
-  const progress = $derived.by(() => {
-    const days = new Map<string, { mastered: number; lost: number }>();
-    for (const h of panels?.history ?? []) {
-      const gained = h.to === "mastered" && h.from !== "due";
-      const lost = h.to === "slipped" && (h.from === "mastered" || h.from === "due");
-      if (!gained && !lost) continue;
-      const day = h.day;
-      const counts = days.get(day) ?? { mastered: 0, lost: 0 };
-      if (gained) counts.mastered++;
-      if (lost) counts.lost++;
-      days.set(day, counts);
-    }
-    return [...days].sort(([a], [b]) => a.localeCompare(b));
+  const checklists = $derived(checklistById(panels?.checklists));
+  const timezone = $derived(panels?.timezone);
+  const todayPlan = $derived.by(() => {
+    const p = panels;
+    return buildToday({
+      concepts,
+      study: p?.study ?? [],
+      due: p?.due ?? [],
+      checklists: p?.checklists,
+      answers: snapshot?.answers.answers ?? [],
+      nowIso: p?.at ?? new Date().toISOString(),
+      timezone: p?.timezone
+    });
   });
+  const groups = $derived(groupTopics(concepts, edges, panels?.projected_due_ids ?? []));
+  const unlocks = $derived(unlocksNext(concepts, edges, panels?.projected_due_ids ?? []));
+  const progress = $derived(progressByDay(panels?.history ?? []));
   const prompts = $derived(new Map((panels?.questions ?? []).map(q => [q.id, q.prompt])));
-  const latest = $derived(panels?.history.filter(h => h.concept_id === selected).at(-1));
-  const names = $derived(
-    new Map((snapshot?.concepts.concepts ?? []).map((c) => [c.id, c.name] as const))
-  );
+  const names = $derived(new Map(concepts.map((c) => [c.id, c.name] as const)));
   const nameOf = (id: string) => names.get(id) ?? id;
   const href = (id: string) => `/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(id)}`;
+  // Only a correct Keystone-graded answer advances the distinct-day gate, so only those
+  // count as "already practised today" (a wrong or model-graded answer today does not).
+  const practisedTodayIds = $derived.by(() => {
+    const p = panels;
+    if (!p || !snapshot) return new Set<string>();
+    const today = localDay(p.at, p.timezone);
+    return new Set(
+      snapshot.answers.answers
+        .filter(a => a.day === today && a.correct === true && a.grader === "keystone")
+        .map(a => a.concept_id)
+    );
+  });
+  const dueIds = $derived(new Set((panels?.due ?? []).map(d => d.concept_id)));
+  const recheckNames = $derived(
+    new Map((panels?.risk ?? []).map(r => [r.concept_id, r.slipped_prerequisites.map(s => s.name)] as const))
+  );
+  const warningIds = $derived(new Set((panels?.warnings ?? []).map(w => w.concept_id)));
+
+  function rowNotes(row: TopicRow): string[] {
+    const c = row.concept;
+    const notes = topicNotes({
+      status: c.status,
+      checklist: checklists.get(c.id),
+      missingNames: row.missingNames,
+      missingDueNames: row.missingDueNames,
+      missingMasterNames: row.missingMasterNames,
+      practisedToday: practisedTodayIds.has(c.id),
+      dueToday: dueIds.has(c.id),
+      recheckNames: recheckNames.get(c.id) ?? [],
+      timezone
+    });
+    if (c.status === "slipped" && warningIds.has(c.id) && c.dependents > 0) {
+      notes.push(`${c.dependents} other ${c.dependents === 1 ? "topic" : "topics"} need this one first.`);
+    }
+    if (!notes.length && c.status === "not_started" && !row.missingNames.length) {
+      notes.push("Ready when you are.");
+    }
+    return notes;
+  }
+
+  // The selected concept's checklist, from `why` when present (it is the same gates).
+  const detailChecklist = $derived.by(() => {
+    const g = panels?.why?.gates;
+    if (!g || !detail) return undefined;
+    return {
+      concept_id: detail.concept.id,
+      distinct_days: g.distinct_days,
+      distinct_questions: g.distinct_questions,
+      spread: g.spread,
+      score: g.score,
+      cooldown: g.cooldown
+    };
+  });
+  const detailBlockers = $derived.by(() => {
+    const chains = panels?.why?.blocking_chains ?? [];
+    const roots = [...new Set(chains.map(ch => ch[ch.length - 1]).filter(Boolean))];
+    return blockerSplit(
+      roots.map(id => ({ id, name: nameOf(id) })),
+      concepts,
+      panels?.projected_due_ids ?? []
+    );
+  });
+  const detailNotes = $derived.by(() => {
+    if (!detail) return [];
+    return topicNotes({
+      status: detail.concept.status,
+      checklist: detailChecklist,
+      missingNames: detailBlockers.missingNames,
+      missingDueNames: detailBlockers.missingDueNames,
+      missingMasterNames: detailBlockers.missingMasterNames,
+      practisedToday: practisedTodayIds.has(detail.concept.id),
+      dueToday: dueIds.has(detail.concept.id),
+      recheckNames: recheckNames.get(detail.concept.id) ?? [],
+      timezone
+    });
+  });
 </script>
 
 <svelte:head>
@@ -86,10 +200,16 @@
 
 <div class="heading">
   <h1>{student}</h1>
-  <p class="conn" role="status" data-connection={connection}>
-    <span class="dot" aria-hidden="true"></span>
-    {connection === "live" ? "Live" : connection}
-  </p>
+  <div class="heading-side">
+    <p class="conn" role="status" data-connection={connection}>
+      <span class="dot" aria-hidden="true"></span>
+      {connection === "live" ? "Live" : connection}
+    </p>
+    <label class="dev-toggle">
+      <input type="checkbox" bind:checked={devOn} />
+      Show developer details
+    </label>
+  </div>
 </div>
 
 {#if failure && !snapshot}
@@ -104,126 +224,140 @@
     <p class="problem" role="alert">Showing the last data we got. Latest refresh failed: {failure.message}</p>
   {/if}
 
-  <section aria-label="Summary" class="summary">
-    {#each STATUSES as status (status)}
-      <div class="tile">
-        <span class="n num" data-testid={`count-${status}`}>{counts[status] ?? 0}</span>
-        <span class="l">{statusLabel(status)}</span>
-      </div>
-    {/each}
-    {#if panels}<div class="summary-query"><QueryReveal {panels} names={["list_concepts"]} note="Counts group the concept rows by stored status." /></div>{/if}
-  </section>
-
-  <section class="panel graph-panel" aria-labelledby="graph-h">
-    <h2 id="graph-h">Concept graph</h2>
-    <ConceptGraph concepts={snapshot.concepts.concepts} edges={snapshot.concepts.edges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
-    {#if panels}
+  <section aria-labelledby="today-h" class="panel lead">
+    <h2 id="today-h">Today</h2>
+    <p class="today-sentence" data-testid="today-sentence">{todayPlan.sentence}</p>
+    {#if todayPlan.items.length}
+      <ul class="today-list">
+        {#each todayPlan.items as item (item.id)}
+          <li data-testid={`today-${item.id}`}>
+            <a href={href(item.id)}>{item.name}</a> — {item.reason}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <p class="cta">{ASSISTANT_CTA}.</p>
+    {#if devOn && panels}
       <QueryReveal
         {panels}
-        names={["list_concepts", "list_requires", ...(firstSlip ? ["load_bearing", "dependent_layer", "read_concept"] : [])]}
-        concept={firstSlip?.id}
-        frontier={firstSlip ? [firstSlip.id] : []}
-        note={firstSlip
-          ? "The first two reads supply the nodes and edges. The graph marks mastered concepts reached from slipped prerequisites. Start dependent_layer at the example slipped ID and repeat with each unvisited layer until empty. Use each slipped ID as a starting point to reproduce all risk markers."
-          : "The first two reads supply the nodes and edges. Risk markers appear when a mastered concept depends on a slipped prerequisite."}
+        frontier={firstStudyItem ? [firstStudyItem.concept_id] : []}
+        names={[
+          "due_for_review",
+          panels.projected_due_ids.length ? "next_to_study_projected" : "next_to_study",
+          ...(firstStudyItem ? ["list_dependents", "dependent_layer"] : [])
+        ]}
+        note="due_for_review supplies projected due IDs at the snapshot time. The panel takes the first five ordered study rows. To reproduce paths, walk dependent_layer from each displayed ID. Keystone uses list_dependents and the walk to choose a path and formats the explanation using the snapshot time."
+      />
+      <QueryReveal
+        label="Show due queries"
+        {panels}
+        concept={firstStoredDue?.id}
+        names={[
+          "list_concepts",
+          "due_for_review",
+          ...(firstStoredDue ? ["read_concept", "questions_evidence", "concept_history", "mastery_subject_start"] : [])
+        ]}
+        note="Keystone combines stored due concepts and elapsed reviews at the snapshot time, sorts them by dependents then ID, and shows up to 20. Stored due dates are evaluated from the concept, evidence, history, and subject start. For those reads, substitute the ID of each stored due concept."
       />
     {/if}
   </section>
 
-  <div class="grid">
-    <section aria-labelledby="concepts-h" class="panel">
-      <h2 id="concepts-h">Concepts</h2>
-      {#if snapshot.concepts.concepts.length === 0}
-        <p class="muted">No concepts yet.</p>
-      {:else}
-        <table>
-          <thead>
-            <tr><th scope="col">Concept</th><th scope="col">Status</th><th scope="col" class="r">Rests on it</th></tr>
-          </thead>
-          <tbody>
-            {#each snapshot.concepts.concepts as c (c.id)}
-              <tr data-testid={`concept-${c.id}`}>
-                <th scope="row">
-                  <a href={href(c.id)} aria-current={selected === c.id ? "true" : undefined}>{c.name}</a>
-                </th>
-                <td><StatusBadge status={c.status} /></td>
-                <td class="r num">{c.dependents}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      {/if}
-      {#if panels}<QueryReveal {panels} names={["list_concepts"]} note="These are the displayed concept rows; dependents is the stored transitive count." />{/if}
-    </section>
+  <section aria-labelledby="topics-h" class="panel">
+    <h2 id="topics-h">Your topics</h2>
+    {#if concepts.length === 0}
+      <p class="muted">No topics yet. Topics appear here when your assistant adds a chapter.</p>
+    {:else}
+      {#each groups as group (group.id)}
+        <h3>{group.label}</h3>
+        {#if !group.topics.length}
+          <p class="muted">{group.empty}</p>
+        {:else}
+          <table>
+            <thead>
+              <tr><th scope="col">Topic</th><th scope="col">Progress</th><th scope="col">Next step</th></tr>
+            </thead>
+            <tbody>
+              {#each group.topics as row (row.concept.id)}
+                {@const c = row.concept}
+                {@const checklistText = formatChecklist(checklists.get(c.id), c.status)}
+                {@const notes = rowNotes(row)}
+                <tr data-testid={`concept-${c.id}`} data-group={group.id}>
+                  <th scope="row">
+                    <a href={href(c.id)} aria-current={selected === c.id ? "true" : undefined}>{c.name}</a>
+                  </th>
+                  <td>
+                    <StatusBadge status={c.status} />
+                    {#if checklistText}<span class="check num">{checklistText}</span>{/if}
+                  </td>
+                  <td>{notes.length ? notes.join(" ") : "—"}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      {/each}
+    {/if}
+    {#if devOn && panels}
+      <QueryReveal {panels} names={["list_concepts"]} note="These are the displayed concept rows; dependents is the stored transitive count." />
+    {/if}
+  </section>
 
+  {#if detail}
     <section aria-labelledby="detail-h" class="panel">
-      <h2 id="detail-h">{detail ? detail.concept.name : "Concept"}</h2>
-      {#if !detail}
-        <p class="muted">Choose a concept to see its prerequisites and history.</p>
-      {:else}
-        <p><StatusBadge status={detail.concept.status} /></p>
-        <p>{detail.concept.description}</p>
-        <dl>
-          <dt>Last correct</dt>
-          <dd>{when(detail.concept.last_correct_at)}</dd>
-          <dt>Mastered</dt>
-          <dd>{when(detail.concept.mastered_at)}</dd>
-          <dt>Review interval</dt>
-          <dd class="num">{detail.concept.review_interval_days} days</dd>
-          <dt>Questions</dt>
-          <dd class="num">{detail.concept.questions}</dd>
-        </dl>
-
-        <h3>Rests on</h3>
-        {#if detail.prerequisites.length === 0}
-          <p class="muted">Nothing.</p>
-        {:else}
-          <ul class="chips">
-            {#each detail.prerequisites as r (r.id)}
-              <li><a href={href(r.id)}>{r.name ?? r.id}</a> <StatusBadge status={r.status} /></li>
-            {/each}
-          </ul>
-        {/if}
-
-        <h3>Needed by</h3>
-        {#if detail.dependents.length === 0}
-          <p class="muted">Nothing.</p>
-        {:else}
-          <ul class="chips">
-            {#each detail.dependents as r (r.id)}
-              <li><a href={href(r.id)}>{r.name ?? r.id}</a> <StatusBadge status={r.status} /></li>
-            {/each}
-          </ul>
-        {/if}
-
-        <h3>Why this status</h3>
-        {#if panels?.why}
-          {@const g = panels.why.gates}
-          <ul>
-            <li>{g.distinct_days.met ? "Met" : "Not met"}: distinct days {g.distinct_days.current} / {g.distinct_days.required}</li>
-            <li>{g.distinct_questions.met ? "Met" : "Not met"}: distinct questions {g.distinct_questions.current} / {g.distinct_questions.required}</li>
-            <li>{g.spread.met ? "Met" : "Not met"}: spread {g.spread.current_secs} / {g.spread.required_secs} seconds</li>
-            <li>{g.score.mastered_met ? "Met" : "Not met"}: mastery score {g.score.current} / {g.score.required_mastered}</li>
-            <li>{g.cooldown.in_cooldown ? `Cooldown until ${when(g.cooldown.cooldown_until)}` : "No active cooldown"}</li>
-          </ul>
-          {#each panels.why.blocking_chains as chain}<p>Blocked: {chain.map(nameOf).join(" → ")}</p>{/each}
-        {/if}
-        {#if latest}<p>At the latest status change: score {latest.score}, {latest.distinct_questions} distinct questions, {latest.distinct_days} distinct days, spread {latest.spread_met ? "met" : "not met"}; cooldown until {when(latest.cooldown_until)}.</p>{/if}
-        <h3>History</h3>
-        {#if detail.history.length === 0}
-          <p class="muted">No status changes yet.</p>
-        {:else}
-          <ol class="history">
-            {#each detail.history as h (h.id)}
-              <li>
-                <time datetime={h.at}>{when(h.at)}</time>:
-                {statusLabel(h.from)} to {statusLabel(h.to)}. {h.reason}
-              </li>
-            {/each}
-          </ol>
-        {/if}
+      <h2 id="detail-h">{detail.concept.name}</h2>
+      <p><StatusBadge status={detail.concept.status} /></p>
+      <p>{detail.concept.description}</p>
+      {#if formatChecklist(detailChecklist, detail.concept.status)}
+        <p class="num">{formatChecklist(detailChecklist, detail.concept.status)}</p>
       {/if}
-      {#if panels && detail}
+      {#if detailNotes.length}<p>{detailNotes.join(" ")}</p>{/if}
+      <dl>
+        <dt>Last correct answer</dt>
+        <dd>{when(detail.concept.last_correct_at)}</dd>
+        <dt>Mastered</dt>
+        <dd>{when(detail.concept.mastered_at)}</dd>
+        <dt>Check again after</dt>
+        <dd class="num">{detail.concept.review_interval_days} days</dd>
+        <dt>Questions</dt>
+        <dd class="num">{detail.concept.questions}</dd>
+      </dl>
+
+      <h3>Needed first</h3>
+      {#if detail.prerequisites.length === 0}
+        <p class="muted">Nothing — this topic does not need anything first.</p>
+      {:else}
+        <ul class="chips">
+          {#each detail.prerequisites as r (r.id)}
+            <li><a href={href(r.id)}>{r.name ?? r.id}</a> <StatusBadge status={r.status} /></li>
+          {/each}
+        </ul>
+      {/if}
+
+      <h3>Needed later</h3>
+      {#if detail.dependents.length === 0}
+        <p class="muted">Nothing needs this topic yet. Topics that need it will appear here when they are added.</p>
+      {:else}
+        <ul class="chips">
+          {#each detail.dependents as r (r.id)}
+            <li><a href={href(r.id)}>{r.name ?? r.id}</a> <StatusBadge status={r.status} /></li>
+          {/each}
+        </ul>
+      {/if}
+
+      <h3>How it got here</h3>
+      {#if detail.history.length === 0}
+        <p class="muted">No changes yet. Changes appear here after answers move this topic between stages.</p>
+      {:else}
+        <ol class="history">
+          {#each detail.history as h (h.id)}
+            <li>
+              <time datetime={h.at}>{when(h.at)}</time>:
+              {statusLabel(h.from)} → {statusLabel(h.to)}.
+            </li>
+          {/each}
+        </ol>
+      {/if}
+      {#if devOn && panels}
         <QueryReveal
           {panels}
           concept={detail.concept.id}
@@ -233,128 +367,58 @@
         />
       {/if}
     </section>
-  </div>
-
-  {#if panels}
-    <div class="grid">
-      <section class="panel" aria-labelledby="study-h">
-        <h2 id="study-h">Study next</h2>
-        {#if !panels.study.length}
-          <p class="muted">Nothing to study right now.</p>
-        {:else}
-          <ol>
-            {#each panels.study as item}
-              <li>
-                <a href={href(item.concept_id)}>{item.name}</a> — {item.explanation}
-                {#if item.rests_on_path.length}
-                  <p>Path: {item.rests_on_path.join(" → ")}</p>
-                {/if}
-              </li>
-            {/each}
-          </ol>
-        {/if}
-        <QueryReveal
-          {panels}
-          frontier={firstStudyItem ? [firstStudyItem.concept_id] : []}
-          names={[
-            "due_for_review",
-            panels.projected_due_ids.length ? "next_to_study_projected" : "next_to_study",
-            ...(firstStudyItem ? ["list_dependents", "dependent_layer"] : [])
-          ]}
-          note="due_for_review supplies projected due IDs at the snapshot time. The panel takes the first five ordered study rows. To reproduce paths, walk dependent_layer from each displayed ID. Keystone uses list_dependents and the walk to choose a path and formats the explanation using the snapshot time."
-        />
-      </section>
-      <section class="panel" aria-labelledby="risk-h">
-        <h2 id="risk-h">At risk and due</h2>
-        <h3>At risk ({panels.total_risk})</h3>
-        {#if !panels.risk.length}
-          <p class="muted">No concepts at risk.</p>
-        {:else}
-          <ul>
-            {#each panels.risk as risk}
-              <li>
-                <a href={href(risk.concept_id)}>{risk.name}</a>
-                {#each risk.slipped_prerequisites as cause}
-                  <p>{cause.path.map(nameOf).join(" → ")}</p>
-                {/each}
-              </li>
-            {/each}
-          </ul>
-        {/if}
-        {#if panels.risk.length < panels.total_risk}
-          <p class="muted">Showing {panels.risk.length} of {panels.total_risk} at-risk concepts.</p>
-        {/if}
-        {#if panels.warnings.length}
-          <h3>Load-bearing warnings ({panels.total_load_bearing})</h3>
-        {/if}
-        {#each panels.warnings as warning}
-          <p><a href={href(warning.concept_id)}>{warning.name}</a>
-            ({statusLabel(warning.status)}): {warning.message}</p>
-        {/each}
-        {#if panels.warnings.length < panels.total_load_bearing}
-          <p class="muted">Showing {panels.warnings.length} of {panels.total_load_bearing} warnings.</p>
-        {/if}
-        <h3>Due for review ({panels.total_due})</h3>
-        {#if !panels.due.length}
-          <p class="muted">Nothing due.</p>
-        {:else}
-          <ul>
-            {#each panels.due as due}
-              <li><a href={href(due.concept_id)}>{due.name}</a> — {when(due.due_at)}</li>
-            {/each}
-          </ul>
-        {/if}
-        <QueryReveal
-          label="Show at-risk and warning queries"
-          {panels}
-          concept={firstSlip?.id}
-          frontier={firstSlip ? [firstSlip.id] : []}
-          names={["list_concepts", "load_bearing", ...(firstSlip ? ["dependent_layer", "read_concept"] : [])]}
-          note="Walk dependent_layer from each slipped concept with newly reached, unvisited IDs. Keystone groups mastered results and shortest paths, sorts by dependents then ID, and shows up to 20. The warnings come from load_bearing. read_concept supplies a missing slip timestamp."
-        />
-        <QueryReveal
-          label="Show due queries"
-          {panels}
-          concept={firstStoredDue?.id}
-          names={[
-            "list_concepts",
-            "due_for_review",
-            ...(firstStoredDue ? ["read_concept", "questions_evidence", "concept_history", "mastery_subject_start"] : [])
-          ]}
-          note="Keystone combines stored due concepts and elapsed reviews at the snapshot time, sorts them by dependents then ID, and shows up to 20. Stored due dates are evaluated from the concept, evidence, history, and subject start. For those reads, substitute the ID of each stored due concept."
-        />
-      </section>
-      <section class="panel" aria-labelledby="progress-h">
-        <h2 id="progress-h">Progress over time</h2>
-        <p class="muted">Mastery gains and slips by study day ({panels.timezone}).</p>
-        {#if !progress.length}
-          <p class="muted">No mastery gained or lost yet.</p>
-        {:else}
-          <table>
-            <thead><tr><th scope="col">Local date</th><th scope="col">Mastered</th><th scope="col">Mastery lost</th></tr></thead>
-            <tbody>
-              {#each progress as [day, counts]}
-                <tr><th scope="row">{day}</th><td>{counts.mastered}</td><td>{counts.lost}</td></tr>
-              {/each}
-            </tbody>
-          </table>
-        {/if}
-        <QueryReveal {panels} names={["mastery_timeline", "meta_read"]} note="Convert each change timestamp to the store timezone, then group by local day. Count transitions to mastered except from due as gains, and transitions from mastered or due to slipped as losses." />
-      </section>
-    </div>
   {/if}
+
+  <section aria-labelledby="unlocks-h" class="panel">
+    <h2 id="unlocks-h">What unlocks next</h2>
+    {#if !unlocks.length}
+      <p class="muted">Nothing is one step away yet. It fills in as soon as mastering a few topics would unlock another topic.</p>
+    {:else}
+      {#each unlocks.slice(0, 3) as group (group.missingNames.join("|"))}
+        {@const parts = unlockParts(group.missingDueNames, group.missingMasterNames, group.targets)}
+        <p>
+          {parts.lead}{#each parts.unlockTargets as t, i (t.id)}{i > 0 ? ", " : " "}<a href={href(t.id)}>{t.name}</a>{/each}{#if parts.finishTargets.length}{parts.unlockTargets.length ? " and can finish" : ""}{#each parts.finishTargets as t, i (t.id)}{i > 0 ? ", " : " "}<a href={href(t.id)}>{t.name}</a>{/each}{/if}.
+        </p>
+      {/each}
+    {/if}
+  </section>
+
+  <section class="panel" aria-labelledby="map-h">
+    <h2 id="map-h">The map</h2>
+    <ConceptGraph concepts={concepts} edges={edges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
+    {#if devOn && panels}
+      <QueryReveal
+        {panels}
+        names={["list_concepts", "list_requires", ...(firstSlip ? ["load_bearing", "dependent_layer", "read_concept"] : [])]}
+        concept={firstSlip?.id}
+        frontier={firstSlip ? [firstSlip.id] : []}
+        note={firstSlip
+          ? "The first two reads supply the nodes and edges. The graph marks mastered concepts reached from slipped prerequisites. Start dependent_layer at the example slipped ID and repeat with each unvisited layer until empty. Use each slipped ID as a starting point to reproduce all risk markers."
+          : "The first two reads supply the nodes and edges. Risk markers appear when a mastered concept depends on a slipped prerequisite."}
+      />
+      <QueryReveal
+        label="Show worth-rechecking queries"
+        {panels}
+        concept={firstSlip?.id}
+        frontier={firstSlip ? [firstSlip.id] : []}
+        names={["list_concepts", "load_bearing", ...(firstSlip ? ["dependent_layer", "read_concept"] : [])]}
+        note="Walk dependent_layer from each slipped concept with newly reached, unvisited IDs. Keystone groups mastered results and shortest paths, sorts by dependents then ID, and shows up to 20. The warnings come from load_bearing. read_concept supplies a missing slip timestamp."
+      />
+    {/if}
+  </section>
+
   <section aria-labelledby="answers-h" class="panel answers">
     <h2 id="answers-h">
-      Evidence <span class="muted num" data-testid="answers-total">{snapshot.answers.total}</span>
+      History <span class="muted num" data-testid="answers-total">{snapshot.answers.total}</span>
     </h2>
     {#if snapshot.answers.total > snapshot.answers.answers.length}<p class="muted">Showing the latest {snapshot.answers.answers.length} of {snapshot.answers.total} answers.</p>{/if}
     {#if snapshot.answers.answers.length === 0}
-      <p class="muted">No answers yet.</p>
+      <p class="muted">No answers yet. Your answers will appear here after your first session with your assistant.</p>
     {:else}
       <table data-testid="answers">
         <thead>
           <tr>
-            <th scope="col">When</th><th scope="col">Concept</th><th scope="col">Question</th><th scope="col">Answer</th><th scope="col">Grader</th><th scope="col">Result</th>
+            <th scope="col">When</th><th scope="col">Topic</th><th scope="col">Question</th><th scope="col">Your answer</th><th scope="col">Result</th>
           </tr>
         </thead>
         <tbody>
@@ -364,24 +428,47 @@
               <td>{nameOf(a.concept_id)}</td>
               <td>{prompts.get(a.question_id) ?? a.question_id}</td>
               <td class="verbatim">{a.verbatim}</td>
-              <td>{a.grader}</td>
               <td data-verdict={verdict(a.correct)}>{verdict(a.correct)}</td>
             </tr>
           {/each}
         </tbody>
       </table>
     {/if}
-    {#if panels}<QueryReveal {panels} names={["list_answers", "list_questions", "list_concepts"]} note="list_answers is newest first. The panel shows the latest 100 answers and reports the full count. It joins question prompts and concept names by ID from the other reads." />{/if}
+
+    <h3>Progress by day</h3>
+    {#if !progress.length}
+      <p class="muted">No topics mastered or needed practice again yet. This fills in after a topic is mastered, or mastered and then needs practice again.{#if panels?.timezone} Days follow your study timezone ({panels.timezone}).{/if}</p>
+    {:else}
+      <table>
+        <thead><tr><th scope="col">Day</th><th scope="col">Mastered</th><th scope="col">Needed practice again</th></tr></thead>
+        <tbody>
+          {#each progress as [day, counts]}
+            <tr><th scope="row">{day}</th><td>{counts.mastered}</td><td>{counts.lost}</td></tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+    {#if devOn && panels}
+      <QueryReveal {panels} names={["list_answers", "list_questions", "list_concepts"]} note="list_answers is newest first. The panel shows the latest 100 answers and reports the full count. It joins question prompts and concept names by ID from the other reads." />
+      <QueryReveal {panels} names={["mastery_timeline", "meta_read"]} note="Convert each change timestamp to the student's study timezone, then group by local day. Count transitions to mastered except from due as gains, and transitions from mastered or due to slipped as losses." />
+    {/if}
   </section>
 {/if}
 
 <style>
   .heading {
     display: flex;
-    align-items: baseline;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 1rem;
     margin-bottom: 1rem;
+    flex-wrap: wrap;
+  }
+  .heading-side {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.25rem;
   }
   .conn {
     margin: 0;
@@ -390,6 +477,17 @@
     align-items: center;
     gap: 0.4rem;
     font-size: 0.9rem;
+  }
+  .dev-toggle {
+    color: var(--dim);
+    font-size: 0.85rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    cursor: pointer;
+  }
+  .dev-toggle input {
+    accent-color: var(--accent);
   }
   .dot {
     width: 0.6rem;
@@ -407,43 +505,18 @@
   [data-connection="failed"] .dot {
     background: var(--stop);
   }
-  .summary {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
-    gap: 0.6rem;
-    margin-bottom: 1rem;
-  }
-  .summary-query { grid-column: 1 / -1; }
-  .tile {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-panel);
-    padding: 0.6rem 0.8rem;
-    display: flex;
-    flex-direction: column;
-  }
-  .tile .n {
-    font-size: 1.6rem;
-    line-height: 1.2;
-  }
-  .tile .l {
-    color: var(--dim);
-    font-size: 0.85rem;
-  }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
-    gap: 1rem;
-    margin-bottom: 1rem;
-  }
   .panel {
     background: var(--surface);
     border: 1px solid var(--line);
     border-radius: var(--radius-panel);
     padding: 1rem 1.1rem;
     min-width: 0;
+    margin-bottom: 1rem;
   }
-  .graph-panel { margin-bottom: 1rem; }
+  .lead { margin-bottom: 1rem; }
+  .today-sentence { font-size: 1.05rem; margin: 0 0 0.5rem; }
+  .today-list { margin: 0 0 0.75rem; padding-left: 1.2rem; }
+  .cta { margin: 0; color: var(--dim); }
   .panel h2 {
     font-size: 1.05rem;
     margin-bottom: 0.7rem;
@@ -472,9 +545,7 @@
   tbody th {
     font-weight: 500;
   }
-  .r {
-    text-align: right;
-  }
+  .check { display: block; color: var(--dim); font-size: 0.85rem; margin-top: 0.2rem; }
   .verbatim {
     overflow-wrap: anywhere;
     font-family: var(--font-numeric);
@@ -510,5 +581,8 @@
   }
   .problem {
     color: var(--stop);
+  }
+  @media (max-width: 30rem) {
+    .heading-side { align-items: flex-start; }
   }
 </style>

@@ -80,12 +80,35 @@ export interface StudentsResponse {
   students: string[];
 }
 
+/** One gate's progress toward mastery, as the panels API reports it. */
+export interface GateProgress {
+  current: number;
+  required: number;
+  met: boolean;
+}
+
+/**
+ * A concept's mastery checklist at the panels snapshot time: score, distinct days and
+ * questions, the time spread between practice, and any post-slip rest (`cooldown` in the
+ * wire shape; the page calls it resting). Same gate numbers as `why.gates`, for every
+ * concept instead of only the selected one. Optional so older responses still parse.
+ */
+export interface Checklist {
+  concept_id: string;
+  distinct_days: GateProgress;
+  distinct_questions: GateProgress;
+  spread: { current_secs: number; required_secs: number; met: boolean };
+  score: { current: number; required_practising: number; required_mastered: number; practising_met: boolean; mastered_met: boolean; slips: number };
+  cooldown: { in_cooldown: boolean; cooldown_until: string | null; required_hours: number };
+}
+
 export interface Panels {
   at: string;
   projected_due_ids: string[];
   queries: Record<string, string>;
   timezone: string;
-  study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[] }[];
+  checklists?: Checklist[];
+  study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[]; dependents?: number; evidence_count?: number; last_practiced_at?: string | null; days_since_last_practice?: number | null }[];
   risk: { concept_id: string; name: string; slipped_prerequisites: {name: string; path: string[]}[] }[];
   risk_ids: string[];
   total_risk: number;
@@ -94,6 +117,6 @@ export interface Panels {
   due: { concept_id: string; name: string; due_at: string | null }[]; total_due: number;
   questions: { id: string; prompt: string }[];
   history: { id: string; concept_id: string; name: string; seq: number; from: Status; to: Status; at: string; day: string; score: number; distinct_questions: number; distinct_days: number; spread_met: boolean; cooldown_until: string | null }[];
-  why: null | { gates: { distinct_days: Gate; distinct_questions: Gate; spread: {current_secs: number; required_secs: number; met: boolean}; score: {current: number; required_mastered: number; mastered_met: boolean}; cooldown: {in_cooldown: boolean; cooldown_until: string | null; required_hours: number} }; blocking_chains: string[][] };
+  why: null | { gates: { distinct_days: Gate; distinct_questions: Gate; spread: {current_secs: number; required_secs: number; met: boolean}; score: {current: number; required_practising: number; required_mastered: number; practising_met: boolean; mastered_met: boolean; slips: number}; cooldown: {in_cooldown: boolean; cooldown_until: string | null; required_hours: number} }; blocking_chains: string[][] };
 }
 interface Gate { current: number; required: number; met: boolean }
