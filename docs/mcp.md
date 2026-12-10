@@ -816,12 +816,22 @@ then `/mcp` in Claude Code to sign in. The dashboard is `https://keystone.nryn.d
 
 ## Tools
 
-All inputs are JSON objects with `additionalProperties: false`; unknown fields, wrong types and
+All inputs are JSON objects; unknown fields, wrong types and
 unknown question kinds are refused before the tool runs, as an `invalid_input` tool error whose
 message starts `failed to deserialize parameters`. Every id the client passes
 (concept, material, question, answer) follows `grade::check_id`: 1 to 64 of `a-z`, `0-9`, `-`, `_`,
 starting with a letter or digit (`^[a-z0-9][a-z0-9_-]{0,63}$`). The schema states every bound and
 the tool checks it again.
+
+**Schemas are published in a Gemini-compatible subset.** Gemini's function calling accepts only an
+OpenAPI-3.0-style subset of JSON Schema, and the Gemini app drops the connection after downloading
+`tools/list` if a schema steps outside it. So `tools/list` carries each input schema rewritten by
+`mcp::schema::gemini_compatible`: `$ref`s are inlined and `$defs`/`$schema` removed, `oneOf`
+becomes `anyOf`, `const` becomes a one-value `enum`, `["string","null"]` becomes `"string"` with
+`"nullable": true`, and `additionalProperties`, `default`, `title` and non-Gemini `format`s are
+dropped. Types, bounds, patterns, required fields and descriptions are unchanged. Nothing is
+loosened: the strictness above (unknown fields refused) is enforced when the arguments are
+deserialized, not by the published schema.
 
 Text is refused (`invalid_input`, naming the field and the code point) if it holds a control
 character (NUL included) or a bidi control (U+202A-U+202E, U+2066-U+2069), which could hide or

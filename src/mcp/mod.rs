@@ -16,6 +16,7 @@ pub mod auth;
 pub mod error;
 pub mod http;
 pub mod links;
+pub mod schema;
 pub mod stdio;
 pub mod sync;
 pub mod tools;
@@ -83,13 +84,21 @@ enum Binding {
 }
 
 impl StudyServer {
+    /// The tool router with every input schema rewritten into the subset Gemini accepts
+    /// ([`schema::gemini_compatible`]). The one place the rewrite is applied.
+    fn schema_safe_router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        schema::rewrite_router(&mut router);
+        router
+    }
+
     /// A server for `student` over `tools`. The id is validated by every tool call.
     pub fn new(tools: Arc<Tools>, student: &str) -> Self {
         Self {
             tools,
             student: student.into(),
             binding: Binding::Fixed,
-            tool_router: Self::tool_router(),
+            tool_router: Self::schema_safe_router(),
         }
     }
 
@@ -100,7 +109,7 @@ impl StudyServer {
             tools,
             student: "".into(),
             binding: Binding::PerRequest(Arc::default()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::schema_safe_router(),
         }
     }
 

@@ -279,13 +279,16 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
         "\"maxLength\":200",
         "\"maxLength\":4000",
         "\"pattern\":\"^[a-z0-9][a-z0-9_-]{0,63}$\"",
-        "\"additionalProperties\":false",
     ] {
         assert!(concepts.contains(want), "{want} not in {concepts}");
     }
+    // Published in the Gemini-compatible subset (src/mcp/schema.rs).
+    for gone in ["additionalProperties", "$ref", "$defs", "oneOf", "const"] {
+        assert!(!concepts.contains(gone), "{gone} in {concepts}");
+    }
     let questions = schema("add_questions");
     for want in [
-        "\"oneOf\"",
+        "\"anyOf\"",
         "\"mcq\"",
         "\"numeric\"",
         "\"short_exact\"",
