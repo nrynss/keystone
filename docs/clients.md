@@ -40,7 +40,8 @@ comes from the client's own `--help` or official docs, as cited.
 | ChatGPT | remote connector | **connected** | Web, 2026-12-10, only with a user-defined client (see ChatGPT, below) |
 | Gemini app | remote connector | **parked** | 2026-12-10: signs in and lists tools, then reports it cannot connect; every request succeeds (#12) |
 | Grok | remote connector | **connected** | grok.com, 2026-12-10: DCR, GitHub sign-in, tools listed |
-| Claude Code, Codex CLI, Cursor | remote | untested | needs the hosted deploy |
+| opencode | remote | **connected** | 2.5.0, 2026-12-11: OAuth (loopback), `progress` with the dashboard link |
+| Claude Code, Codex CLI, Cursor | remote | not planned | owner's scope decision, 2026-12-10 (#12) |
 
 ## The one-process rule
 
@@ -194,6 +195,8 @@ which the verified run used, is still read: 2.4.6 normalises it to the form abov
 
 **Check it connected:** `opencode debug config` shows the `keystone` entry as opencode read it;
 `opencode mcp list` lists servers and their status. Then ask for `progress`.
+
+**Remote (hosted) server.** Run `opencode mcp add keystone --url https://keystone.nryn.dev/mcp`, then `opencode mcp list && opencode mcp auth keystone` to sign in. Run them together: `auth` alone can report "MCP server not found" until opencode's background service has loaded the folder. `--standalone` always failed. This was verified with 2.5.0 on 2026-12-11.
 
 **Known issues: opencode keeps Keystone running.** `opencode run` hands the work to opencode's
 background service, which starts Keystone and keeps it alive after the run ends (#12, finding 3).
