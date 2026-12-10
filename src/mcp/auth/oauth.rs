@@ -28,11 +28,11 @@ use super::{
     cookie, ct_eq, pages, random_token, set_cookie,
 };
 
-/// Most redirect URIs per client, and the longest one.
 /// Redirect URIs one client may register. Google's Gemini registers more than five (seen
 /// 2026-12-10, refused at the old cap of 5); 20 keeps a generous margin and the registration
 /// stays bounded by `MAX_REGISTRATION` anyway.
 const MAX_REDIRECT_URIS: usize = 20;
+/// The longest redirect URI, in bytes.
 const MAX_URI: usize = 1024;
 /// Longest client name, in characters.
 const MAX_CLIENT_NAME: usize = 64;
@@ -138,7 +138,7 @@ async fn blocking<T: Send + 'static>(
 
 // Registration ------------------------------------------------------------------------------------
 
-/// Checks redirect URIs (registration and metadata documents): 1 to 5, each at most 1024
+/// Checks redirect URIs (registration and metadata documents): 1 to 20, each at most 1024
 /// bytes, absolute, no fragment or user info, and `https`, or `http` on a loopback host (the MCP
 /// spec: "either localhost or HTTPS").
 pub fn check_redirect_uris(uris: &[String]) -> Result<Vec<String>, String> {
