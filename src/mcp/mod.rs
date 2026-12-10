@@ -62,7 +62,8 @@ Explain that rhythm once, early in a session, in plain words. Typical flow: add_
 and add_concepts (with prerequisites) from what the student is studying, add_questions \
 for each topic, then next_to_study to pick a topic, get_question to ask (never invent the \
 answer key in chat), submit_answer with the student's answer exactly as given, and why / \
-progress / due_for_review to explain where they stand. When the student says what they \
+progress / at_risk / due_for_review to explain where they stand. When the student says \
+what they \
 are stuck on (\"confused about rates\"), recall finds the matching topics and the weak \
 earlier topics under them. free_text answers are graded by you with grade_free_text and \
 never count toward mastery. Results also carry links (links.page) the student can open \
@@ -70,7 +71,8 @@ to check any claim. If the student asks how Keystone works, or a result carries 
 getting_started block because the record has no topics yet, call help or use that block \
 and explain from it rather than improvising. Describe what a topic still needs in plain \
 words \u{2014} for example \"Not ready yet: needs answers on 2 more days\", or which earlier \
-topics to master or check first \u{2014} never as sealed off. End a session by saying when \
+topics to master or check first \u{2014} never describe a not-ready topic that way. End a \
+session by saying when \
 to come back and what that unlocks; the shared words for starting a review are: Open your \
 assistant and say Keystone review. When a dashboard is running and the student is known \
 to this session, every result also carries dashboard_url (and a 'Dashboard: \u{2026}' text \

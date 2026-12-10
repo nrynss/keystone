@@ -62,11 +62,15 @@ tomorrow is part of the plan, not falling behind.";
 
 /// How a mastered topic comes back for a check (`mastery::INITIAL_REVIEW_INTERVAL_DAYS` is
 /// 3; an on-time correct answer while mastered doubles the interval, a late one keeps it,
-/// and needing practice again resets it to 3).
+/// and needing practice again resets it to 3). A topic due for a check returns to mastered
+/// on a correct answer only while its mastery gates are still met, and a wrong latest
+/// answer slips a mastered or due topic (an older backdated one does not).
 pub const REVIEW: &str = "A mastered topic comes back for a quick check after its review \
-interval passes \u{2014} 3 days when it is first mastered. Answer correctly and it stays \
-mastered (the next check is further away if you answered on time); get it wrong and it \
-needs practice again.";
+interval passes \u{2014} 3 days when it is first mastered. Answer the check correctly and \
+a mastered topic stays mastered; a topic due for a check goes back to mastered when its \
+mastery gates are still met, and answering correctly before the interval passes pushes \
+the next check further away. If your latest answer on it is wrong, it needs practice \
+again.";
 
 /// How mastery is earned: the gates (`mastery::MASTERED_SCORE` 8,
 /// `MIN_DISTINCT_QUESTIONS` 2, `MIN_DISTINCT_DAYS` 3, `PRACTISING_SCORE` 3, and the spread
@@ -86,9 +90,10 @@ apart or spanning at least 30% of the time since your first answer. Your score g
 point for each new day with a correct answer and 2 for each new question, and takes 3 \
 off each time a mastered topic needs practice again; practising starts at a score of 3. \
 After a topic needs practice again, wait 2 days before correct answers can master it \
-again. If a question on a mastered topic is answered wrongly, that topic needs practice \
-again: topics built on it are worth rechecking, and a topic that needs it first is Not \
-ready yet until it is mastered again. On your dashboard your topics are grouped as \
+again. If your latest answer on a mastered topic, or on a topic due for a quick check, is \
+wrong, that topic needs practice again: topics built on it are worth rechecking, and a \
+topic you have not started that needs it first is Not ready yet until it is mastered \
+again. On your dashboard your topics are grouped as \
 Practising, Ready to start, Not ready yet and Mastered.";
 
 /// The dashboard, and how its link reaches the student. The clickable-link rule is the
@@ -314,7 +319,19 @@ mod tests {
         }
         surfaces.push(MASTERY.to_string());
         for banned in [
-            "locked", "rests on", "slipped", "evidence", "at-risk", "at risk", "grader",
+            "locked",
+            "sealed",
+            "rests on",
+            "slipped",
+            "slipping",
+            "evidence",
+            "at-risk",
+            "at risk",
+            "grader",
+            "load-bearing",
+            "frontier",
+            "dependents",
+            "cooldown",
         ] {
             for s in &surfaces {
                 assert!(

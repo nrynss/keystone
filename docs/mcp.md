@@ -979,7 +979,8 @@ verbatim); show the dashboard URL as a clickable link whenever progress is menti
 session, starting with the first mention, when a dashboard is running and the student is
 known, and never invent one; describe what a topic still needs in plain words ("Not ready
 yet: needs answers on 2 more days", or which earlier topics to master or check first), never
-as sealed off; use `help` or a `getting_started` block rather than improvising when the record
+describing a not-ready topic that way; use `help` or a `getting_started` block rather than
+improvising when the record
 is empty or the student asks how it works; and end a session by saying when to come back and
 what that unlocks, closing with the shared words for starting a review.
 

@@ -409,13 +409,16 @@ async fn help_returns_the_guide_by_topic_and_opens_no_store() {
     // the top-level dashboard_url the MCP layer adds.
     let full = ok(&fx, "help", json!({})).await;
     assert_eq!(full["dashboard_url"], "http://127.0.0.1:7878/students/ann");
+    assert_eq!(full["links"]["page"], "http://127.0.0.1:7878/students/ann");
     assert_eq!(full["what"], WHAT);
     assert_eq!(full["start_ways"].as_array().unwrap().len(), 3);
     assert_eq!(full["examples"].as_array().unwrap().len(), 3);
     for (key, want) in [
         ("daily", "at least 3 different days"),
+        ("daily", "latest answer on it is wrong"),
         ("mastery", "a score of at least 8"),
         ("mastery", "never count toward mastery"),
+        ("mastery", "topic you have not started that needs it first"),
         ("dashboard", "web page in your browser"),
         ("mistakes", "cannot delete a topic yet"),
         ("mistakes", "merge it into the right one"),
@@ -440,6 +443,10 @@ async fn help_returns_the_guide_by_topic_and_opens_no_store() {
     ] {
         let v = ok(&fx, "help", json!({"topic": topic})).await;
         assert_eq!(v["topic"], topic);
+        assert_eq!(
+            v["links"]["page"], "http://127.0.0.1:7878/students/ann",
+            "{topic}: {v}"
+        );
         assert!(v.to_string().contains(want), "{topic}: {v}");
     }
     // Case-insensitive, and the start section carries no other section's text.
@@ -457,6 +464,33 @@ async fn help_returns_the_guide_by_topic_and_opens_no_store() {
         assert!(msg.contains(t), "{msg}");
     }
     // Nothing above touched a store: the data directory is still empty.
+    assert_eq!(std::fs::read_dir(fx.dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn help_refuses_a_student_id_validation_would_refuse() {
+    let fx = fixture().await;
+    // At the tool layer (no MCP session to bind first): a student id validation refuses is
+    // refused before the topic is even looked at, with the same code as every other tool.
+    for bad in ["", "../x"] {
+        let e = fx
+            .tools
+            .help(bad, keystone::mcp::tools::HelpInput::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_id", "{bad:?}: {e}");
+    }
+    let e = fx
+        .tools
+        .help(
+            "../x",
+            keystone::mcp::tools::HelpInput {
+                topic: Some("nope".to_string()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "invalid_id", "{e}");
     assert_eq!(std::fs::read_dir(fx.dir.path()).unwrap().count(), 0);
 }
 
@@ -1891,6 +1925,7 @@ async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
         ("due_for_review", json!({})),
         ("recall", json!({"text": "fractions"})),
         ("progress", json!({})),
+        ("help", json!({})),
         (
             "merge_concepts",
             json!({"source": "decimals", "target": "fractions"}),
@@ -1916,7 +1951,7 @@ async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
                     "{v}"
                 );
             }
-            "merge_concepts" | "link_concepts" => {
+            "merge_concepts" | "link_concepts" | "help" => {
                 assert_eq!(v["links"]["page"], URL, "{v}");
             }
             _ => {}
@@ -1936,6 +1971,7 @@ async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
             "due_for_review",
             "get_question",
             "grade_free_text",
+            "help",
             "link_concepts",
             "merge_concepts",
             "next_to_study",
