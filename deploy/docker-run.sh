@@ -119,11 +119,13 @@ for origin in ${CIMD_ORIGINS}; do
   SERVE_ARGS+=(--cimd-origin "${origin}")
 done
 
-if [[ "${IMAGE}" == */* ]]; then
+# Pull only when the image is not already here, so a rollback to the previous image works even
+# when the registry is unreachable.
+if [[ "${IMAGE}" == */* ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
   docker pull --quiet "${IMAGE}" >/dev/null
 fi
 
-if docker inspect "${NAME}" >/dev/null 2>&1; then
+if docker container inspect "${NAME}" >/dev/null 2>&1; then
   echo "Replacing the running ${NAME} container"
   docker stop --time 30 "${NAME}" >/dev/null || true
   docker rm -f "${NAME}" >/dev/null
@@ -132,6 +134,6 @@ fi
 echo "Starting ${NAME} from ${IMAGE}"
 docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "${SERVE_ARGS[@]}"
 
-echo "Image:        $(docker inspect "${NAME}" --format '{{.Config.Image}}')"
-echo "Memory limit: $(docker inspect "${NAME}" --format '{{.HostConfig.Memory}}') bytes"
+echo "Image:        $(docker container inspect "${NAME}" --format '{{.Config.Image}}')"
+echo "Memory limit: $(docker container inspect "${NAME}" --format '{{.HostConfig.Memory}}') bytes"
 echo "Check health: curl -k -sS --resolve ${PUBLIC_HOST}:443:127.0.0.1 https://${PUBLIC_HOST}/healthz"

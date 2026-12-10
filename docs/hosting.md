@@ -120,8 +120,15 @@ The result should be `200` with JSON, and no `cf-mitigated` header.
   | `DEPLOY_SSH_KEY` | private key of a deploy key authorised on the box (no passphrase) |
   | `DEPLOY_KNOWN_HOSTS` | the box's line(s) from `ssh-keyscan 167.233.247.107`, checked against the host's real key |
 
-  `deploy.yml` uses the `production` environment, as ai-ville's does. GitHub creates the
-  environment on the first run if it does not already exist.
+- **The `production` environment.** Create it yourself before the first deploy, under
+  *Settings → Environments*: restrict deployment branches to `main`, add yourself as a required
+  reviewer if you want a click before each deploy, and store the three secrets above as
+  **environment** secrets, not repository secrets. An environment GitHub creates on first use has
+  no rules. Both workflows also refuse to run from any ref but `main`, since `deploy.yml` runs
+  `deploy/*.sh` from the ref as root on the box.
+- **Authorise the deploy key on the box.** Generate a dedicated key pair
+  (`ssh-keygen -t ed25519 -N '' -C keystone-deploy`), append the public half to
+  `/root/.ssh/authorized_keys` on `foleyflow`, and store the private half as `DEPLOY_SSH_KEY`.
 
 ## On the box
 
@@ -197,8 +204,12 @@ any firewall change (#31, T7.1's note):
   80 and 443 to [Cloudflare's published ranges](https://www.cloudflare.com/ips/). That change
   affects every app on the box, so it is the owner's call and a runbook change. Docker-published
   ports bypass UFW's INPUT chain, so the restriction must go in the `DOCKER-USER` chain, not only
-  in `ufw allow`. Until then, a forged header can only change which rate-limit bucket a request
-  counts against. It cannot bypass sign-in, the per-account limits or the storage quotas.
+  in `ufw allow`. Until then, **the per-address limits do nothing against anyone who knows the
+  origin IP**: each forged address gets a fresh bucket, so the `register`, `calls`, sign-in flow
+  and per-address email limits can all be sidestepped. Sign-in itself, the per-account limits,
+  the storage quotas and the global caps still hold. The global caps can be exhausted, though: a
+  flood of email sends can use up `email_sends_per_day` and turn email sign-in off for everyone
+  until the next day or a restart.
 
 ## Running it
 

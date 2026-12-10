@@ -39,7 +39,7 @@ export PUBLIC_HOST NAME
 echo "=== Keystone redeploy: ${target} ==="
 
 # 1. Rollback target.
-prev_id="$(docker inspect "${NAME}" --format '{{.Image}}' 2>/dev/null || true)"
+prev_id="$(docker container inspect "${NAME}" --format '{{.Image}}' 2>/dev/null || true)"
 prev_ref=""
 if [[ -n "${prev_id}" ]]; then
   prev_ref="$(docker image inspect "${prev_id}" --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' 2>/dev/null || true)"
@@ -65,6 +65,9 @@ rollback() {
   if [[ -n "${prev_ref}" ]]; then
     echo "Rolling back to ${prev_ref}" >&2
     IMAGE="${prev_ref}" "${RUN}" >&2 || echo "CRITICAL: rollback to ${prev_ref} failed" >&2
+  else
+    echo "First deploy: removing the failed container" >&2
+    docker rm -f "${NAME}" >/dev/null 2>&1 || true
   fi
   exit 1
 }
@@ -82,7 +85,7 @@ while (( $(date +%s) < deadline )); do
   if [[ "${body}" == *'"status":"ok"'* && "${body}" == *"\"commit\":\"${expected}\""* ]]; then
     break
   fi
-  if [[ "$(docker inspect "${NAME}" --format '{{.State.Running}}' 2>/dev/null)" != "true" ]]; then
+  if [[ "$(docker container inspect "${NAME}" --format '{{.State.Running}}' 2>/dev/null)" != "true" ]]; then
     rollback "the container stopped"
   fi
   body=""
@@ -92,7 +95,7 @@ done
 echo "healthz: ${body}"
 
 # 5. Prune: keep the running image and the previous one (for a quick rollback).
-keep="$(docker inspect "${NAME}" --format '{{.Image}}') ${prev_id}"
+keep="$(docker container inspect "${NAME}" --format '{{.Image}}') ${prev_id}"
 while read -r id; do
   [[ -z "${id}" || " ${keep} " == *" ${id}"* || " ${keep} " == *":${id}"* ]] && continue
   docker image rm "${id}" >/dev/null 2>&1 && echo "Removed old image ${id}" || true
@@ -101,7 +104,7 @@ docker image prune -f >/dev/null || true
 
 echo
 echo "=== Deployment Successful ==="
-echo "Container: ${NAME} ($(docker inspect "${NAME}" --format '{{.Id}}' | cut -c1-12))"
+echo "Container: ${NAME} ($(docker container inspect "${NAME}" --format '{{.Id}}' | cut -c1-12))"
 echo "Image:     ${target}"
 echo "Commit:    ${expected}"
 echo "Memory:    $(docker stats --no-stream --format '{{.MemUsage}}' "${NAME}")"
