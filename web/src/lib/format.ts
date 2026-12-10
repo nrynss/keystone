@@ -232,8 +232,11 @@ export interface TopicRow {
   concept: ConceptSummary;
   /** Direct prerequisites not frontier-ready, by name — what to do first. */
   missingNames: string[];
-  /** The subset of those due for a check (stored due or projected due), by name. */
+  /** The subset of those due for a check (stored due or projected due), by name. Partitioned
+   * by id before naming, so a non-due topic sharing a due topic's name survives. */
   missingDueNames: string[];
+  /** The rest, to master, by name (id-partitioned like `missingDueNames`). */
+  missingMasterNames: string[];
 }
 
 export interface TopicSection {
@@ -259,12 +262,14 @@ export function groupTopics(
   for (const concept of sorted) {
     const missingIds = (prereqs.get(concept.id) ?? []).filter((id) => !done.has(id));
     const missing = missingIds.map((id) => byId.get(id)?.name ?? id);
-    const missingDueNames = missingIds
-      .filter((id) => byId.get(id)?.status === "due" || projected.has(id))
+    const isDue = (id: string) => byId.get(id)?.status === "due" || projected.has(id);
+    const missingDueNames = missingIds.filter(isDue).map((id) => byId.get(id)?.name ?? id);
+    const missingMasterNames = missingIds
+      .filter((id) => !isDue(id))
       .map((id) => byId.get(id)?.name ?? id);
     const ready = missing.length === 0;
     const group = topicGroupOf(concept.status, ready);
-    sections.find((s) => s.id === group)?.topics.push({ concept, missingNames: missing, missingDueNames });
+    sections.find((s) => s.id === group)?.topics.push({ concept, missingNames: missing, missingDueNames, missingMasterNames });
   }
   return sections;
 }
@@ -298,6 +303,12 @@ export interface TopicNoteInput {
   /** The subset of those due for a check first (stored or projected due). */
   missingDueNames?: readonly string[];
   /**
+   * The rest, to master — partitioned by id by the caller when available (so a non-due
+   * topic sharing a due topic's name is kept). When omitted, derived from `missingNames`
+   * by name as a fallback for name-only callers.
+   */
+  missingMasterNames?: readonly string[];
+  /**
    * Whether the student already has a correct Keystone-graded answer for this topic on
    * the snapshot day — the only kind that advances the distinct-day gate.
    */
@@ -320,11 +331,14 @@ export interface TopicNoteInput {
 export function topicNotes(input: TopicNoteInput): string[] {
   const notes: string[] = [];
   const cl = input.checklist ?? undefined;
-  const dueMissing = new Set(input.missingDueNames ?? []);
-  if (dueMissing.size) {
-    notes.push(`Check ${joinNames([...dueMissing])} first.`);
+  const dueNames = input.missingDueNames ?? [];
+  if (dueNames.length) {
+    notes.push(`Check ${joinNames(dueNames)} first.`);
   }
-  const masterMissing = (input.missingNames ?? []).filter((n) => !dueMissing.has(n));
+  const dueSet = new Set(dueNames);
+  const masterMissing =
+    input.missingMasterNames ??
+    (input.missingNames ?? []).filter((n) => !dueSet.has(n));
   if (masterMissing.length) {
     notes.push(`Master ${joinNames(masterMissing)} first.`);
   }
@@ -515,17 +529,20 @@ export function blockerSplit(
   blockers: readonly { id: string; name: string }[],
   concepts: readonly ConceptSummary[],
   projectedDueIds: readonly string[] = []
-): { missingNames: string[]; missingDueNames: string[] } {
+): { missingNames: string[]; missingDueNames: string[]; missingMasterNames: string[] } {
   const byId = new Map(concepts.map((c) => [c.id, c]));
   const projected = new Set(projectedDueIds);
   const missingNames: string[] = [];
   const missingDueNames: string[] = [];
+  const missingMasterNames: string[] = [];
   for (const b of blockers) {
     const name = byId.get(b.id)?.name ?? b.name;
     missingNames.push(name);
+    // Partition per blocker id: a non-due namesake must not be dropped by name.
     if (byId.get(b.id)?.status === "due" || projected.has(b.id)) missingDueNames.push(name);
+    else missingMasterNames.push(name);
   }
-  return { missingNames, missingDueNames };
+  return { missingNames, missingDueNames, missingMasterNames };
 }
 
 /**
@@ -582,12 +599,14 @@ export function unlocksNext(
     }))
     .sort((a, b) => a.missingIds.length - b.missingIds.length || a.missingIds.join().localeCompare(b.missingIds.join()))
     .map((g) => {
-      const missingDueNames = g.missingIds.filter(isDue).map(name);
-      const dueSet = new Set(missingDueNames);
+      // Partition by id before mapping to names: two missing topics can share one name
+      // (one due, one not), and a name-based re-split would drop the non-due namesake.
+      const dueIds = g.missingIds.filter(isDue);
+      const masterIds = g.missingIds.filter((id) => !isDue(id));
       return {
         missingNames: g.missingIds.map(name),
-        missingDueNames,
-        missingMasterNames: g.missingIds.map(name).filter((n) => !dueSet.has(n)),
+        missingDueNames: dueIds.map(name),
+        missingMasterNames: masterIds.map(name),
         unlockNames: g.unlockIds.map(name),
         unlockIds: g.unlockIds
       };

@@ -510,7 +510,11 @@ describe("blockerSplit", () => {
         cs,
         ["c"]
       )
-    ).toEqual({ missingNames: ["Alpha", "Beta", "Gamma"], missingDueNames: ["Alpha", "Gamma"] });
+    ).toEqual({
+      missingNames: ["Alpha", "Beta", "Gamma"],
+      missingDueNames: ["Alpha", "Gamma"],
+      missingMasterNames: ["Beta"]
+    });
     // And topicNotes words the split check-first / master-first:
     const split = blockerSplit([{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], cs);
     expect(topicNotes({ status: "not_started", ...split })).toEqual([
@@ -521,8 +525,44 @@ describe("blockerSplit", () => {
   it("unknown blockers keep their given name and are not due", () => {
     expect(blockerSplit([{ id: "gone", name: "Gone" }], cs)).toEqual({
       missingNames: ["Gone"],
-      missingDueNames: []
+      missingDueNames: [],
+      missingMasterNames: ["Gone"]
     });
+  });
+});
+
+describe("same-name prerequisites", () => {
+  // Two distinct topics share one name: "Fractions" (due) and "Fractions" (practising).
+  // The check/master split is by id, so the practising namesake is never dropped.
+  const cs = [
+    concept("fractions-a", "Fractions", "due"),
+    concept("fractions-b", "Fractions", "practising"),
+    concept("x", "X topic", "not_started")
+  ];
+  const es: Edge[] = [
+    { from: "x", to: "fractions-a" },
+    { from: "x", to: "fractions-b" }
+  ];
+  it("topic row keeps both names: check the due one, master the other", () => {
+    const row = groupTopics(cs, es)[2].topics[0];
+    expect(row.missingDueNames).toEqual(["Fractions"]);
+    expect(row.missingMasterNames).toEqual(["Fractions"]);
+    expect(
+      topicNotes({
+        status: row.concept.status,
+        missingNames: row.missingNames,
+        missingDueNames: row.missingDueNames,
+        missingMasterNames: row.missingMasterNames
+      })
+    ).toEqual(["Check Fractions first.", "Master Fractions first."]);
+  });
+  it("unlocks keeps both names in the sentence", () => {
+    const [group] = unlocksNext(cs, es);
+    expect(group.missingDueNames).toEqual(["Fractions"]);
+    expect(group.missingMasterNames).toEqual(["Fractions"]);
+    expect(unlockSentence(group.missingDueNames, group.missingMasterNames, group.unlockNames)).toBe(
+      "Check Fractions and master Fractions and you unlock X topic."
+    );
   });
 });
 
