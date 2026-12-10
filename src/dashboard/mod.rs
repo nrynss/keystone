@@ -15,7 +15,8 @@
 //! | anything else | the embedded page (`index.html` is the SPA fallback for paths without a file extension) |
 //!
 //! Errors are JSON `{"code": "...", "error": "..."}`: 400 `bad_student_id`, 404 `not_found`
-//! (unknown student, concept or route), 403 `forbidden_host`, 405 `method_not_allowed`, 503
+//! (unknown student, concept or route), 403 `forbidden_host`, 405 `method_not_allowed`, 409
+//! `store_in_use` (another Keystone process holds the student's store; no path is shown), 503
 //! `shutting_down`, 500 `internal` (the cause goes to the log, not the response).
 //!
 //! # SSE
@@ -532,6 +533,7 @@ enum ApiError {
     Unauthenticated,
     MethodNotAllowed,
     TooManyStreams,
+    StoreInUse,
     Closed,
     Internal,
 }
@@ -541,6 +543,7 @@ impl From<Error> for ApiError {
         match e {
             Error::BadStudentId { .. } => Self::BadId(e.to_string()),
             Error::StoreManagerClosed => Self::Closed,
+            Error::StoreInUse => Self::StoreInUse,
             e => {
                 tracing::error!(error = %e, "dashboard query failed");
                 Self::Internal
@@ -580,6 +583,15 @@ impl IntoResponse for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_streams",
                 "too many open event streams for this account; close a dashboard tab".into(),
+            ),
+            // 409, not 503: the conflict is with another process's session, which lasts as long
+            // as the student studies. Nothing about this server is unavailable, and a
+            // Retry-After would only invite clients to poll. The page explains it and keeps its
+            // minute refresh, which recovers once the other session closes.
+            Self::StoreInUse => (
+                StatusCode::CONFLICT,
+                "store_in_use",
+                Error::StoreInUse.to_string(),
             ),
             Self::Closed => (
                 StatusCode::SERVICE_UNAVAILABLE,

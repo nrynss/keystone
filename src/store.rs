@@ -26,6 +26,9 @@
 //!   open a second `Database` on the same file and fail on the lock. A store with no outside
 //!   handles is checkpointed and closed (the lock released) while its slot mutex is held, so a
 //!   thread that wants it back waits for the close to finish and then reopens it.
+//! * A store whose file another process holds (Relate's `Locked`: a `serve --stdio` session for
+//!   that student, say) fails to open with [`Error::StoreInUse`], which names no path. Nothing is
+//!   cached, so a later request tries again and succeeds once that process has let go.
 //! * [`StoreManager::shutdown`] checkpoints every cached store and empties the cache. Handles still
 //!   held by callers keep working until dropped; no new store can be opened afterwards
 //!   ([`Error::StoreManagerClosed`]).
@@ -54,6 +57,12 @@ const RESERVED: &[&str] = &[
 /// [`StoreManager::students`]).
 pub(crate) fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Whether `e` is Relate refusing to open a file whose lock another `Database` (in practice,
+/// another process) holds: `relate::Error::Locked`, with or without a source span.
+fn is_store_locked(e: &Error) -> bool {
+    matches!(e, Error::Relate(r) if matches!(r.unlocated(), relate::Error::Locked(_)))
 }
 
 /// Checks a student id against the format in the module docs.
@@ -402,16 +411,20 @@ impl StoreManager {
         ) {
             Ok(opened) => opened,
             Err(e) => {
+                let locked = is_store_locked(&e);
                 // Creation is all or nothing: a store this call began (the file did not exist)
                 // and could not finish is removed, so no half-made store is left for a later
                 // open (the dashboard's, say) to complete with other settings. The `Database`
                 // was dropped inside `schema::open`, releasing the file; the slot lock is held.
-                if !existed {
+                // A locked file is another process's (it created the file meanwhile), never
+                // ours to remove.
+                if !existed && !locked {
                     discard_new_store(&path);
                 }
                 drop(guard);
                 self.forget_if_idle(student, &slot); // do not leave an empty slot behind
-                return Err(e);
+                // Relate's lock error names the file; callers get a typed error without it.
+                return Err(if locked { Error::StoreInUse } else { e });
             }
         };
         let store = Arc::new(Store {

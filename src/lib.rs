@@ -40,6 +40,14 @@ pub enum Error {
     StoreManagerClosed,
     #[error("the server has reached its store quota")]
     StoreQuota,
+    /// Relate refused to open the student's `.rl` file because another `Database` holds its
+    /// lock: in practice another Keystone process (a `serve --stdio` session, say). The message
+    /// names no path. See "The one-process rule" in `docs/clients.md`.
+    #[error(
+        "this student's store is open in another Keystone process; \
+         close that session or use its dashboard"
+    )]
+    StoreInUse,
     #[error("cannot create data directory {path}: {source}")]
     Io {
         path: String,

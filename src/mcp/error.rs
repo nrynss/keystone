@@ -33,6 +33,7 @@ pub const CODES: &[&str] = &[
     "conflict",
     "embedding_mismatch",
     "shutting_down",
+    "store_in_use",
     "quota_exceeded",
     "internal",
 ];
@@ -111,6 +112,7 @@ impl From<Error> for ToolError {
                 Self::new("embedding_mismatch", msg)
             }
             Error::StoreManagerClosed => Self::new("shutting_down", "the server is shutting down"),
+            Error::StoreInUse => Self::new("store_in_use", msg),
             e => {
                 tracing::error!(error = %e, "tool failed");
                 Self::internal()

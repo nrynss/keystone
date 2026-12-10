@@ -920,6 +920,7 @@ refused call.
 | `quota_exceeded` | the public store count, logical graph bytes, or per-store node limit was reached |
 | `embedding_mismatch` | the store was embedded with another model |
 | `shutting_down` | the server is shutting down |
+| `store_in_use` | another Keystone process holds this student's store (for example `serve --http` reaching a student whose `serve --stdio` session is running); close that session and retry. The message names no path. See [the one-process rule](clients.md#the-one-process-rule) |
 | `internal` | anything else; the cause is in the server log, not the response |
 
 **Echoed input is bounded.** An error that quotes the caller's input (an id, an mcq answer that is

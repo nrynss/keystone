@@ -46,7 +46,24 @@ All `GET` / `HEAD`, JSON, built from the named read queries (other methods recei
 | `/api/students/{id}/events` | server-sent events (below) |
 
 Errors: `{"code", "error"}` with 400 `bad_student_id`, 404 `not_found`, 403 `forbidden_host`,
-405 `method_not_allowed`, 503 `shutting_down`, 500 `internal`. A GET never creates a store: an
+405 `method_not_allowed`, 409 `store_in_use`, 503 `shutting_down`, 500 `internal`.
+
+**`store_in_use` (409).** Another Keystone process holds the student's store: a `.rl` file is
+locked whole by the `Database` that has it open, so a separate `keystone serve` cannot read a
+student whose `serve --stdio` session (started by a chat client) is running. Relate reports
+`Locked`; `StoreManager` turns it into `Error::StoreInUse` and the body is always
+`{"code":"store_in_use","error":"this student's store is open in another Keystone process; close
+that session or use its dashboard"}`, never the file's path. 409 rather than 503 with
+`Retry-After`: the conflict lasts as long as that study session, not a moment, and nothing about
+this server is unavailable, so a retry hint would only invite polling. Nothing is cached on the
+refusal, so the next request after the other process exits succeeds; the page says the same
+sentence and its minute refresh picks the data up once the session ends. The fix is to use the
+dashboard of the process that holds the store (`--stdio` serves one, see
+[clients.md](clients.md#the-one-process-rule)). `/api/students` only reads the directory, so it
+still lists the student; `/events` opens without the store, so a stream may be open while the JSON
+is refused.
+
+A GET never creates a store: an
 unknown student (or a directory or symlink named `<id>.rl`) is a 404, checked via
 `symlink_metadata` and opened via `StoreManager::existing_store` (which re-checks under the slot
 lock). Relate's `Database::open` has no open-without-create flag, so a file deleted in the

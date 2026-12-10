@@ -2472,3 +2472,49 @@ async fn logical_bytes_refuse_atomic_tool_batch_and_keep_reads_working() {
         .unwrap();
     assert_eq!(count, 1, "the rejected batch must leave the seed alone");
 }
+
+/// A store another `Database` holds (Relate's own lock, the one a `serve --stdio` process holds)
+/// is refused with the typed `store_in_use`, not `internal`, and the message names no path.
+#[tokio::test]
+async fn a_store_held_elsewhere_is_store_in_use() {
+    let fx = fixture().await;
+    ok(&fx, "progress", json!({})).await; // fx.manager now holds ann's store open
+    let other = Arc::new(StoreManager::new(fx.dir.path(), 4, StoreConfig::default()).unwrap());
+    let tools = Arc::new(Tools::new(
+        other.clone(),
+        ChangeFeed::new(),
+        fx.clock.clock(),
+        Ids::new("u"),
+        None,
+        Syncer::disabled(),
+    ));
+    let elsewhere = Fx {
+        dir: tempfile::tempdir().unwrap(),
+        manager: other.clone(),
+        feed: ChangeFeed::new(),
+        tools: tools.clone(),
+        clock: fx.clock.clone(),
+        client: connect(&tools, "ann").await,
+    };
+    let path = fx.dir.path().to_string_lossy().into_owned();
+    for (name, args) in [
+        ("progress", json!({})),
+        (
+            "add_concepts",
+            json!({"concepts": [{"id": "x", "name": "X", "description": "x"}]}),
+        ),
+    ] {
+        let (code, msg) = refused(&elsewhere, name, args).await;
+        assert_eq!(code, "store_in_use", "{name}: {msg}");
+        assert_eq!(
+            msg,
+            "this student's store is open in another Keystone process; \
+             close that session or use its dashboard"
+        );
+        assert!(!msg.contains(&path), "{msg}");
+    }
+    assert_eq!(other.cached(), 0);
+    // Once the holder lets go, the same tools open it.
+    fx.manager.shutdown().unwrap();
+    ok(&elsewhere, "progress", json!({})).await;
+}
