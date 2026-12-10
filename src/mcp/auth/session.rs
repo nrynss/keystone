@@ -1,7 +1,8 @@
-//! The dashboard's browser sign-in: the same GitHub flow as MCP, ending in a session cookie
-//! (`__Host-keystone-session`: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only, path `/`).
+//! The dashboard's browser sign-in: the same sign-in flow as MCP (GitHub or an emailed code),
+//! ending in a session cookie (`__Host-keystone-session`: `HttpOnly`, `Secure`, `SameSite=Lax`,
+//! host-only, path `/`).
 //!
-//! * `GET /auth/login?next=/path`: signs in with GitHub, then redirects to `next` (a path on
+//! * `GET /auth/login?next=/path`: signs in, then redirects to `next` (a path on
 //!   this server only).
 //! * `GET /auth/me`: `{"student", "login", "csrf"}` for the signed-in browser, else 401.
 //! * `GET /auth/logout`: a page with a sign-out form; `POST /auth/logout` (form field `csrf`,
@@ -62,7 +63,7 @@ pub async fn login(
     let next = url::form_urlencoded::parse(q.as_deref().unwrap_or("").as_bytes())
         .find(|(k, _)| k == "next")
         .map(|(_, v)| v.into_owned());
-    super::oauth::start_upstream(
+    super::email::begin(
         &auth,
         client,
         FlowKind::Dashboard {

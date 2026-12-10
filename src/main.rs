@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keystone::dashboard::{self, ChangeFeed};
-use keystone::mcp::auth::{Allowlist, GithubConfig, PublicConfig};
+use keystone::mcp::auth::{Allowlist, EmailConfig, GithubConfig, PublicConfig};
 use keystone::mcp::stdio::{self, EmbedderChoice, StdioConfig};
 use keystone::schema::StoreConfig;
 use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; allowlist also from KEYSTONE_ALLOW_GITHUB and KEYSTONE_ALLOW_GITHUB_FILE; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated)\n       keystone bench --data DIR --students N\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]\n       keystone export --without-keys <guide.rl> <out.rl>";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] [--email-from 'Name <address>'] [--allow-email ADDRESS|@DOMAIN]... --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; email sign-in from KEYSTONE_RESEND_API_KEY or _FILE with --email-from; allowlist also from KEYSTONE_ALLOW_GITHUB, KEYSTONE_ALLOW_GITHUB_FILE and KEYSTONE_ALLOW_EMAIL; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated)\n       keystone bench --data DIR --students N\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]\n       keystone export --without-keys <guide.rl> <out.rl>";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -153,6 +153,7 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut allow_file = None;
     let mut client_ip_header = None;
     let mut limits = Vec::new();
+    let mut email_from = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
@@ -183,6 +184,11 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
                 allow_given = true;
             }
             "--allow-github-file" => allow_file = Some(value()?.clone()),
+            "--allow-email" => {
+                allow.add_email(value()?)?;
+                allow_given = true;
+            }
+            "--email-from" => email_from = Some(value()?.clone()),
             "--client-ip-header" => client_ip_header = Some(value()?.clone()),
             "--limit" => limits.push(value()?.clone()),
             _ => return Err(USAGE.into()),
@@ -201,11 +207,13 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             || allow_given
             || allow_file.is_some()
             || client_ip_header.is_some()
+            || email_from.is_some()
             || !limits.is_empty())
     {
         return Err(format!(
             "--auth-store, --github-client-secret-file, --cimd-origin, --allow-github-*, \
-             --client-ip-header and --limit are for --public-host only\n{USAGE}"
+             --allow-email, --email-from, --client-ip-header and --limit are for --public-host \
+             only\n{USAGE}"
         )
         .into());
     }
@@ -236,12 +244,18 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
                 |k| std::env::var(k).ok(),
                 secret_file.as_deref().map(std::path::Path::new),
             )?;
+            public.email = EmailConfig::from_env(|k| std::env::var(k).ok(), email_from.as_deref())?;
             public.auth_store = auth_store.map(Into::into);
             public.cimd_origins = cimd_origins;
             if let Ok(list) = std::env::var("KEYSTONE_ALLOW_GITHUB") {
                 allow
                     .add_entries(&list)
                     .map_err(|e| format!("KEYSTONE_ALLOW_GITHUB: {e}"))?;
+            }
+            if let Ok(list) = std::env::var("KEYSTONE_ALLOW_EMAIL") {
+                allow
+                    .add_emails(&list)
+                    .map_err(|e| format!("KEYSTONE_ALLOW_EMAIL: {e}"))?;
             }
             let allow_file =
                 allow_file.or_else(|| std::env::var("KEYSTONE_ALLOW_GITHUB_FILE").ok());

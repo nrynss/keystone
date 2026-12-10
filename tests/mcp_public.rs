@@ -3019,3 +3019,900 @@ async fn direct_public_constructor_sets_quotas_and_rejects_late_configuration() 
     assert!(err.contains("before opening"), "{err}");
     auth.shutdown().await;
 }
+
+// T7.5: email sign-in through a fake Resend. ------------------------------------------------------
+
+const RESEND_KEY: &str = "re_test_key";
+const EMAIL_FROM: &str = "Keystone <sign-in@mail.keystone.test>";
+
+/// A fake Resend: `POST /emails` with the bearer key, records every message it accepts.
+#[derive(Default)]
+struct FakeResend {
+    sent: Mutex<Vec<Json>>,
+    /// How long each send takes, in milliseconds.
+    delay_ms: AtomicU64,
+}
+
+async fn resend_emails(
+    State(r): State<Arc<FakeResend>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Json>,
+) -> Response {
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some(&format!("Bearer {RESEND_KEY}"))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"statusCode": 401, "name": "missing_api_key", "message": "no"})),
+        )
+            .into_response();
+    }
+    let delay = r.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    for field in ["from", "to", "subject", "text", "html"] {
+        assert!(body.get(field).is_some(), "Resend needs `{field}`: {body}");
+    }
+    let n = {
+        let mut sent = r.sent.lock().unwrap();
+        sent.push(body);
+        sent.len()
+    };
+    axum::Json(json!({"id": format!("00000000-0000-0000-0000-{n:012}")})).into_response()
+}
+
+impl FakeResend {
+    fn count(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+
+    fn sent_to(&self, address: &str) -> usize {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["to"][0] == address)
+            .count()
+    }
+
+    /// Waits until more than `before` messages were sent; returns the code of the last one to
+    /// `to`.
+    async fn code_for(&self, to: &str, before: usize) -> String {
+        for _ in 0..200 {
+            if self.count() > before {
+                let sent = self.sent.lock().unwrap();
+                let m = sent
+                    .iter()
+                    .rev()
+                    .find(|m| m["to"][0] == to)
+                    .expect("a message to this address");
+                return code_in(m);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no email was sent to {to}");
+    }
+
+    /// Waits until exactly `n` messages were sent, and checks that no more follow.
+    async fn settles_at(&self, n: usize) {
+        for _ in 0..200 {
+            if self.count() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(self.count(), n, "emails sent");
+    }
+}
+
+fn code_in(m: &Json) -> String {
+    let text = m["text"].as_str().unwrap();
+    let i = text.find("code is ").unwrap() + 8;
+    let code = text[i..i + 6].to_string();
+    assert!(code.bytes().all(|b| b.is_ascii_digit()), "{text}");
+    assert!(m["html"].as_str().unwrap().contains(&code));
+    assert!(m["subject"].as_str().unwrap().contains(&code));
+    assert_eq!(m["from"], EMAIL_FROM);
+    code
+}
+
+async fn start_resend() -> (SocketAddr, Arc<FakeResend>) {
+    let r = Arc::new(FakeResend::default());
+    let app = Router::new()
+        .route("/emails", post(resend_emails))
+        .with_state(r.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, r)
+}
+
+fn email_config(addr: SocketAddr) -> keystone::mcp::auth::EmailConfig {
+    keystone::mcp::auth::EmailConfig {
+        api_key: Secret::new(RESEND_KEY),
+        from: EMAIL_FROM.into(),
+        api_base: format!("http://{addr}"),
+    }
+}
+
+/// A public server with GitHub and email sign-in; `f` adjusts the public configuration.
+async fn start_email(dir: &Path, f: impl FnOnce(&mut PublicConfig)) -> (Public, Arc<FakeResend>) {
+    let (addr, r) = start_resend().await;
+    let p = start_with(dir, HOST, |cfg, _| {
+        let public = cfg.public.as_mut().unwrap();
+        public.email = Some(email_config(addr));
+        f(public);
+    })
+    .await;
+    (p, r)
+}
+
+/// Starts a sign-in at `start_url` and asks for a code for `address`; returns the flow's CSRF
+/// token and the code page's response.
+async fn ask_code(
+    p: &Public,
+    b: &Browser,
+    start_url: &str,
+    address: &str,
+) -> (String, reqwest::Response) {
+    let res = b.get(start_url).await;
+    assert_eq!(res.status(), 200, "the choice page");
+    assert!(b.jar.lock().unwrap().contains_key(auth::FLOW_COOKIE));
+    let html = res.text().await.unwrap();
+    assert!(html.contains("Email me a code"), "{html}");
+    let csrf = csrf_of(&html);
+    let res = b
+        .post_form(
+            &format!("{}/auth/email", p.base),
+            &[("csrf", &csrf), ("email", address)],
+            Some(&p.base),
+        )
+        .await;
+    (csrf, res)
+}
+
+async fn enter_code(p: &Public, b: &Browser, csrf: &str, code: &str) -> reqwest::Response {
+    b.post_form(
+        &format!("{}/auth/email/verify", p.base),
+        &[("csrf", csrf), ("code", code)],
+        Some(&p.base),
+    )
+    .await
+}
+
+/// The whole email leg: the choice page, the code, the code page. Returns the response to the
+/// correct code (the consent page for MCP, a redirect for the dashboard).
+async fn email_leg(
+    p: &Public,
+    r: &FakeResend,
+    b: &Browser,
+    start_url: &str,
+    address: &str,
+) -> reqwest::Response {
+    let before = r.count();
+    let (csrf, res) = ask_code(p, b, start_url, address).await;
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("Check your email"), "{html}");
+    let to = keystone::mcp::auth::email::normalize(address).unwrap();
+    let code = r.code_for(&to, before).await;
+    enter_code(p, b, &csrf, &code).await
+}
+
+fn em(address: &str) -> String {
+    keystone::mcp::auth::email::store_id(&keystone::mcp::auth::email::normalize(address).unwrap())
+}
+
+/// Done when: an email sign-in completes end to end through rmcp's OAuth client and lands in
+/// `em-<hash>.rl`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rmcp_client_signs_in_by_email_and_lands_in_its_own_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |_| {}).await;
+    let challenge = post_mcp(&p, &[]).await.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut m = AuthorizationManager::new(format!("{}/mcp", p.base).as_str())
+        .await
+        .unwrap();
+    m.with_client(p.http.clone()).unwrap();
+    let found = m
+        .resolve_metadata_from_challenge(Some(&challenge))
+        .await
+        .unwrap();
+    m.set_metadata(found.metadata);
+    m.register_client(
+        "rmcp test client",
+        "http://localhost:4567/callback",
+        &["keystone"],
+    )
+    .await
+    .unwrap();
+    let url = m.get_authorization_url(&["keystone"]).await.unwrap();
+
+    let b = Browser::new(&p);
+    // The choice page offers both legs.
+    let choice = b.get(&url).await.text().await.unwrap();
+    assert!(choice.contains("Continue with GitHub") && choice.contains("Email me a code"));
+    b.forget();
+    let res = email_leg(&p, &r, &b, &url, "  Ann@School.EDU ").await;
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    let id = em("Ann@School.EDU");
+    assert_eq!(id, em("Ann@school.edu"), "the domain part is lower-cased");
+    assert!(
+        html.contains("Allow rmcp test client"),
+        "the consent page: {html}"
+    );
+    assert!(
+        html.contains("Signed in with email as <strong>Ann@school.edu</strong>"),
+        "{html}"
+    );
+    assert!(html.contains(&id), "{html}");
+    let back = decide(&p, &b, &html, "allow", "Asia/Kolkata").await;
+    let q = query_of(&back);
+    m.exchange_code_for_token_with_issuer(
+        &q["code"],
+        &q["state"],
+        q.get("iss").map(String::as_str),
+    )
+    .await
+    .unwrap();
+    let token = m.get_access_token().await.unwrap();
+    let client = mcp(&p, &token).await;
+    let added = ok(&client, "add_concepts", concept("fractions")).await;
+    assert_eq!(
+        added["new_concepts"][0]["links"]["page"],
+        format!("{}/students/{id}?concept=fractions", p.base)
+    );
+    m.refresh_token().await.unwrap();
+    let again = mcp(&p, &m.get_access_token().await.unwrap()).await;
+    assert_eq!(
+        ok(&again, "progress", json!({})).await["concepts"]["total"],
+        1
+    );
+    client.cancel().await.unwrap();
+    again.cancel().await.unwrap();
+    p.server.shutdown().await.unwrap();
+    assert_eq!(rl_files(dir.path()), [format!("{id}.rl")]);
+    let (tz, concepts) = read_store(&dir.path().join(format!("{id}.rl")));
+    assert_eq!((tz.as_str(), concepts.len()), ("Asia/Kolkata", 1));
+    // The address is kept on the account (for a deletion confirmation).
+    let bytes = std::fs::read(dir.path().join(".auth/auth.rl")).unwrap();
+    assert!(bytes.windows(14).any(|w| w == b"Ann@school.edu"));
+}
+
+/// Done when: the dashboard login works the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_signs_in_by_email() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |_| {}).await;
+    let b = Browser::new(&p);
+    let res = email_leg(
+        &p,
+        &r,
+        &b,
+        &format!("{}/auth/login?next=/students", p.base),
+        "bea@uni.example",
+    )
+    .await;
+    assert_eq!(location(&res), format!("{}/students", p.base));
+    assert!(!b.jar.lock().unwrap().contains_key(auth::FLOW_COOKIE));
+    let me: Json = b
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["student"], em("bea@uni.example"));
+    assert_eq!(me["login"], "bea@uni.example");
+    let page = b
+        .get(&format!("{}/auth/logout", p.base))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("<strong>bea@uni.example</strong>"), "{page}");
+    p.server.shutdown().await.unwrap();
+}
+
+/// Done when: a wrong code, an expired code, a reused code and the sixth attempt are each
+/// refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_expired_reused_and_sixth_codes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| {
+        c.lifetimes.email_code = 120;
+        c.limits.email_sends_per_flow = 20;
+        c.limits.email_sends_per_address = Rate::new(100, Duration::from_millis(1));
+    })
+    .await;
+    let login = format!("{}/auth/login", p.base);
+    let other = |code: &str| {
+        let n: u32 = code.parse().unwrap();
+        format!("{:06}", (n + 1) % 1_000_000)
+    };
+    let wrong = auth::email::WRONG_CODE;
+
+    // Wrong, then right: a wrong code is refused (and costs an attempt); spaces are ignored.
+    let b = Browser::new(&p);
+    let before = r.count();
+    let (csrf, _) = ask_code(&p, &b, &login, "cat@uni.example").await;
+    let code = r.code_for("cat@uni.example", before).await;
+    let res = enter_code(&p, &b, &csrf, &other(&code)).await;
+    assert_eq!(res.status(), 400);
+    assert!(res.text().await.unwrap().contains(wrong));
+    let res = enter_code(&p, &b, &csrf, "12a456").await;
+    assert_eq!(res.status(), 400, "not six digits");
+    let res = enter_code(&p, &b, &csrf, &format!("{} {}", &code[..3], &code[3..])).await;
+    assert_eq!(location(&res), format!("{}/", p.base), "spaces are ignored");
+    // Reused: the same code again, in the same browser, is refused and signs nobody in.
+    let session = b.jar.lock().unwrap()[auth::SESSION_COOKIE].clone();
+    b.forget();
+    let res = enter_code(&p, &b, &csrf, &code).await;
+    assert_eq!(res.status(), 400);
+    assert!(!b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
+
+    // Single use, raced: the right code sent twice at once signs in exactly once.
+    let b = Browser::new(&p);
+    let before = r.count();
+    let (csrf, _) = ask_code(&p, &b, &login, "cat@uni.example").await;
+    let code = r.code_for("cat@uni.example", before).await;
+    let (x, y) = tokio::join!(
+        enter_code(&p, &b, &csrf, &code),
+        enter_code(&p, &b, &csrf, &code)
+    );
+    let found = [x.status(), y.status()]
+        .iter()
+        .filter(|s| **s == StatusCode::FOUND)
+        .count();
+    assert_eq!(found, 1, "{} {}", x.status(), y.status());
+
+    // A new code replaces the flow's old one: ask again in the same flow until the new code
+    // differs, then the old one is refused and the new one works.
+    let b = Browser::new(&p);
+    let before = r.count();
+    let (csrf, _) = ask_code(&p, &b, &login, "cat@uni.example").await;
+    let old = r.code_for("cat@uni.example", before).await;
+    let mut newest = old.clone();
+    for _ in 0..10 {
+        let before = r.count();
+        let res = b
+            .post_form(
+                &format!("{}/auth/email", p.base),
+                &[("csrf", &csrf), ("email", "cat@uni.example")],
+                Some(&p.base),
+            )
+            .await;
+        assert_eq!(res.status(), 200);
+        newest = r.code_for("cat@uni.example", before).await;
+        if newest != old {
+            break;
+        }
+    }
+    assert_ne!(newest, old, "ten new codes all equal to the old one");
+    assert_eq!(
+        enter_code(&p, &b, &csrf, &old).await.status(),
+        400,
+        "replaced"
+    );
+    let res = enter_code(&p, &b, &csrf, &newest).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    assert_ne!(b.jar.lock().unwrap()[auth::SESSION_COOKIE], session);
+
+    // Expired: past its lifetime (the flow is still live), the right code is refused.
+    let b = Browser::new(&p);
+    let before = r.count();
+    let (csrf, _) = ask_code(&p, &b, &login, "dan@uni.example").await;
+    let code = r.code_for("dan@uni.example", before).await;
+    p.advance(121);
+    let res = enter_code(&p, &b, &csrf, &code).await;
+    assert_eq!(res.status(), 400);
+    assert!(res.text().await.unwrap().contains(wrong));
+
+    // The sixth attempt: five wrong codes burn it, and then even the right one is refused.
+    let b = Browser::new(&p);
+    let before = r.count();
+    let (csrf, _) = ask_code(&p, &b, &login, "eve@uni.example").await;
+    let code = r.code_for("eve@uni.example", before).await;
+    for _ in 0..5 {
+        let res = enter_code(&p, &b, &csrf, &other(&code)).await;
+        assert_eq!(res.status(), 400);
+        assert!(res.text().await.unwrap().contains(wrong));
+    }
+    let res = enter_code(&p, &b, &csrf, &code).await;
+    assert_eq!(res.status(), 400, "the sixth attempt, with the right code");
+    assert!(!b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
+
+    // A form without the flow's CSRF token or from another origin is refused.
+    let res = enter_code(&p, &b, "forged", &code).await;
+    assert_eq!(res.status(), 403);
+    let res = b
+        .post_form(
+            &format!("{}/auth/email/verify", p.base),
+            &[("csrf", &csrf), ("code", &code)],
+            Some("https://evil.example"),
+        )
+        .await;
+    assert_eq!(res.status(), 403);
+    p.server.shutdown().await.unwrap();
+}
+
+/// Done when: the send limits hold per address, per IP and globally.
+#[tokio::test(flavor = "multi_thread")]
+async fn email_send_limits_hold_per_address_per_ip_and_per_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| {
+        c.limits.email_sends_per_address = Rate::new(2, Duration::from_secs(3600));
+        c.limits.email_sends_per_ip = Rate::new(3, Duration::from_secs(3600));
+        c.limits.email_sends_per_day = 6;
+    })
+    .await;
+    let login = format!("{}/auth/login", p.base);
+    let send = |ip: &str, address: &str| {
+        let b = Browser::at(&p, ip);
+        let login = login.clone();
+        let address = address.to_string();
+        let p = &p;
+        async move {
+            let (_, res) = ask_code(p, &b, &login, &address).await;
+            let status = res.status();
+            let retry = res.headers().get("retry-after").is_some();
+            (status, retry, res.text().await.unwrap())
+        }
+    };
+    // Per address: three asks from three networks, two emails; the third looks the same.
+    let mut pages = Vec::new();
+    for ip in ["10.1.0.1", "10.1.0.2", "10.1.0.3"] {
+        let (status, _, html) = send(ip, "fay@uni.example").await;
+        assert_eq!(status, 200);
+        pages.push(html);
+    }
+    r.settles_at(2).await;
+    assert_eq!(r.sent_to("fay@uni.example"), 2);
+    assert!(pages[2].contains("Check your email"));
+
+    // Per client address: the fourth ask from one network is a 429.
+    for (i, address) in ["g1@uni.example", "g2@uni.example", "g3@uni.example"]
+        .iter()
+        .enumerate()
+    {
+        let (status, _, _) = send("10.2.0.1", address).await;
+        assert_eq!(status, 200, "ask {i}");
+    }
+    let (status, retry, _) = send("10.2.0.1", "g4@uni.example").await;
+    assert_eq!(status, 429);
+    assert!(retry, "Retry-After");
+    r.settles_at(5).await;
+    assert_eq!(r.sent_to("g4@uni.example"), 0);
+
+    // Globally: the sixth email of the day goes, the seventh is refused, the next day it goes.
+    assert_eq!(send("10.3.0.1", "h1@uni.example").await.0, 200);
+    r.settles_at(6).await;
+    let (status, _, html) = send("10.3.0.2", "h2@uni.example").await;
+    assert_eq!(status, 503, "{html}");
+    assert!(html.contains("today"), "{html}");
+    p.advance(86_400);
+    assert_eq!(send("10.3.0.3", "h2@uni.example").await.0, 200);
+    r.settles_at(7).await;
+    p.server.shutdown().await.unwrap();
+}
+
+/// A response's status, headers (but the date, length and cookies) and body with the CSRF
+/// token and the address blanked: what may not differ between two addresses.
+async fn snapshot(
+    res: reqwest::Response,
+    csrf: &str,
+    address: &str,
+) -> (StatusCode, Vec<(String, String)>, String) {
+    let status = res.status();
+    let mut headers: Vec<(String, String)> = res
+        .headers()
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "date" | "content-length" | "set-cookie"))
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+        .collect();
+    headers.sort();
+    let body = res.text().await.unwrap();
+    (status, headers, blank(&body, csrf, address))
+}
+
+/// The parts of the code page that depend on the request, blanked: the CSRF token and the
+/// address typed.
+fn blank(html: &str, csrf: &str, address: &str) -> String {
+    html.replace(csrf, "CSRF").replace(address, "ADDRESS")
+}
+
+/// Done when: responses do not reveal whether an address is registered (or allowed, or at its
+/// own send limit), and the send does not wait on Resend.
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_do_not_reveal_whether_an_address_is_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| {
+        c.limits.email_sends_per_address = Rate::new(2, Duration::from_secs(3600));
+    })
+    .await;
+    let login = format!("{}/auth/login", p.base);
+    // Registered: ivy completes a sign-in, so she has an account.
+    let res = email_leg(&p, &r, &Browser::new(&p), &login, "ivy@uni.example").await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    // Resend now takes 3 s per email; the page must not wait for it.
+    r.delay_ms.store(3000, Ordering::SeqCst);
+    let mut seen = Vec::new();
+    for address in [
+        "ivy@uni.example",
+        "new@uni.example",
+        "new@uni.example",
+        "new@uni.example",
+    ] {
+        let b = Browser::new(&p);
+        let started = std::time::Instant::now();
+        let (csrf, res) = ask_code(&p, &b, &login, address).await;
+        let (status, headers) = (res.status(), res.headers().clone());
+        let html = res.text().await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "{address}: the response waited for the email"
+        );
+        let mut headers: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "date" | "content-length" | "set-cookie"))
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        headers.sort();
+        seen.push((status, headers, blank(&html, &csrf, address)));
+    }
+    // Registered, unregistered, and unregistered past its own send limit: the same response.
+    for other in &seen[1..] {
+        assert_eq!(&seen[0], other);
+    }
+    // Both got codes (open sign-up); the last ask, past the address's limit, sent nothing.
+    r.settles_at(4).await;
+    assert_eq!(r.sent_to("ivy@uni.example"), 2);
+    assert_eq!(r.sent_to("new@uni.example"), 2);
+    p.server.shutdown().await.unwrap();
+    // An address that never completed a sign-in is not stored.
+    let bytes = std::fs::read(dir.path().join(".auth/auth.rl")).unwrap();
+    assert!(bytes.windows(15).any(|w| w == b"ivy@uni.example"));
+    assert!(!bytes.windows(15).any(|w| w == b"new@uni.example"));
+}
+
+/// Done when: the allowlist works by address and by domain (and GitHub entries still work
+/// beside them, through the choice page's GitHub button).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_allowlist_admits_email_addresses_and_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| {
+        let mut allow = Allowlist::default();
+        allow.add_emails("ann@School.edu, @uni.example").unwrap();
+        allow.add("100").unwrap();
+        c.allow = allow;
+    })
+    .await;
+    let login = format!("{}/auth/login", p.base);
+    // By address (normalised the same way as at sign-in) and by domain.
+    for address in ["ann@SCHOOL.edu", "bob@UNI.example"] {
+        let res = email_leg(&p, &r, &Browser::new(&p), &login, address).await;
+        assert_eq!(res.status(), StatusCode::FOUND, "{address}");
+    }
+    // Not listed (another address at a listed address's domain, a subdomain): the same page,
+    // no email, and no code works.
+    let mut listed_page = None;
+    for address in ["carol@school.edu", "dan@sub.uni.example", "eve@uni.example"] {
+        let b = Browser::new(&p);
+        let (csrf, res) = ask_code(&p, &b, &login, address).await;
+        assert_eq!(res.status(), 200);
+        let page = blank(&res.text().await.unwrap(), &csrf, address);
+        match &listed_page {
+            None => listed_page = Some(page),
+            Some(first) => assert_eq!(first, &page),
+        }
+        if address != "eve@uni.example" {
+            let res = enter_code(&p, &b, &csrf, "123456").await;
+            assert_eq!(res.status(), 400, "{address}");
+        }
+    }
+    r.settles_at(3).await;
+    assert_eq!(r.sent_to("eve@uni.example"), 1);
+    assert_eq!(
+        r.sent_to("carol@school.edu") + r.sent_to("dan@sub.uni.example"),
+        0
+    );
+    // Wrong codes: the full verify response is the same for an allowed address (eve, who got
+    // a code) and one that is not (carol, who got none), after one wrong code, after the fifth
+    // (which burns the code) and after the sixth.
+    let (be, bc) = (Browser::new(&p), Browser::new(&p));
+    let before = r.count();
+    let (csrf_e, _) = ask_code(&p, &be, &login, "eve@uni.example").await;
+    let real = r.code_for("eve@uni.example", before).await;
+    let guess = format!("{:06}", (real.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let (csrf_c, _) = ask_code(&p, &bc, &login, "carol@school.edu").await;
+    for attempt in 1..=6 {
+        let e = snapshot(
+            enter_code(&p, &be, &csrf_e, &guess).await,
+            &csrf_e,
+            "eve@uni.example",
+        )
+        .await;
+        let c = snapshot(
+            enter_code(&p, &bc, &csrf_c, &guess).await,
+            &csrf_c,
+            "carol@school.edu",
+        )
+        .await;
+        assert_eq!(e.0, StatusCode::BAD_REQUEST, "attempt {attempt}");
+        assert_eq!(e, c, "attempt {attempt}");
+    }
+    r.settles_at(4).await;
+    // GitHub through the choice page: id 100 is listed, id 200 is not.
+    for (id, status) in [(100, StatusCode::FOUND), (200, StatusCode::FORBIDDEN)] {
+        let b = Browser::new(&p);
+        p.signs_in_next(id, "someone");
+        let res = b.get(&login).await;
+        let html = res.text().await.unwrap();
+        let res = b
+            .post_form(
+                &format!("{}/auth/github", p.base),
+                &[("csrf", &csrf_of(&html))],
+                Some(&p.base),
+            )
+            .await;
+        let to_github = location(&res);
+        assert!(to_github.starts_with(&format!("http://{}/login/oauth/authorize?", p.gh_addr)));
+        let back = location(&b.get(&to_github).await);
+        assert_eq!(b.get(&back).await.status(), status, "gh {id}");
+    }
+    p.server.shutdown().await.unwrap();
+}
+
+/// Email sign-in alone is enough for public mode; GitHub's routes then say so, and the
+/// configuration is checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn email_only_public_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| c.github = None).await;
+    let b = Browser::new(&p);
+    let res = b.get(&format!("{}/auth/login", p.base)).await;
+    let html = res.text().await.unwrap();
+    assert!(
+        html.contains("Email me a code") && !html.contains("Continue with GitHub"),
+        "{html}"
+    );
+    let res = b
+        .post_form(
+            &format!("{}/auth/github", p.base),
+            &[("csrf", &csrf_of(&html))],
+            Some(&p.base),
+        )
+        .await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(
+        b.get(&format!("{}/oauth/github/callback?code=x&state=y", p.base))
+            .await
+            .status(),
+        404
+    );
+    b.forget();
+    let res = email_leg(
+        &p,
+        &r,
+        &b,
+        &format!("{}/auth/login", p.base),
+        "zoe@uni.example",
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    p.server.shutdown().await.unwrap();
+
+    // The binary: email flags are for public mode only, and half an email configuration fails.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
+        .args(["serve", "--http", "--email-from", EMAIL_FROM, "--data"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("for --public-host only"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_keystone"))
+        .args([
+            "serve",
+            "--http",
+            "--public-host",
+            HOST,
+            "--client-ip-header",
+            "none",
+        ])
+        .args(["--addr", "127.0.0.1:0", "--data"])
+        .arg(dir.path())
+        .env_remove("KEYSTONE_GITHUB_CLIENT_ID")
+        .env_remove("KEYSTONE_GITHUB_CLIENT_SECRET")
+        .env_remove("KEYSTONE_GITHUB_CLIENT_SECRET_FILE")
+        .env_remove("KEYSTONE_RESEND_API_KEY_FILE")
+        .env("KEYSTONE_RESEND_API_KEY", "re_x")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--email-from"));
+}
+
+/// The email code store on its own: single use, five attempts, replaced by a new code.
+#[test]
+fn the_email_code_store_is_single_use_and_bounded() {
+    use auth::store::EmailCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let store = AuthStore::open(dir.path().join("auth.rl"), 1000).unwrap();
+    let check = |flow: &str, account: &str, h: &str, now: i64| {
+        store.check_email_code(flow, account, h, 5, now).unwrap()
+    };
+    assert_eq!(check("f1", "em-a", "h1", 1000), EmailCheck::NoCode);
+    store
+        .put_email_code("f1", "em-a", "h1", 1600, 1000)
+        .unwrap();
+    assert_eq!(check("f1", "em-a", "h1", 1001), EmailCheck::Ok);
+    assert_eq!(
+        check("f1", "em-a", "h1", 1002),
+        EmailCheck::NoCode,
+        "reused"
+    );
+    // Two flows for one account: each has its own code, and neither can replace or burn the
+    // other's.
+    store
+        .put_email_code("f1", "em-a", "h1", 1600, 1000)
+        .unwrap();
+    store
+        .put_email_code("f2", "em-a", "h2", 1600, 1000)
+        .unwrap();
+    assert_eq!(
+        check("f2", "em-a", "h1", 1001),
+        EmailCheck::Wrong { left: 4 },
+        "f1's code does not work in f2"
+    );
+    for left in [3, 2, 1] {
+        assert_eq!(check("f2", "em-a", "x", 1001), EmailCheck::Wrong { left });
+    }
+    assert_eq!(check("f2", "em-a", "x", 1001), EmailCheck::Burned);
+    assert_eq!(check("f2", "em-a", "h2", 1001), EmailCheck::NoCode, "sixth");
+    assert_eq!(
+        check("f1", "em-a", "h1", 1001),
+        EmailCheck::Ok,
+        "f1 untouched"
+    );
+    // A new code replaces the flow's old one; the right hash for another account is refused.
+    store
+        .put_email_code("f3", "em-a", "h2", 1600, 1000)
+        .unwrap();
+    store
+        .put_email_code("f3", "em-a", "h3", 1600, 1000)
+        .unwrap();
+    assert_eq!(
+        check("f3", "em-a", "h2", 1001),
+        EmailCheck::Wrong { left: 4 },
+        "replaced"
+    );
+    assert_eq!(
+        check("f3", "em-b", "h3", 1001),
+        EmailCheck::Wrong { left: 3 }
+    );
+    assert_eq!(check("f3", "em-a", "h3", 1001), EmailCheck::Ok);
+    store.put_email_code("f4", "em-b", "h", 1600, 1000).unwrap();
+    assert_eq!(check("f4", "em-b", "h", 1600), EmailCheck::Expired);
+    store.put_email_code("f5", "em-c", "h", 1600, 1000).unwrap();
+    assert_eq!(store.cleanup(1601, 3600).unwrap().email_codes, 1);
+    store
+        .upsert_email_account("em-c", "c@uni.example", 1000)
+        .unwrap();
+    store.checkpoint().unwrap();
+}
+
+/// Review round 1: pending codes belong to their flow. Two flows for one address (a student
+/// and someone typing their address): neither replaces, guesses at or burns the other's code,
+/// and each verifies only its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_flow_cannot_replace_or_burn_another_flows_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |_| {}).await;
+    let login = format!("{}/auth/login", p.base);
+    let (student, other) = (Browser::at(&p, "10.9.0.1"), Browser::at(&p, "10.9.0.2"));
+    let before = r.count();
+    let (csrf_s, _) = ask_code(&p, &student, &login, "kim@uni.example").await;
+    let mine = r.code_for("kim@uni.example", before).await;
+    // The other flow asks for the same address: a code of its own, sent to the same inbox.
+    let before = r.count();
+    let (csrf_o, _) = ask_code(&p, &other, &login, "kim@uni.example").await;
+    let theirs = r.code_for("kim@uni.example", before).await;
+    // The student's code does not work in the other flow (and costs that flow an attempt) ...
+    assert_eq!(enter_code(&p, &other, &csrf_o, &mine).await.status(), 400);
+    // ... and five wrong guesses there burn only that flow's code.
+    let wrong = |c: &str| format!("{:06}", (c.parse::<u32>().unwrap() + 7) % 1_000_000);
+    let mut guess = wrong(&theirs);
+    if guess == mine {
+        guess = wrong(&guess);
+    }
+    for _ in 0..4 {
+        assert_eq!(enter_code(&p, &other, &csrf_o, &guess).await.status(), 400);
+    }
+    assert_eq!(
+        enter_code(&p, &other, &csrf_o, &theirs).await.status(),
+        400,
+        "the other flow's code is burned"
+    );
+    // The other flow's code does not work in the student's flow either; the student's own code
+    // still does, after everything the other flow did.
+    // (Two independent 6-digit codes are equal one time in a million.)
+    assert_ne!(theirs, mine);
+    assert_eq!(
+        enter_code(&p, &student, &csrf_s, &theirs).await.status(),
+        400
+    );
+    let res = enter_code(&p, &student, &csrf_s, &mine).await;
+    assert_eq!(location(&res), format!("{}/", p.base));
+    let me: Json = student
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["student"], em("kim@uni.example"));
+    p.server.shutdown().await.unwrap();
+}
+
+/// Review round 1: case variants of an address are one student with one send budget; a flow
+/// asks for at most a few codes.
+#[tokio::test(flavor = "multi_thread")]
+async fn case_variants_are_one_account_with_one_send_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |c| {
+        c.limits.email_sends_per_address = Rate::new(2, Duration::from_secs(3600));
+    })
+    .await;
+    let login = format!("{}/auth/login", p.base);
+    assert_eq!(em("Lee@Uni.example"), em("lee@uni.example"));
+    assert_eq!(em("LEE@UNI.EXAMPLE"), em("lee@uni.example"));
+    assert_ne!(
+        em("lee+maths@uni.example"),
+        em("lee@uni.example"),
+        "+tags are kept"
+    );
+    // Two variants sign in as one student; the email goes to the address as typed.
+    let mut students = Vec::new();
+    for (i, typed) in ["Lee@Uni.example", "lEE@uni.EXAMPLE"].iter().enumerate() {
+        let b = Browser::at(&p, &format!("10.8.0.{i}"));
+        let res = email_leg(&p, &r, &b, &login, typed).await;
+        assert_eq!(res.status(), StatusCode::FOUND, "{typed}");
+        let me: Json = b
+            .get(&format!("{}/auth/me", p.base))
+            .await
+            .json()
+            .await
+            .unwrap();
+        students.push(me["student"].as_str().unwrap().to_string());
+    }
+    assert_eq!(students, [em("lee@uni.example"), em("lee@uni.example")]);
+    assert_eq!(
+        r.sent_to("Lee@uni.example") + r.sent_to("lEE@uni.example"),
+        2
+    );
+    // The budget is shared: a third variant gets the usual page and no email.
+    let (_, res) = ask_code(&p, &Browser::at(&p, "10.8.0.9"), &login, "LEE@uni.example").await;
+    assert_eq!(res.status(), 200);
+    r.settles_at(2).await;
+
+    // Per flow: three codes, then the flow is done.
+    let b = Browser::at(&p, "10.8.1.1");
+    let (csrf, res) = ask_code(&p, &b, &login, "max@uni.example").await;
+    assert_eq!(res.status(), 200);
+    for n in 2..=4 {
+        let res = b
+            .post_form(
+                &format!("{}/auth/email", p.base),
+                &[("csrf", &csrf), ("email", "max@uni.example")],
+                Some(&p.base),
+            )
+            .await;
+        let want = if n <= 3 { 200 } else { 429 };
+        assert_eq!(res.status(), want, "ask {n} in one flow");
+    }
+    p.server.shutdown().await.unwrap();
+}

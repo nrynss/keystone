@@ -139,6 +139,7 @@ type Client = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointN
 /// The upstream client.
 pub struct Github {
     client: Client,
+    authorize: String,
     user_url: String,
     http: reqwest::Client,
 }
@@ -171,9 +172,15 @@ impl Github {
             .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
         Ok(Self {
             client,
+            authorize: cfg.endpoints.authorize.clone(),
             user_url: cfg.endpoints.user.clone(),
             http,
         })
+    }
+
+    /// GitHub's authorize endpoint (its origin goes in the choice page's `form-action`).
+    pub fn authorize_endpoint(&self) -> &str {
+        &self.authorize
     }
 
     /// The URL to send the browser to, with `state` and a fresh PKCE challenge; returns the URL

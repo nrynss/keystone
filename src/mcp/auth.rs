@@ -1,6 +1,6 @@
 //! Public mode's sign-in: Keystone as an OAuth 2.1 authorization server and protected resource
-//! for MCP over HTTP (the MCP authorization spec, revision 2026-07-28), with GitHub as the
-//! upstream identity, and the same GitHub sign-in for the dashboard.
+//! for MCP over HTTP (the MCP authorization spec, revision 2026-07-28), with GitHub or an
+//! emailed one-time code as the upstream identity, and the same sign-in for the dashboard.
 //!
 //! * [`oauth`]: the authorization server: metadata (RFC 9728, RFC 8414), Dynamic Client
 //!   Registration (RFC 7591), Client ID Metadata Documents ([`cimd`]), the authorization code
@@ -8,6 +8,8 @@
 //!   revokes the family), revocation (RFC 7009). Tokens are audience-bound (RFC 8707).
 //! * [`github`]: the upstream sign-in. The account is the GitHub numeric user id, and its store
 //!   id is `gh-<id>`.
+//! * [`email`]: the other upstream sign-in, a 6-digit code sent through Resend. The account is
+//!   the normalised address, and its store id is `em-<hash>`. Never linked to a GitHub account.
 //! * [`store`]: where clients, codes, tokens and sessions live: `auth.rl`, a Relate store of
 //!   its own, holding only hashes of secrets.
 //! * [`session`]: the dashboard's browser sign-in (an `HttpOnly`, `Secure`, `SameSite=Lax`
@@ -21,6 +23,7 @@
 //! See `docs/mcp.md`, "Hosted (public mode)".
 
 pub mod cimd;
+pub mod email;
 pub mod github;
 pub mod limits;
 pub mod oauth;
@@ -49,6 +52,7 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub use email::{EmailConfig, EmailUser};
 pub use github::{GithubConfig, GithubEndpoints, GithubUser, Secret};
 pub use limits::{ClientIp, ClientKey, Limiter, Rate};
 pub use store::{AuthStore, TokenInfo};
@@ -130,6 +134,8 @@ pub struct Lifetimes {
     /// How long the immediately previous refresh token still rotates (a lost response, or two
     /// refreshes at once from one client) instead of counting as reuse.
     pub refresh_grace: i64,
+    /// An emailed sign-in code.
+    pub email_code: i64,
 }
 
 impl Default for Lifetimes {
@@ -143,6 +149,7 @@ impl Default for Lifetimes {
             flow_pending: 300,
             flow: 600,
             refresh_grace: 10,
+            email_code: 600,
         }
     }
 }
@@ -192,6 +199,22 @@ pub struct Limits {
     pub read_timeout: Duration,
     /// Open connections in all; past it, new ones wait in the listen backlog.
     pub max_connections: usize,
+    /// Sign-in codes emailed to one address, compared lower-cased (a send past it is silently
+    /// skipped, so the page does not tell which addresses are in use).
+    pub email_sends_per_address: Rate,
+    /// Sign-in codes asked for in one sign-in flow (then the student starts again).
+    pub email_sends_per_flow: usize,
+    /// Sign-in codes requested per client address (429).
+    pub email_sends_per_ip: Rate,
+    /// Sign-in codes emailed per UTC day, server-wide (protects the sending domain's
+    /// reputation and the Resend plan's quota).
+    pub email_sends_per_day: usize,
+    /// Code entries per client address.
+    pub email_checks: Rate,
+    /// Code entries per sign-in flow.
+    pub email_checks_per_flow: Rate,
+    /// Wrong guesses one code survives; the last one burns it.
+    pub email_code_attempts: usize,
 }
 
 impl Default for Limits {
@@ -222,15 +245,29 @@ impl Default for Limits {
             sessions_per_account: 10,
             read_timeout: Duration::from_secs(20),
             max_connections: 4096,
+            // 5 at once, then one every 12 minutes (5 an hour).
+            email_sends_per_address: Rate::new(5, Duration::from_secs(720)),
+            email_sends_per_flow: 3,
+            // 10 at once, then one every 6 minutes (10 an hour).
+            email_sends_per_ip: Rate::new(10, Duration::from_secs(360)),
+            // Resend's free plan sends 100 a day.
+            email_sends_per_day: 100,
+            email_checks: Rate::new(30, Duration::from_secs(2)),
+            email_checks_per_flow: Rate::new(10, Duration::from_secs(30)),
+            email_code_attempts: 5,
         }
     }
 }
 
 /// The settable limits, for `--limit` and its error message.
-pub const LIMIT_NAMES: &str = "flows, register, calls, account_signins, mcp_inits, account_requests (BURST/PERIOD, \
-     such as 10/6s), flows_per_client, max_flows, max_unused_clients, unused_client_s, \
-     streams_per_account, grants_per_account, mcp_sessions_per_account, sessions_per_account, \
-     max_stores, store_bytes, store_concepts, store_questions, store_answers, max_connections (counts), read_timeout, mcp_initialize_timeout (durations, such as 20s)";
+pub const LIMIT_NAMES: &str = "flows, register, calls, account_signins, mcp_inits, account_requests, \
+     email_sends_per_address, email_sends_per_ip, email_checks, email_checks_per_flow \
+     (BURST/PERIOD, such as 10/6s), flows_per_client, max_flows, max_unused_clients, \
+     unused_client_s, streams_per_account, grants_per_account, mcp_sessions_per_account, \
+     sessions_per_account, max_stores, store_bytes, store_concepts, store_questions, \
+     store_answers, max_connections, email_sends_per_day, email_sends_per_flow, \
+     email_code_attempts (counts), \
+     read_timeout, mcp_initialize_timeout (durations, such as 20s)";
 
 /// The largest `max_connections` (a semaphore's permits; tokio's own maximum is far above).
 pub const MAX_CONNECTIONS: usize = 65_536;
@@ -278,6 +315,13 @@ impl Limits {
             "account_signins" => self.account_signins = rate()?,
             "mcp_inits" => self.mcp_inits = rate()?,
             "account_requests" => self.account_requests = rate()?,
+            "email_sends_per_address" => self.email_sends_per_address = rate()?,
+            "email_sends_per_ip" => self.email_sends_per_ip = rate()?,
+            "email_checks" => self.email_checks = rate()?,
+            "email_checks_per_flow" => self.email_checks_per_flow = rate()?,
+            "email_sends_per_day" => self.email_sends_per_day = count()?,
+            "email_sends_per_flow" => self.email_sends_per_flow = count()?,
+            "email_code_attempts" => self.email_code_attempts = count()?,
             "max_stores" => self.max_stores = count()?,
             "store_bytes" => self.store_bytes = count()?,
             "store_concepts" => self.store_concepts = count()?,
@@ -328,6 +372,10 @@ impl Limits {
         self.account_signins = r(self.account_signins);
         self.mcp_inits = r(self.mcp_inits);
         self.account_requests = r(self.account_requests);
+        self.email_sends_per_address = r(self.email_sends_per_address);
+        self.email_sends_per_ip = r(self.email_sends_per_ip);
+        self.email_checks = r(self.email_checks);
+        self.email_checks_per_flow = r(self.email_checks_per_flow);
         for n in [
             &mut self.max_stores,
             &mut self.store_bytes,
@@ -341,6 +389,9 @@ impl Limits {
             &mut self.grants_per_account,
             &mut self.mcp_sessions_per_account,
             &mut self.sessions_per_account,
+            &mut self.email_sends_per_day,
+            &mut self.email_sends_per_flow,
+            &mut self.email_code_attempts,
         ] {
             *n = (*n).max(1);
         }
@@ -381,7 +432,8 @@ fn parse_duration(v: &str) -> Option<Duration> {
 /// client would share one budget.
 pub const CLIENT_IP_NONE: &str = "none";
 
-/// Who may sign in. Empty: anyone with a GitHub account (open sign-up).
+/// Who may sign in. Empty: anyone with a GitHub account or an email address (open sign-up).
+/// Not empty: only the listed GitHub accounts, addresses and address domains.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Allowlist {
     /// GitHub numeric user ids (stable).
@@ -389,6 +441,11 @@ pub struct Allowlist {
     /// GitHub logins, compared without case. A login can be renamed and then claimed by someone
     /// else, so ids are the safer entry.
     pub logins: Vec<String>,
+    /// Email addresses, normalised and lower-cased (`--allow-email ann@school.edu`).
+    pub emails: Vec<String>,
+    /// Lower-case address domains (`--allow-email @school.edu`): any address at exactly that
+    /// domain (not its subdomains).
+    pub domains: Vec<String>,
 }
 
 impl Allowlist {
@@ -433,7 +490,45 @@ impl Allowlist {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty() && self.logins.is_empty()
+        self.ids.is_empty()
+            && self.logins.is_empty()
+            && self.emails.is_empty()
+            && self.domains.is_empty()
+    }
+
+    /// Adds email entries (`--allow-email`, `KEYSTONE_ALLOW_EMAIL`): comma separated, each an
+    /// address or `@domain`.
+    pub fn add_emails(&mut self, text: &str) -> Result<(), String> {
+        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            self.add_email(entry)?;
+        }
+        Ok(())
+    }
+
+    /// One email entry: an address (normalised as at sign-in, compared lower-cased) or
+    /// `@domain`.
+    pub fn add_email(&mut self, entry: &str) -> Result<(), String> {
+        let entry = entry.trim();
+        if let Some(domain) = entry.strip_prefix('@') {
+            let probe = email::normalize(&format!("x@{domain}"))
+                .map_err(|_| format!("`{entry}` is not an email domain such as @school.edu"))?;
+            self.domains.push(email::domain_of(&probe).to_string());
+        } else {
+            let a = email::normalize(entry)
+                .map_err(|_| format!("`{entry}` is not an email address or @domain"))?;
+            self.emails.push(email::canonical(&a));
+        }
+        Ok(())
+    }
+
+    /// Whether this normalised address may sign in (always, when the list is empty). Compared
+    /// lower-cased, like the account id.
+    pub fn allows_email(&self, address: &str) -> bool {
+        let address = email::canonical(address);
+        let domain = email::domain_of(&address);
+        self.is_empty()
+            || self.emails.contains(&address)
+            || self.domains.iter().any(|d| d == domain)
     }
 
     /// Whether this account may sign in (always, when the list is empty).
@@ -453,8 +548,10 @@ pub struct PublicConfig {
     /// The external base URL. Default `https://{host}` (TLS is terminated by the proxy in
     /// front). Tests set an `http://` URL; its host must be `host`.
     pub base_url: Option<String>,
-    /// The upstream GitHub OAuth app. Public mode refuses to start without it.
+    /// The upstream GitHub OAuth app.
     pub github: Option<GithubConfig>,
+    /// Email sign-in through Resend. Public mode refuses to start with neither this nor GitHub.
+    pub email: Option<EmailConfig>,
     /// The auth store. Default `{data}/.auth/auth.rl` (a hidden directory, so it is never
     /// listed as a student).
     pub auth_store: Option<PathBuf>,
@@ -483,6 +580,7 @@ impl PublicConfig {
             host: host.into(),
             base_url: None,
             github: None,
+            email: None,
             auth_store: None,
             cimd_origins: Vec::new(),
             allow: Allowlist::default(),
@@ -665,16 +763,45 @@ enum FlowKind {
     Dashboard { next: String },
 }
 
+/// Who an upstream sign-in (GitHub or an emailed code) said the student is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Identity {
+    Github(GithubUser),
+    Email(EmailUser),
+}
+
+impl Identity {
+    /// The store id: `gh-<id>` or `em-<hash>`.
+    pub fn store_id(&self) -> String {
+        match self {
+            Identity::Github(u) => u.store_id(),
+            Identity::Email(u) => u.store_id(),
+        }
+    }
+
+    /// The label shown on pages: `@login`, or the address.
+    pub fn label(&self) -> String {
+        match self {
+            Identity::Github(u) => format!("@{}", u.login),
+            Identity::Email(u) => u.address.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Flow {
     kind: FlowKind,
-    /// The `state` sent to GitHub.
+    /// The `state` sent to GitHub (empty until the GitHub leg starts).
     upstream_state: String,
     /// The PKCE verifier for GitHub.
     verifier: String,
     expires_s: i64,
-    /// Set once GitHub has said who it is.
-    user: Option<GithubUser>,
+    /// Set once the upstream (GitHub, or a correct emailed code) has said who it is.
+    user: Option<Identity>,
+    /// The normalised address a code was asked for (the email leg).
+    email: Option<String>,
+    /// Codes asked for in this flow ([`Limits::email_sends_per_flow`]).
+    email_sends: usize,
     /// GitHub's code is being exchanged right now (a second callback must not exchange again).
     exchanging: bool,
     /// The consent form's CSRF token.
@@ -683,6 +810,25 @@ struct Flow {
     client: ClientKey,
     /// Insertion order (eviction takes the oldest).
     seq: u64,
+}
+
+impl Flow {
+    /// A flow with no upstream leg started yet.
+    fn new(kind: FlowKind, client: ClientKey, expires_s: i64) -> Self {
+        Self {
+            kind,
+            upstream_state: String::new(),
+            verifier: String::new(),
+            expires_s,
+            user: None,
+            email: None,
+            email_sends: 0,
+            exchanging: false,
+            csrf: random_token(""),
+            client,
+            seq: 0,
+        }
+    }
 }
 
 /// What a GitHub callback finds.
@@ -784,6 +930,21 @@ impl Flows {
         }
     }
 
+    /// Records who signed in on a flow, once: `false` if the flow is gone or someone already
+    /// signed in on it (a second, racing completion is refused).
+    fn claim_user(&self, id: &str, user: Identity, until: i64) -> bool {
+        let mut t = self.lock();
+        match t.map.get_mut(&hash(id)) {
+            Some(f) if f.user.is_none() => {
+                f.user = Some(user);
+                f.exchanging = false;
+                f.expires_s = until;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn update(&self, id: &str, f: impl FnOnce(&mut Flow)) {
         if let Some(flow) = self.lock().map.get_mut(&hash(id)) {
             f(flow);
@@ -820,7 +981,9 @@ impl Drop for ExchangeGuard<'_> {
 pub struct Auth {
     settings: Settings,
     store: Arc<AuthStore>,
-    github: github::Github,
+    github: Option<github::Github>,
+    /// Email sign-in (`None`: off).
+    resend: Option<Arc<email::Resend>>,
     cimd: cimd::Cimd,
     flows: Flows,
     clock: AuthClock,
@@ -835,6 +998,11 @@ pub struct Auth {
     account_limit: Limiter<String>,
     mcp_init_limit: Limiter<String>,
     account_request_limit: Limiter<String>,
+    email_address_limit: Limiter<String>,
+    email_ip_limit: Limiter,
+    email_check_ip_limit: Limiter,
+    email_check_flow_limit: Limiter<String>,
+    email_daily: email::DailyCount,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
@@ -856,15 +1024,18 @@ impl Auth {
     /// Checks the configuration, opens the auth store and starts the cleanup task. Refuses a
     /// configuration without the upstream sign-in: public mode never runs unauthenticated.
     pub fn start(cfg: &PublicConfig, data: &Path, default_tz: &str) -> Result<Arc<Self>, String> {
-        let Some(gh) = &cfg.github else {
+        if cfg.github.is_none() && cfg.email.is_none() {
             return Err(format!(
                 "public mode needs sign-in configured: set {} and {} (or {}) to a GitHub OAuth \
-                 app's client id and secret; refusing to serve without authentication",
+                 app's client id and secret, or {} (or {}) and --email-from for email sign-in \
+                 through Resend; refusing to serve without authentication",
                 github::ENV_CLIENT_ID,
                 github::ENV_CLIENT_SECRET,
-                github::ENV_CLIENT_SECRET_FILE
+                github::ENV_CLIENT_SECRET_FILE,
+                email::ENV_API_KEY,
+                email::ENV_API_KEY_FILE,
             ));
-        };
+        }
         let settings = Settings::new(cfg)?;
         let origins = cfg
             .cimd_origins
@@ -892,11 +1063,21 @@ impl Auth {
         };
         if cfg.allow.is_empty() {
             tracing::warn!(
-                "public mode with open sign-up: any GitHub account can sign in and create a \
-                 study record (set --allow-github-id or --allow-github-login to restrict it)"
+                "public mode with open sign-up: any GitHub account or email address can sign in \
+                 and create a study record (set --allow-github-id, --allow-github-login or \
+                 --allow-email to restrict it)"
             );
         }
-        let github = github::Github::new(gh, &format!("{}/oauth/github/callback", settings.base))?;
+        let github = cfg
+            .github
+            .as_ref()
+            .map(|gh| github::Github::new(gh, &format!("{}/oauth/github/callback", settings.base)))
+            .transpose()?;
+        let resend = cfg
+            .email
+            .as_ref()
+            .map(|e| email::Resend::new(e).map(Arc::new))
+            .transpose()?;
         let path = cfg
             .auth_store
             .clone()
@@ -907,6 +1088,7 @@ impl Auth {
             settings,
             store: Arc::new(store),
             github,
+            resend,
             cimd: cimd::Cimd::new(origins)?,
             flows: Flows::default(),
             clock: cfg.clock.clone(),
@@ -920,6 +1102,11 @@ impl Auth {
             account_limit: Limiter::new(cfg.limits.clamped().account_signins),
             mcp_init_limit: Limiter::new(cfg.limits.clamped().mcp_inits),
             account_request_limit: Limiter::new(cfg.limits.clamped().account_requests),
+            email_address_limit: Limiter::new(cfg.limits.clamped().email_sends_per_address),
+            email_ip_limit: Limiter::new(cfg.limits.clamped().email_sends_per_ip),
+            email_check_ip_limit: Limiter::new(cfg.limits.clamped().email_checks),
+            email_check_flow_limit: Limiter::new(cfg.limits.clamped().email_checks_per_flow),
+            email_daily: email::DailyCount::default(),
             logouts: tokio::sync::broadcast::channel(1024).0,
             session_recheck: cfg.session_recheck,
             closing: CancellationToken::new(),
@@ -967,11 +1154,15 @@ impl Auth {
         self.allow.allows(user.id, Some(&user.login))
     }
 
-    /// Whether an account (`gh-<id>`) that signed in earlier is still allowed: an allowlist
-    /// changed by a restart applies to tokens and sessions issued before it.
+    /// Whether an account (`gh-<id>`, or `em-<hash>` whose login is its address) that signed in
+    /// earlier is still allowed: an allowlist changed by a restart applies to tokens and
+    /// sessions issued before it.
     fn account_allowed(&self, account: &str, login: Option<&str>) -> bool {
         if self.allow.is_empty() {
             return true;
+        }
+        if account.starts_with(email::ACCOUNT_PREFIX) {
+            return login.is_some_and(|a| email::store_id(a) == account && self.allows_email(a));
         }
         account
             .strip_prefix("gh-")
@@ -1044,6 +1235,9 @@ impl Auth {
             .route("/oauth/consent", post(oauth::consent))
             .route("/oauth/token", post(oauth::token))
             .route("/oauth/revoke", post(oauth::revoke))
+            .route("/auth/github", post(email::choose_github))
+            .route("/auth/email", post(email::send))
+            .route("/auth/email/verify", post(email::verify))
             .route("/auth/login", get(session::login))
             .route(
                 "/auth/logout",
@@ -1251,7 +1445,11 @@ async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
         _ if starts_flow => Some((&auth.flow_limit, false)),
         "/oauth/register" => Some((&auth.register_limit, true)),
         "/oauth/token" | "/oauth/revoke" => Some((&auth.call_limit, true)),
-        "/oauth/github/callback" | "/oauth/consent" => Some((&auth.call_limit, false)),
+        "/oauth/github/callback"
+        | "/oauth/consent"
+        | "/auth/github"
+        | "/auth/email"
+        | "/auth/email/verify" => Some((&auth.call_limit, false)),
         _ => None,
     };
     if let Some((limiter, oauth)) = limiter
@@ -1456,6 +1654,8 @@ mod tests {
             verifier: "v".into(),
             expires_s: 100,
             user: None,
+            email: None,
+            email_sends: 0,
             exchanging: false,
             csrf: "c".into(),
             client: ClientKey::new("10.0.0.1".parse().unwrap()),
@@ -1500,6 +1700,26 @@ mod tests {
         assert_eq!(l.unused_client_s, MAX_UNUSED_CLIENT_S);
         l.set("mcp_sessions_per_account=2").unwrap();
         assert_eq!(l.mcp_sessions_per_account, 2);
+        l.set_all(
+            "email_sends_per_address=2/30m, email_sends_per_ip=5/1m, email_sends_per_day=50, \
+             email_sends_per_flow=7, \
+             email_checks=10/1s, email_checks_per_flow=3/10s, email_code_attempts=3",
+        )
+        .unwrap();
+        assert_eq!(
+            l.email_sends_per_address,
+            Rate::new(2, Duration::from_secs(1800))
+        );
+        assert_eq!(l.email_sends_per_ip, Rate::new(5, Duration::from_secs(60)));
+        assert_eq!(l.email_sends_per_day, 50);
+        assert_eq!(l.email_checks, Rate::new(10, Duration::from_secs(1)));
+        assert_eq!(
+            l.email_checks_per_flow,
+            Rate::new(3, Duration::from_secs(10))
+        );
+        assert_eq!(l.email_code_attempts, 3);
+        assert_eq!(l.email_sends_per_flow, 7);
+        assert!(Limits::default().set("email_code_attempts=0").is_err());
         let wild = Limits {
             max_connections: usize::MAX,
             read_timeout: Duration::MAX,
@@ -1538,6 +1758,22 @@ mod tests {
         assert!(!a.allows(2, Some("carol")));
         for bad in ["0", "-x", "x-", "a--b", "a b", "a_b", &"x".repeat(40), "é"] {
             assert!(Allowlist::default().add(bad).is_err(), "{bad}");
+        }
+        // Email entries: addresses (normalised) and @domains (exact).
+        assert!(Allowlist::default().allows_email("anyone@x.example"));
+        a.add_emails(" Ann@School.EDU , @Uni.Example").unwrap();
+        assert_eq!(a.emails, ["ann@school.edu"]);
+        assert_eq!(a.domains, ["uni.example"]);
+        assert!(a.allows_email("Ann@school.edu"));
+        assert!(a.allows_email("aNN@school.edu"), "compared lower-cased");
+        assert!(a.allows_email("bob@uni.example"));
+        assert!(!a.allows_email("bob@sub.uni.example"));
+        assert!(!a.allows(999, Some("nobody")));
+        let mut only_email = Allowlist::default();
+        only_email.add_email("@uni.example").unwrap();
+        assert!(!only_email.allows(1, Some("alice")), "one list for both");
+        for bad in ["ann", "@", "@x", "a b@x.edu"] {
+            assert!(Allowlist::default().add_email(bad).is_err(), "{bad}");
         }
     }
 

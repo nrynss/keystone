@@ -334,8 +334,9 @@ Cloudflare for keystone.nryn.dev). It is **off by default**; without `--public-h
 above is unchanged (loopback only, one URL per student, no sign-in).
 
 Keystone is both the MCP **protected resource** and its **authorization server**, following the
-MCP authorization spec (revision 2026-07-28) and OAuth 2.1; GitHub is the upstream sign-in.
-Students sign in with GitHub; Keystone issues its own tokens. `rmcp`'s `auth` feature is
+MCP authorization spec (revision 2026-07-28) and OAuth 2.1. Students sign in with **GitHub** or
+with a **one-time code emailed** to them through Resend (*Email sign-in* below); either way
+Keystone issues its own tokens. `rmcp`'s `auth` feature is
 client-side only (discovery, registration, PKCE and refresh for MCP *clients*), so the server
 side is a small axum layer; the tests drive it with `rmcp`'s own OAuth client
 (`AuthorizationManager`), which checks it from the other side. The GitHub leg uses the `oauth2`
@@ -351,11 +352,14 @@ crate over `reqwest`.
 | `GET /.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414). Issuer `https://HOST` |
 | `POST /oauth/register` | Dynamic Client Registration (RFC 7591): public clients only (`token_endpoint_auth_method` `none`), ids `kc_…`. At most 4 KiB, 5 `redirect_uris` of at most 1024 bytes, a `client_name` of at most 64 characters with no control, zero-width or bidi characters |
 | `GET /oauth/authorize` | Authorization request: `response_type=code`, PKCE `S256`, `state` and `resource` (RFC 8707) all required, `scope` (`keystone`, `offline_access`). Other methods (HEAD included) are 405 and start nothing |
-| `GET /oauth/github/callback` | GitHub's redirect back (register this as the GitHub OAuth app's callback) |
+| `GET /oauth/github/callback` | GitHub's redirect back (register this as the GitHub OAuth app's callback). 404 when GitHub sign-in is off |
+| `POST /auth/github` | The sign-in choice page's *Continue with GitHub* (flow cookie, CSRF token, `Origin` checked) |
+| `POST /auth/email` | The choice page's *Email me a code*: form fields `csrf`, `email`. Shows the code page |
+| `POST /auth/email/verify` | The code page: form fields `csrf`, `code`. Goes on to the consent page (MCP) or the dashboard |
 | `POST /oauth/consent` | The consent page's answer (CSRF token, `Origin` checked) |
 | `POST /oauth/token` | `authorization_code` (with `code_verifier`, `redirect_uri`, `resource`) and `refresh_token`. Form body only |
 | `POST /oauth/revoke` | Token revocation (RFC 7009): revokes the whole grant. Always 200 |
-| `GET /auth/login?next=/path` | Dashboard sign-in (same GitHub flow, no consent page). Other methods are 405 |
+| `GET /auth/login?next=/path` | Dashboard sign-in (same flow, GitHub or email, no consent page). Other methods are 405 |
 | `GET /auth/me` | `{student, login, csrf}` for the dashboard session, else 401 |
 | `GET`/`POST /auth/logout` | Sign out (the POST needs the CSRF token and our `Origin`) |
 | `GET /healthz` | `{"status":"ok","commit":"<git sha>"}`; the commit is `KEYSTONE_COMMIT` at build time, else `git rev-parse HEAD`, else `unknown` |
@@ -381,6 +385,9 @@ the query string.
    client with `error`, `state` and `iss`.
 4. Keystone keeps the request in a short-lived server-side flow keyed by a random
    `__Host-keystone-flow` cookie, and sends the browser to GitHub with its own `state` and PKCE.
+   When email sign-in is configured it shows a **choice page** instead (*Continue with GitHub*,
+   or an address and *Email me a code*); the email leg is described under *Email sign-in*, and
+   rejoins this flow at step 6. With GitHub alone, the browser goes straight to GitHub as before.
    A flow that has not come back from GitHub lasts 5 minutes; once it has, the consent page has
    10. The flow table is bounded (*Abuse limits* below).
 5. GitHub sends the browser back to `/oauth/github/callback`. Keystone checks the `state`
@@ -408,11 +415,113 @@ the query string.
 8. The client redeems the code at `/oauth/token` with the PKCE verifier, the same `redirect_uri`
    and `client_id`, and `resource`. It gets an access token (1 hour) and a refresh token.
 
+### Email sign-in
+
+Email sign-in (`src/mcp/auth/email.rs`) is a second upstream next to GitHub, plugged into the
+same flow: the same `__Host-keystone-flow` cookie and server-side flow, the same CSRF token and
+`Origin` check on every form, the same per-account limit, consent page and token issuance. Only
+the leg between "who are you" and "here is who you are" differs.
+
+1. The choice page takes an address and posts it to `/auth/email`. The address is
+   **normalised**: trimmed, Unicode NFC, the domain part lower-cased; the email goes to this
+   form, local part as typed. For the account id, the allowlist and the per-address send limit
+   it is then compared **wholly lower-cased** (below). Refused on the page: anything that is not
+   one `local@domain`; spaces, controls, Unicode format characters (category Cf: zero-width
+   characters, bidi overrides and marks, tags) and address-list punctuation anywhere; and a
+   domain that is not ASCII labels of letters, digits and inner hyphens (at least two labels,
+   each at most 63). An **international domain** is refused with a message asking for its
+   ASCII `xn--` form rather than converted (no IDNA library is pulled in for it, and the `xn--`
+   form reaches the same mailbox). A non-ASCII local part is accepted.
+2. Keystone makes a **6-digit code** (uniform, from the OS random source), stores its hash as
+   this flow's pending code, and has Resend email it (`POST https://api.resend.com/emails` with `from`, `to`, `subject`, `text`
+   and `html`). The email is plain text plus a minimal HTML part: the code, that it expires in 10
+   minutes and works once, and "if you did not ask for this code, ignore it". No links (nothing
+   in it signs anyone in by itself), no images, no tracking.
+3. The code page posts the code to `/auth/email/verify`. A correct code signs the student in,
+   and the flow continues exactly as after GitHub: the consent page for MCP, a session for the
+   dashboard.
+
+**Codes**: 10 minutes, single use, at most **5 attempts** (the fifth wrong one burns the code,
+and a sixth attempt is refused even with the right code). A pending code belongs to **one sign-in
+flow**: it is keyed by a hash of the flow's cookie and carries the `em-` account it signs in
+to. Asking again in the same flow replaces that flow's code (and starts its attempts again);
+two flows for the same address (the student, and someone who typed their address) each have
+their own code, and verifying reads and counts attempts on **this flow's row only**, so nobody
+can replace, guess at or burn another browser's code. Only a hash is stored, in `auth.rl`:
+SHA-256 over a label, **the flow's cookie** and the code. So a copy of the auth store cannot be
+brute-forced over the million possible codes (the cookie is 256 random bits and is never
+stored), and a code only works in the browser that asked for it. The stored and computed hashes
+are compared in constant time (`subtle`). A flow may ask for at most 3 codes
+(`email_sends_per_flow`); code entries are also rate limited per flow and per client address.
+
+**Not revealing who has an account, or who is allowed.** `/auth/email` answers every well-formed
+address with the same page ("if this address may sign in here, a code is on its way"), whether
+the address has an account, has none, is not on the allowlist, or has used up its own send
+limit. **Every accepted request writes the flow's pending-code row**; only an allowed address
+under its send limit also gets an email, and for any other the row holds a random hash that no
+code can match. So `/auth/email/verify` behaves identically too: every wrong, expired, used-up
+or burned code (and every code for an address that got no email) gets the **same refusal**
+("that code is not right, has expired or has been used up...") and costs the same attempt, and
+the fifth burns the row either way. The email is sent in a background task, so the response
+never waits for Resend, and every path makes the same one auth-store write, so the timing
+differs only by spawning that task. Sign-up is open by default, so a new address and a known
+one are treated exactly alike; the account record is written only when a code is verified, and
+the pending row never holds the address.
+
+**What can still be abused.** Anyone can type a student's address and so **spend that
+address's send budget** (`email_sends_per_address`, 5 an hour): the student then gets no email
+until the budget refills (they get the usual page, so nobody learns why). The per-client-address
+limit (`email_sends_per_ip`) and the daily cap bound how much of this one source can do. With
+open sign-up, anyone can likewise use up the **server-wide daily cap** (`email_sends_per_day`)
+by asking for codes for many addresses from many client addresses, which stops email sign-in
+for everyone until the next UTC day (GitHub sign-in still works); raise the cap with the Resend
+plan, or use an allowlist, if that matters. A send that Resend refuses or that fails in transit
+**still counts** against the daily cap (and the address's budget): the count is taken before
+the background send, which is not retried.
+
+**Configuration.** Email sign-in is **on only when both** an API key (`KEYSTONE_RESEND_API_KEY`,
+or a file named by `KEYSTONE_RESEND_API_KEY_FILE`) **and** `--email-from` (such as
+`Keystone <sign-in@mail.nryn.dev>`) are set; one without the other is a startup error. Neither is
+in the repository. Public mode needs at least one sign-in method (GitHub or email); with email
+alone the choice page has only the email form, and the GitHub routes are 404.
+
+**Owner setup, not done by Keystone or an agent:** the sending domain (`mail.nryn.dev` in the
+example) must be **verified in Resend**, which means adding the DNS records Resend lists (SPF,
+DKIM and, recommended, DMARC) in **Cloudflare DNS** for nryn.dev, and creating a sending-only
+API key. Until the domain is verified, Resend refuses the sends (they are logged as "email
+sign-in code not sent", and the student never gets a code).
+
 ### Identity, stores and time zones
 
 The identity is GitHub's **numeric user id**, which never changes (a login can be renamed and
 then claimed by someone else). The store id is `gh-<id>`, so the GitHub user `ann` with id 1001
 studies in `gh-1001.rl`. The login is shown on pages but never used to find a store.
+
+An email account's store id is **`em-<hash>`**: `em-` and the first 32 hex digits (128 bits) of
+the SHA-256 of the normalised address **wholly lower-cased**, so `ann@school.edu` studies in
+`em-` followed by 32 hex digits `.rl`. It meets the same store id rules as `gh-<id>` (lower-case
+letters, digits and `-`, at most 64 characters). `Ann@school.edu`, `ann@School.EDU` and
+`aNN@school.edu` are **one account** with one send budget. This deviates from the spec's
+"lower-case the domain part" in the safe direction: SMTP lets a server treat the local part's
+case as significant, but almost none do, and keeping it would let one mailbox hold many
+accounts and many send budgets. `+tags` are **not** stripped (`ann+maths@school.edu` is its own
+account), since what a tag means is up to each mail provider. The email itself goes to the
+address as typed.
+
+**GitHub and email accounts are not linked.** A student who signs in with GitHub once and by
+email another time is **two separate students** with two study records, even if the GitHub
+account uses that same address: Keystone never reads the GitHub account's email, and has no way
+to merge records.
+
+**What is stored, and why.** For a GitHub account: the numeric id, the latest login, first and
+last sign-in. For an email account: the **normalised address** (on the account, also shown as
+its label on pages and in `/auth/me`), and first and last sign-in. The address is kept so that a
+deletion confirmation can be sent to it (T7.4); it is not used for anything else, and no
+mailing is ever sent. An address that asks for a code but never completes a sign-in is **not
+stored**: a pending code is keyed by a hash of its flow's cookie and holds only the `em-` id,
+the code's hash, its expiry and its attempt count, and is deleted when used, burned or expired
+(the cleanup removes expired ones). Resend, as the
+sender, also sees each address a code goes to. The privacy note (T7.4) repeats this.
 
 `gh-<digits>` is also a valid loopback identity, so a loopback student named `gh-1001` would
 study in the same file as GitHub user 1001. This is documented rather than refused: loopback mode
@@ -434,7 +543,8 @@ loopback mode the zone matters only when the store is created, on the first tool
 | Refresh token | 30 days, rotated on every use | `ksr_…`. Using an old one again revokes the whole family (every token of that grant) |
 | Grant (a sign-in) | 90 days at most | Refreshing cannot extend a family past this; then the student signs in again |
 | Dashboard session | 7 days | `__Host-keystone-session` cookie: `HttpOnly; Secure; SameSite=Lax; Path=/` |
-| Sign-in flow | 5 minutes until GitHub's callback, then 10 for the consent page | In memory only (lost on restart: the student starts again) |
+| Sign-in flow | 5 minutes until GitHub's callback (or a code is sent), then 10 for the code or the consent page | In memory only (lost on restart: the student starts again) |
+| Emailed sign-in code | 10 minutes | 6 digits, single use, 5 attempts; only a hash bound to the flow's cookie is stored. A new code replaces the old one |
 | Registered client | Kept while it holds a grant; one with no grant is removed an hour after registering, or sooner when the unused-client cap evicts it | claude.ai registers a new client per connection |
 
 Tokens are 256 random bits. **Only SHA-256 hashes** of codes, tokens and session cookies are
@@ -451,8 +561,9 @@ window is short so a thief who replays a stolen token later is still caught.
 The auth state lives in its own Relate store, `<data>/.auth/auth.rl` (`--auth-store PATH` to move
 it), outside the student list, with its own named queries in `auth_queries/` (the same
 conventions as `queries/`; times are integer Unix seconds). A background task removes expired
-codes, tokens, families, sessions and unused clients every 10 minutes. Accounts (`gh-<id>`, the
-GitHub id, the latest login, first and last sign-in) are kept.
+codes, tokens, families, sessions, unused clients and expired email codes every 10 minutes.
+Accounts (`gh-<id>` with the GitHub id and latest login, or `em-<hash>` with the address, and
+first and last sign-in) are kept.
 
 ### Hosts, origins and the proxy
 
@@ -514,16 +625,19 @@ GitHub id, the latest login, first and last sign-in) are kept.
 | Public host | `--public-host keystone.nryn.dev` (needs `--http`) |
 | GitHub OAuth app client id | `KEYSTONE_GITHUB_CLIENT_ID` |
 | GitHub OAuth app secret | `KEYSTONE_GITHUB_CLIENT_SECRET`, or a file: `KEYSTONE_GITHUB_CLIENT_SECRET_FILE` or `--github-client-secret-file PATH` (for container secrets) |
+| Resend API key (email sign-in) | `KEYSTONE_RESEND_API_KEY`, or a file: `KEYSTONE_RESEND_API_KEY_FILE` |
+| Email sender | `--email-from 'Keystone <sign-in@mail.nryn.dev>'` (a domain verified in Resend). Email sign-in is on only with both this and the key |
 | Auth store | `--auth-store PATH` (default `<data>/.auth/auth.rl`) |
 | CIMD prefixes | `--cimd-origin https://claude.ai/oauth/` (repeatable; a URL prefix ending in `/`, or a bare origin; default none) |
-| Allowlist | `--allow-github-id ID`, `--allow-github-login LOGIN` (both repeatable), `--allow-github-file PATH` (one entry per line, `#` comments), or `KEYSTONE_ALLOW_GITHUB` (comma separated) and `KEYSTONE_ALLOW_GITHUB_FILE`. A number is an id; anything else a login. Default: none, which means **open sign-up** |
+| Allowlist | `--allow-github-id ID`, `--allow-github-login LOGIN` (both repeatable), `--allow-github-file PATH` (one entry per line, `#` comments), or `KEYSTONE_ALLOW_GITHUB` (comma separated) and `KEYSTONE_ALLOW_GITHUB_FILE`. A number is an id; anything else a login. Email entries: `--allow-email ADDRESS` or `--allow-email @DOMAIN` (repeatable), or `KEYSTONE_ALLOW_EMAIL` (comma separated). Default: none, which means **open sign-up** |
 | Client address source | **Required.** `--client-ip-header CF-Connecting-IP` behind Cloudflare, or `--client-ip-header none` (the TCP peer) when exposed directly; also `KEYSTONE_CLIENT_IP_HEADER` |
 | Limits | `--limit NAME=VALUE` (repeatable) or `KEYSTONE_LIMITS=NAME=VALUE,...`; the flag wins. Names and defaults under *Abuse limits* |
 | Commit in `/healthz` | `KEYSTONE_COMMIT` at **build** time (a container build has no `.git`) |
 
-Public mode **refuses to start** unless both GitHub values are set and the client address
-source is chosen; half a GitHub configuration is an error too, and so is any public-mode flag
-without `--public-host`. The secret is never logged. Nothing about the app is in the repository.
+Public mode **refuses to start** unless at least one sign-in method is configured (both GitHub
+values, or the Resend key and `--email-from`) and the client address source is chosen; half a
+GitHub or email configuration is an error too, and so is any public-mode flag without
+`--public-host`. Secrets are never logged. Nothing about the app or the key is in the repository.
 
 The GitHub OAuth app (created by the operator, not by Keystone) needs the callback URL
 `https://keystone.nryn.dev/oauth/github/callback`.
@@ -542,10 +656,16 @@ forged and the per-address limits do not hold.
 
 ### Who may sign in
 
-**Without an allowlist, sign-up is open:** anyone with a GitHub account can sign in and get a
-store, and the server logs a warning at startup saying so. With one, only the listed accounts
-get in; everyone else sees the invitation-only page after GitHub, and nothing is created for
-them. Prefer ids (`gh api users/LOGIN --jq .id`): a login can be renamed and then claimed by
+**Without an allowlist, sign-up is open:** anyone with a GitHub account or an email address can
+sign in and get a store (as decided for launch, #31), and the server logs a warning at startup
+saying so. With one, only the listed accounts get in: GitHub ids and logins, email addresses
+(`--allow-email ann@school.edu`, normalised as at sign-in and compared wholly lower-cased, like
+the account id) and email domains (`--allow-email @school.edu`: any address at
+exactly that domain, not its subdomains). The list is one list: a server that lists only email
+entries admits no GitHub account, and the other way round. A GitHub account not on it sees the
+invitation-only page after GitHub, and nothing is created for it. An address not on it gets the
+same "check your email" page as anyone else but no email (so the page does not reveal the
+list), and no code works for it. Prefer ids (`gh api users/LOGIN --jq .id`): a login can be renamed and then claimed by
 someone else, an id never changes. The list is read at startup, so **a change takes effect on
 restart**. After a restart without an entry, that account is locked out: its tokens and
 sessions are refused (401 / sign in again), and nothing of its is deleted.
@@ -571,8 +691,8 @@ within range rather than refused when extreme: durations (periods, `read_timeout
 | Registration (`/oauth/register`), per address | `register` | `20/6s` (429 `slow_down`) |
 | Clients that hold no grant: a new registration past it evicts the oldest (logged). A client with a live grant is never evicted; one whose grant is revoked is unused again | `max_unused_clients` | 500 |
 | An unused client is removed this long after registering | `unused_client_s` | 3600 |
-| Token, revoke, callback and consent calls, per address | `calls` | `60/1s` (429; `slow_down` on the OAuth endpoints) |
-| Completed sign-ins per account (MCP and dashboard), checked after GitHub | `account_signins` | `10/120s` (429 page with `Retry-After`; nothing is created) |
+| Token, revoke, callback, consent and the sign-in forms (`/auth/github`, `/auth/email`, `/auth/email/verify`), per address | `calls` | `60/1s` (429; `slow_down` on the OAuth endpoints) |
+| Completed sign-ins per account (MCP and dashboard), checked after GitHub or a correct code | `account_signins` | `10/120s` (429 page with `Retry-After`; nothing is created) |
 | Live grants per account: a new sign-in revokes the oldest grant and all its tokens. **claude.ai registers a new client, and so makes a new grant, for every new connection** (and Claude Code for every `/mcp` sign-in), so an account's 21st connection silently signs out its oldest one, which then has to sign in again | `grants_per_account` | 20 |
 | Live MCP sessions per account: a new `initialize` closes the account's oldest session (its event stream ends and its place is freed), so one account cannot fill the server-wide `--max-sessions` cap | `mcp_sessions_per_account` | 8 |
 | Authenticated MCP HTTP requests and dashboard API requests share one account budget | `account_requests` | `120/500ms` (429 `rate_limited` with `Retry-After`) |
@@ -583,6 +703,13 @@ within range rather than refused when extreme: durations (periods, `read_timeout
 | New MCP sessions (`initialize`) per account | `mcp_inits` | `20/3s` (429 `rate_limited` with `Retry-After`) |
 | Dashboard sessions per account: a new one ends the oldest (and its event streams) | `sessions_per_account` | 10 |
 | Dashboard event streams per account | `streams_per_account` | 4 (429 `too_many_streams`) |
+| Sign-in codes emailed to one address (compared lower-cased). A request past it gets the same page as any other and sends nothing, so the limit reveals nothing about the address. Anyone can spend an address's budget (*What can still be abused*, above) | `email_sends_per_address` | `5/12m` (5 an hour) |
+| Sign-in codes asked for in one sign-in flow; past it, a 429 page asks to start again | `email_sends_per_flow` | 3 |
+| Sign-in codes requested per client address | `email_sends_per_ip` | `10/6m` (10 an hour; 429 page with `Retry-After`) |
+| Sign-in codes emailed per UTC day, server-wide (protects the sending domain's reputation; Resend's free plan sends 100 a day). Counted in memory: a restart starts the day's count again | `email_sends_per_day` | 100 (503 page, for every address alike, so it does not reveal the allowlist). A failed send still counts; with open sign-up anyone can use it up |
+| Code entries per client address | `email_checks` | `30/2s` (429 page) |
+| Code entries per sign-in flow | `email_checks_per_flow` | `10/30s` (429 page) |
+| Wrong guesses one emailed code survives (the last burns it) | `email_code_attempts` | 5 |
 | First byte, request head, request body | `read_timeout` | `20s` |
 | Open connections | `max_connections` | 4096 (at most 65 536) |
 | OAuth request bodies | (fixed) | 16 KiB (413); a registration 4 KiB |
@@ -662,8 +789,15 @@ then `/mcp` in Claude Code to sign in. The dashboard is `https://keystone.nryn.d
   caught then. The window is short and capped so that a lost response does not sign students
   out; 0 turns it off (`Lifetimes::refresh_grace`).
 * **Upstream URLs are not configurable** from the command line. The tests point
-  `GithubConfig.endpoints` at a fake GitHub through `serve::start`; the binary always uses
-  github.com, so a stray flag cannot send students' sign-ins elsewhere.
+  `GithubConfig.endpoints` at a fake GitHub and `EmailConfig.api_base` at a fake Resend through
+  `serve::start`; the binary always uses github.com and api.resend.com, so a stray flag cannot
+  send students' sign-ins (or their addresses and codes) elsewhere.
+* **The choice page appears only when there is a choice.** With GitHub alone, `/oauth/authorize`
+  and `/auth/login` still redirect straight to GitHub (as in T7.1); with email configured they
+  show the choice page (only the email form when GitHub is off).
+* **An address past its own send limit is not told so**: it gets the usual page and no email,
+  because "too many codes for this address" would say someone has been using it. The per-client
+  and daily limits, which say nothing about an address, answer with 429 and 503 pages.
 
 ## Tools
 
