@@ -422,6 +422,11 @@ async fn help_returns_the_guide_by_topic_and_opens_no_store() {
         ("daily", "at least 3 different days"),
         ("daily", "latest answer on it is wrong"),
         ("mastery", "a score of at least 8"),
+        (
+            "mastery",
+            "Your first correct answer starts a topic; a second correct answer moves it \
+             to practising",
+        ),
         ("mastery", "never count toward mastery"),
         ("mastery", "topic you have not started that needs it first"),
         ("dashboard", "web page in your browser"),

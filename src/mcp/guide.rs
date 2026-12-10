@@ -73,11 +73,13 @@ the next check further away. If your latest answer on it is wrong, it needs prac
 again.";
 
 /// How mastery is earned: the gates (`mastery::MASTERED_SCORE` 8,
-/// `MIN_DISTINCT_QUESTIONS` 2, `MIN_DISTINCT_DAYS` 3, `PRACTISING_SCORE` 3, and the spread
+/// `MIN_DISTINCT_QUESTIONS` 2, `MIN_DISTINCT_DAYS` 3, and the spread
 /// rule: correct answers spanning at least 14 days, or at least 30% of the time since the
 /// first answer in the subject), the score (`distinct_days + 2 * distinct_questions -
-/// 3 * slips`), what counts, and the 48-hour wait after needing practice again
-/// (`mastery::COOLDOWN_HOURS`).
+/// 3 * slips`), what counts, the seen-to-practising threshold (`PRACTISING_SCORE` 3,
+/// applied on a correct answer once a topic is already started: the first correct answer
+/// moves a topic only to started, whatever its score), and the 48-hour wait after needing
+/// practice again (`mastery::COOLDOWN_HOURS`).
 pub const MASTERY: &str = "Topics move from not started to started to practising to \
 mastered as you answer questions correctly. Only answers Keystone grades itself \
 \u{2014} multiple-choice, number and short-answer questions \u{2014} count toward mastery. \
@@ -88,8 +90,9 @@ count to at least 2 different questions; correct answers on at least 3 different
 and those correct answers spread over time, with the first and last at least 14 days \
 apart or spanning at least 30% of the time since your first answer. Your score gives a \
 point for each new day with a correct answer and 2 for each new question, and takes 3 \
-off each time a mastered topic needs practice again; practising starts at a score of 3. \
-After a topic needs practice again, wait 2 days before correct answers can master it \
+off each time a mastered topic needs practice again. Your first correct answer starts a \
+topic; a second correct answer moves it to practising. After a topic needs practice \
+again, wait 2 days before correct answers can master it \
 again. If your latest answer on a mastered topic, or on a topic due for a quick check, is \
 wrong, that topic needs practice again: topics built on it are worth rechecking, and a \
 topic you have not started that needs it first is Not ready yet until it is mastered \
@@ -348,6 +351,7 @@ mod tests {
             ("start", "Paste material you are studying"),
             ("daily", "A little each day works best"),
             ("mastery", "a score of at least 8"),
+            ("mastery", "second correct answer moves it to practising"),
             ("dashboard", "web page in your browser"),
             ("mistakes", "merge it into the right one"),
         ] {
