@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+#
+# Starts (or replaces) the `keystone` container on the Traefik host. Run as root on the box;
+# deploy/redeploy.sh calls it, and an operator can run it by hand. See docs/hosting.md.
+#
+#   IMAGE=ghcr.io/nrynss/keystone@sha256:<digest> /srv/keystone/deploy/docker-run.sh
+#
+# Settings (environment, all optional except IMAGE):
+#   IMAGE          image to run; pin it by digest            (required)
+#   PUBLIC_HOST    the public host name                      (keystone.nryn.dev)
+#   EMAIL_FROM     sender for email sign-in, used only when the Resend key file exists
+#                                                            (Keystone <sign-in@mail.nryn.dev>)
+#   CIMD_ORIGINS   space-separated --cimd-origin prefixes    (none: CIMD off, DCR only)
+#   DATA_DIR       store directory, mounted at /data         (/srv/keystone/data)
+#   ENV_FILE       container environment, mode 0600          (/etc/keystone/env)
+#   SECRETS_DIR    secret files, each mounted read-only      (/etc/keystone/secrets)
+#   MEMORY_LIMIT   memory cap, swap included                 (768m)
+#   NAME, NETWORK  container name and Docker network         (keystone, proxy)
+#
+# Secret files (owned by 65532, mode 0400; the container runs as uid 65532 and reads them):
+#   $SECRETS_DIR/github-client-secret  GitHub OAuth app secret -> --github-client-secret-file
+#   $SECRETS_DIR/resend-api-key        Resend API key -> KEYSTONE_RESEND_API_KEY_FILE, and turns
+#                                      on email sign-in with --email-from "$EMAIL_FROM"
+#
+# Sign-up is open (owner's decision, #31): no --allow-* flag is passed. To restrict it, set
+# KEYSTONE_ALLOW_GITHUB or KEYSTONE_ALLOW_EMAIL in $ENV_FILE.
+
+set -euo pipefail
+
+IMAGE="${IMAGE:?set IMAGE, e.g. ghcr.io/nrynss/keystone@sha256:<digest>}"
+PUBLIC_HOST="${PUBLIC_HOST:-keystone.nryn.dev}"
+EMAIL_FROM="${EMAIL_FROM:-Keystone <sign-in@mail.nryn.dev>}"
+CIMD_ORIGINS="${CIMD_ORIGINS:-}"
+DATA_DIR="${DATA_DIR:-/srv/keystone/data}"
+ENV_FILE="${ENV_FILE:-/etc/keystone/env}"
+SECRETS_DIR="${SECRETS_DIR:-/etc/keystone/secrets}"
+MEMORY_LIMIT="${MEMORY_LIMIT:-768m}"
+NAME="${NAME:-keystone}"
+NETWORK="${NETWORK:-proxy}"
+# Container-side paths.
+PORT=7878
+SECRETS_MOUNT=/run/secrets
+
+if [[ ! "${PUBLIC_HOST}" =~ ^[a-z0-9.-]+$ ]]; then
+  echo "error: PUBLIC_HOST '${PUBLIC_HOST}' is not a lowercase host name" >&2
+  exit 1
+fi
+
+# The env file: must exist and be private.
+if [[ ! -f "${ENV_FILE}" ]]; then
+  echo "error: ${ENV_FILE} is missing (template in docs/hosting.md)" >&2
+  exit 1
+fi
+mode="$(stat -c '%a' "${ENV_FILE}")"
+case "${mode}" in
+  600|400) ;;
+  *) echo "error: ${ENV_FILE} is mode ${mode}; want 600 (chmod 600 ${ENV_FILE})" >&2; exit 1 ;;
+esac
+
+# The data directory: the container runs as uid 65532 and writes its stores here.
+mkdir -p "${DATA_DIR}"
+if [[ "$(stat -c '%u:%g' "${DATA_DIR}")" != "65532:65532" ]]; then
+  echo "Setting ${DATA_DIR} owner to 65532:65532"
+  chown -R 65532:65532 "${DATA_DIR}"
+fi
+chmod 0700 "${DATA_DIR}"
+
+DOCKER_ARGS=(
+  --detach
+  --name "${NAME}"
+  --hostname "${NAME}"
+  --restart unless-stopped
+  --network "${NETWORK}"
+  --memory "${MEMORY_LIMIT}"
+  --memory-swap "${MEMORY_LIMIT}"
+  # Shutdown checkpoints every open store; each of its stages waits up to 10 s.
+  --stop-timeout 30
+  --read-only
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m
+  --cap-drop ALL
+  --security-opt no-new-privileges
+  -v "${DATA_DIR}:/data"
+  --env-file "${ENV_FILE}"
+  --label "traefik.enable=true"
+  --label "traefik.http.routers.keystone.entrypoints=websecure"
+  --label "traefik.http.routers.keystone.rule=Host(\`${PUBLIC_HOST}\`)"
+  --label "traefik.http.routers.keystone.tls.certresolver=letsencrypt"
+  --label "traefik.http.services.keystone.loadbalancer.server.port=${PORT}"
+)
+
+# Public-mode flags, after the image's ENTRYPOINT (serve --http --data /data --addr
+# 0.0.0.0:7878 --embedder bge). They replace the image's CMD.
+SERVE_ARGS=(
+  --public-host "${PUBLIC_HOST}"
+  # Behind Cloudflare and Traefik: rate limits key on Cloudflare's client-address header.
+  --client-ip-header CF-Connecting-IP
+)
+
+github_secret="${SECRETS_DIR}/github-client-secret"
+if [[ -f "${github_secret}" ]]; then
+  DOCKER_ARGS+=(-v "${github_secret}:${SECRETS_MOUNT}/github-client-secret:ro")
+  SERVE_ARGS+=(--github-client-secret-file "${SECRETS_MOUNT}/github-client-secret")
+else
+  echo "note: ${github_secret} not found; GitHub sign-in is off unless ${ENV_FILE} sets KEYSTONE_GITHUB_CLIENT_SECRET" >&2
+fi
+
+resend_key="${SECRETS_DIR}/resend-api-key"
+if [[ -f "${resend_key}" ]]; then
+  DOCKER_ARGS+=(
+    -v "${resend_key}:${SECRETS_MOUNT}/resend-api-key:ro"
+    --env "KEYSTONE_RESEND_API_KEY_FILE=${SECRETS_MOUNT}/resend-api-key"
+  )
+  SERVE_ARGS+=(--email-from "${EMAIL_FROM}")
+else
+  echo "note: ${resend_key} not found; email sign-in is off" >&2
+fi
+
+for origin in ${CIMD_ORIGINS}; do
+  SERVE_ARGS+=(--cimd-origin "${origin}")
+done
+
+if [[ "${IMAGE}" == */* ]]; then
+  docker pull --quiet "${IMAGE}" >/dev/null
+fi
+
+if docker inspect "${NAME}" >/dev/null 2>&1; then
+  echo "Replacing the running ${NAME} container"
+  docker stop --time 30 "${NAME}" >/dev/null || true
+  docker rm -f "${NAME}" >/dev/null
+fi
+
+echo "Starting ${NAME} from ${IMAGE}"
+docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "${SERVE_ARGS[@]}"
+
+echo "Image:        $(docker inspect "${NAME}" --format '{{.Config.Image}}')"
+echo "Memory limit: $(docker inspect "${NAME}" --format '{{.HostConfig.Memory}}') bytes"
+echo "Check health: curl -k -sS --resolve ${PUBLIC_HOST}:443:127.0.0.1 https://${PUBLIC_HOST}/healthz"
