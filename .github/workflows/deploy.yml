@@ -1,0 +1,91 @@
+name: Deploy
+
+# Deploys one published image, by digest, to keystone.nryn.dev on the Hetzner box. MANUAL ONLY:
+#   gh workflow run deploy.yml -f digest=sha256:<digest from the image workflow's summary>
+# It copies deploy/ to /srv/keystone/deploy on the box over SSH and runs redeploy.sh there, which
+# replaces the container, checks /healthz through the origin for the image's commit, rolls back
+# on failure, and prunes old Keystone images. Rollback is the same run with an older digest.
+# Secrets it needs (names only; see docs/hosting.md): DEPLOY_HOST, DEPLOY_SSH_KEY,
+# DEPLOY_KNOWN_HOSTS.
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Image digest to deploy (sha256:..., from the image workflow's summary)"
+        required: true
+        type: string
+
+# One deploy at a time; a second waits rather than cancelling one halfway.
+concurrency:
+  group: deploy-keystone
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: deploy ${{ inputs.digest }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    # deploy/*.sh runs as root on the box, so only main's copy may run.
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Deploy over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::digest must be sha256:<64 lowercase hex>"
+            exit 1
+          fi
+          if [[ ! "$DEPLOY_HOST" =~ ^([a-z_][a-z0-9_-]*@)?[A-Za-z0-9.:-]+$ ]]; then
+            echo "::error::DEPLOY_HOST failed validation"
+            exit 1
+          fi
+          target=$DEPLOY_HOST
+          [[ "$target" == *@* ]] || target="root@$target"
+
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          ssh_opts=(-i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes)
+
+          ssh "${ssh_opts[@]}" "$target" "install -m 755 -d /srv/keystone/deploy"
+          scp "${ssh_opts[@]}" deploy/docker-run.sh deploy/redeploy.sh "$target:/srv/keystone/deploy/"
+          ssh "${ssh_opts[@]}" "$target" \
+            "chmod 755 /srv/keystone/deploy/docker-run.sh /srv/keystone/deploy/redeploy.sh && /srv/keystone/deploy/redeploy.sh '$DIGEST' 2>&1" \
+            | tee deploy.log
+
+      - name: Summary
+        if: always()
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          {
+            echo "### Deploy to keystone.nryn.dev"
+            echo "Image: \`ghcr.io/nrynss/keystone@${DIGEST}\`"
+            if [[ -f deploy.log ]] && grep -q '=== Deployment Successful ===' deploy.log; then
+              echo
+              echo '```'
+              sed -n '/=== Deployment Successful ===/,$p' deploy.log
+              echo '```'
+            else
+              echo
+              echo "**Failed.** Last lines:"
+              echo '```'
+              [[ -f deploy.log ]] && tail -n 30 deploy.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

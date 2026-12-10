@@ -1,0 +1,88 @@
+name: Image
+
+# Builds the hosted image from the Dockerfile and pushes it to ghcr.io/nrynss/keystone, tagged
+# with the full commit SHA and `latest`. MANUAL ONLY: `gh workflow run image.yml`. The digest in
+# the job summary is what deploy.yml takes.
+#
+# The page is built inside the Dockerfile (its `web` stage), not with .github/actions/web-build:
+# that action builds web/ on the runner, but the image build must work from the Dockerfile alone
+# (and by hand on any machine), so running the action too would only build the page twice. The
+# Node version in both comes from the same source and should move together.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/nrynss/keystone
+
+jobs:
+  image:
+    name: build and push
+    # Only main's commits become deployable images (and move :latest).
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Dockerfile's Rust image must be the toolchain CI tests with.
+      - name: Check the Rust version matches CI
+        run: |
+          ci=$(sed -n 's/^  RUST_TOOLCHAIN: "\(.*\)"/\1/p' .github/workflows/ci.yml)
+          docker=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*AS build$/\1/p' Dockerfile)
+          echo "ci.yml: $ci, Dockerfile: $docker"
+          [ -n "$ci" ] && [ "$ci" = "$docker" ] || { echo "::error::Dockerfile rust:$docker differs from ci.yml RUST_TOOLCHAIN $ci"; exit 1; }
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Layers are cached in the GitHub Actions cache (mode=max keeps every stage's layers, so
+      # an unchanged web/ or model skips its stage). The Rust stage rebuilds whenever the sources
+      # change.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          build-args: KEYSTONE_COMMIT=${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "### Published ${IMAGE}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`${SHA}\` |"
+            echo "| Tags | \`${SHA}\`, \`latest\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pinned ref | \`${IMAGE}@${DIGEST}\` |"
+            echo
+            echo "Deploy: \`gh workflow run deploy.yml -f digest=${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

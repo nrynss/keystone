@@ -80,7 +80,7 @@ target/debug/keystone export --without-keys samples/algebra.rl "$export_dir/alge
   [Rust dependencies](Cargo.toml) · [Frontend dependencies](web/package.json) · [Apache-2.0 license](LICENSE)
 - **Optional services and models.** FastEmbed and ONNX Runtime run the local
   `BAAI/bge-small-en-v1.5` embedding model, downloaded from Hugging Face when enabled. Hosted
-  sign-in uses a GitHub OAuth app configured by the operator. [Embedding setup](docs/mcp.md#embeddings) · [Hosted configuration](docs/mcp.md#hosted-public-mode)
+  sign-in uses a GitHub OAuth app configured by the operator. [Embedding setup](docs/mcp.md#embeddings) · [Hosted configuration](docs/mcp.md#hosted-public-mode) · [Hosting guide](docs/hosting.md)
 - **Significant AI use.** Codex assisted with implementation, review, and tests for the Relate
   upgrade, synthetic sample, keyless export, dashboard panels, benchmark, and documentation.
   Claude Code assisted with the reproduction of the upstream optional-walk performance issue.
