@@ -406,7 +406,7 @@ the query string.
 6. A **consent page** names the client (a registered client's name is marked "unverified,
    self-declared", since any app can register under any name; control, zero-width and bidi
    characters are refused in names at registration), the full origin it will send the student
-   back to (scheme, host and port, default ports included, with a warning for a loopback
+   back to (scheme, host and any non-default port, with a warning for a loopback
    redirect), the GitHub login and the store id, and asks for a time zone
    (filled in from the browser). The spec requires consent here, because Keystone proxies one
    static GitHub app for many dynamically registered clients; without it a malicious client
