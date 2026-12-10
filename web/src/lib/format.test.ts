@@ -14,6 +14,7 @@ import {
   statusLabel,
   topicGroupOf,
   topicNotes,
+  unlockParts,
   unlockSentence,
   unlocksNext,
   wrapLabel
@@ -163,7 +164,7 @@ describe("groupTopics", () => {
 
 describe("formatChecklist and topicNotes", () => {
   it("formats score, days and questions as plain progress", () => {
-    expect(formatChecklist(checklist("plain"), "practising")).toBe("Score 5/8 · Days 1/3 · Questions 2/2");
+    expect(formatChecklist(checklist("plain"), "practising")).toBe("Score 5/8 · Days 1/3 · Questions ✓");
     expect(formatChecklist(undefined, "practising")).toBe("");
     expect(formatChecklist(null)).toBe("");
   });
@@ -173,7 +174,15 @@ describe("formatChecklist and topicNotes", () => {
       spread: { current_secs: 14 * 86_400, required_secs: 14 * 86_400, met: true },
       score: { current: 8, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
     });
-    expect(formatChecklist(done, "mastered")).toBe("Score 8/8 · Days 3/3 · Questions 2/2 — complete");
+    expect(formatChecklist(done, "mastered")).toBe("Score ✓ · Days ✓ · Questions ✓ — complete");
+  });
+  it("a met or exceeded gate shows a tick, not numbers (no 11/8 or 3/2)", () => {
+    const over = checklist("plain", {
+      distinct_days: { current: 4, required: 3, met: true },
+      distinct_questions: { current: 3, required: 2, met: true },
+      score: { current: 11, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
+    });
+    expect(formatChecklist(over, "practising")).toBe("Score ✓ · Days ✓ · Questions ✓");
   });
   it("notes say come back tomorrow after practising today, answer today otherwise", () => {
     const cl = checklist("plain");
@@ -192,9 +201,33 @@ describe("formatChecklist and topicNotes", () => {
     expect(topicNotes({ status: "not_started", missingNames: ["Fractions", "Decimals"] })).toEqual([
       "Master Fractions and Decimals first."
     ]);
-    expect(topicNotes({ status: "due", dueToday: true })).toEqual(["Due for a quick check today."]);
+    expect(topicNotes({ status: "due", dueToday: true })).toEqual(["Mastered. Due for a quick check today."]);
     expect(topicNotes({ status: "mastered", recheckNames: ["Fractions"] })).toEqual([
+      "Mastered.",
       "Worth rechecking — Fractions needs practice again first."
+    ]);
+  });
+  it("mastered topics never read as not-yet-mastered, even with spacing unmet on paper", () => {
+    // Spread required grows with the subject span, so a sticky-mastered topic can show
+    // spread unmet; its note must still say mastered, with no gate-deficit wording.
+    const cl = checklist("frac", {
+      distinct_days: { current: 3, required: 3, met: true },
+      distinct_questions: { current: 2, required: 2, met: true },
+      spread: { current_secs: 3 * 86_400, required_secs: 14 * 86_400, met: false },
+      score: { current: 11, required_practising: 3, required_mastered: 8, practising_met: true, mastered_met: true, slips: 0 }
+    });
+    const mastered = topicNotes({ status: "mastered", checklist: cl });
+    expect(mastered).toEqual(["Mastered."]);
+    expect(mastered.join(" ")).not.toMatch(/spacing|more days|before it counts/);
+    expect(topicNotes({ status: "due", checklist: cl, dueToday: true })).toEqual([
+      "Mastered. Due for a quick check today."
+    ]);
+    // Stored due reads the same even without the dueToday flag.
+    expect(topicNotes({ status: "due", checklist: cl })).toEqual(["Mastered. Due for a quick check today."]);
+    // Worth-rechecking still applies alongside, without gate wording.
+    expect(topicNotes({ status: "mastered", checklist: cl, recheckNames: ["Decimals"] })).toEqual([
+      "Mastered.",
+      "Worth rechecking — Decimals needs practice again first."
     ]);
   });
   it("notes say check a due prerequisite first, master the others", () => {
@@ -416,8 +449,19 @@ describe("unlocksNext", () => {
   it("groups topics by the exact set that unlocks them, closest first", () => {
     const groups = unlocksNext(concepts, edges);
     expect(groups).toEqual([
-      { missingNames: ["Alpha"], missingDueNames: [], missingMasterNames: ["Alpha"], unlockNames: ["X topic"], unlockIds: ["x"] },
-      { missingNames: ["Alpha", "Beta"], missingDueNames: [], missingMasterNames: ["Alpha", "Beta"], unlockNames: ["Y topic", "Z topic"], unlockIds: ["y", "z"] }
+      {
+        missingNames: ["Alpha"], missingDueNames: [], missingMasterNames: ["Alpha"],
+        unlockNames: ["X topic"], unlockIds: ["x"],
+        targets: [{ id: "x", name: "X topic", started: false }]
+      },
+      {
+        missingNames: ["Alpha", "Beta"], missingDueNames: [], missingMasterNames: ["Alpha", "Beta"],
+        unlockNames: ["Y topic", "Z topic"], unlockIds: ["y", "z"],
+        targets: [
+          { id: "y", name: "Y topic", started: false },
+          { id: "z", name: "Z topic", started: false }
+        ]
+      }
     ]);
   });
   it("ignores mastered topics and sets larger than three", () => {
@@ -455,7 +499,8 @@ describe("unlocksNext", () => {
         missingDueNames: ["Alpha"],
         missingMasterNames: ["Gamma"],
         unlockNames: ["X topic"],
-        unlockIds: ["x"]
+        unlockIds: ["x"],
+        targets: [{ id: "x", name: "X topic", started: false }]
       }
     ];
     expect(unlocksNext(cs, es)).toEqual(expected);
@@ -490,6 +535,50 @@ describe("unlockSentence", () => {
   it("without targets it returns just the lead (the page renders linked targets)", () => {
     expect(unlockSentence(["Alpha"], ["Gamma"])).toBe("Check Alpha and master Gamma");
     expect(unlockSentence([], ["Alpha"])).toBe("Master Alpha");
+  });
+});
+
+describe("unlockParts", () => {
+  const t = (name: string, started: boolean) => ({ id: name, name, started });
+  it("targets not started: unlock wording, existing form preserved", () => {
+    const p = unlockParts([], ["Alpha"], [t("X", false), t("Y", false)]);
+    expect(p.lead).toBe("Master Alpha and you unlock");
+    expect(p.unlockTargets.map((x) => x.name)).toEqual(["X", "Y"]);
+    expect(p.finishTargets).toEqual([]);
+  });
+  it("targets already started: can-finish wording", () => {
+    const p = unlockParts(["Fractions"], [], [t("Plain language sentences", true)]);
+    expect(p.lead).toBe("Check Fractions, then you can finish");
+    expect(p.unlockTargets).toEqual([]);
+    expect(p.finishTargets.map((x) => x.name)).toEqual(["Plain language sentences"]);
+  });
+  it("mixed targets: unlock the new, finish the started", () => {
+    const p = unlockParts(["Fractions"], ["Gamma"], [t("Lists", false), t("Plain", true), t("Tables", false)]);
+    expect(p.lead).toBe("Check Fractions and master Gamma, then you unlock");
+    expect(p.unlockTargets.map((x) => x.name)).toEqual(["Lists", "Tables"]);
+    expect(p.finishTargets.map((x) => x.name)).toEqual(["Plain"]);
+  });
+  it("no targets: lead is just the check/master clause", () => {
+    expect(unlockParts(["Alpha"], ["Gamma"]).lead).toBe("Check Alpha and master Gamma");
+  });
+  it("unlocksNext marks started targets (seen/practising/slipped/due count as started)", () => {
+    const cs = [
+      concept("a", "Alpha", "practising"),
+      concept("fresh", "Fresh", "not_started"),
+      concept("going", "Going", "practising"),
+      concept("again", "Again", "slipped")
+    ];
+    const es: Edge[] = [
+      { from: "fresh", to: "a" },
+      { from: "going", to: "a" },
+      { from: "again", to: "a" }
+    ];
+    const [group] = unlocksNext(cs, es);
+    expect(group.targets).toEqual([
+      { id: "again", name: "Again", started: true },
+      { id: "fresh", name: "Fresh", started: false },
+      { id: "going", name: "Going", started: true }
+    ]);
   });
 });
 

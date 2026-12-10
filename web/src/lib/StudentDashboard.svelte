@@ -17,7 +17,7 @@
     progressByDay,
     statusLabel,
     topicNotes,
-    unlockSentence,
+    unlockParts,
     unlocksNext,
     verdict,
     when,
@@ -375,9 +375,9 @@
       <p class="muted">Nothing is one step away yet. It fills in as soon as mastering a few topics would unlock another topic.</p>
     {:else}
       {#each unlocks.slice(0, 3) as group (group.missingNames.join("|"))}
+        {@const parts = unlockParts(group.missingDueNames, group.missingMasterNames, group.targets)}
         <p>
-          {unlockSentence(group.missingDueNames, group.missingMasterNames)} and you unlock
-          {#each group.unlockNames as unlockName, i (unlockName)}{#if i > 0}, {/if}<a href={href(group.unlockIds[i])}>{unlockName}</a>{/each}.
+          {parts.lead}{#each parts.unlockTargets as t, i (t.id)}{i > 0 ? ", " : " "}<a href={href(t.id)}>{t.name}</a>{/each}{#if parts.finishTargets.length}{parts.unlockTargets.length ? " and can finish" : ""}{#each parts.finishTargets as t, i (t.id)}{i > 0 ? ", " : " "}<a href={href(t.id)}>{t.name}</a>{/each}{/if}.
         </p>
       {/each}
     {/if}

@@ -161,11 +161,17 @@ dependent is Not ready yet, Today offers the due check first, and the row note s
 `Check … first.` for the due ones and `Master … first.` for the rest. A Not ready yet row names
 those direct prerequisites; "Ready when you are." appears only on a truly frontier-ready row. Each row shows the plain
 status word and, where the panels checklist is present, the checklist as progress —
-`Score 5/8 · Days 1/3 · Questions 2/2` from `score.current`/`required_mastered`,
+`Score 5/8 · Days 1/3 · Questions ✓` from `score.current`/`required_mastered`,
 `distinct_days` and `distinct_questions` at the snapshot time (`mastery::evaluate_concept` for
 every concept, from correct Keystone-graded answers only — the same gates the selected
 concept's `why` reports; stored-due topics reuse the report already computed for the due list).
-A mastered or due topic appends `— complete`. The next-step note derives from the same numbers:
+A ✓ means that gate is met (current >= required — gates can overshoot, like score 11/8, and
+show the tick rather than the numbers); below the required amount the numbers show progress.
+A mastered or due topic appends `— complete`, and its note never carries gate-deficit wording
+(mastered is sticky even when the spacing gate reads unmet on paper, since the spacing
+requirement grows with the subject span): it reads `Mastered.` — or, when due,
+`Mastered. Due for a quick check today.` — plus any worth-rechecking note. The next-step note
+for other statuses derives from the same numbers:
 resting until a date, come back tomorrow for the next distinct day once practised today, answer
 today for the next distinct day, spacing still needed, due for a quick check, or — for a mastered
 topic — worth rechecking because a topic it needs first needs practice again (the panels `risk`
@@ -181,8 +187,10 @@ same check-first / master-first split as the topic rows (`blockerSplit` in `form
 frontier-ready except a set of one to three (a due prerequisite is part of that set — checking
 it is required too), dealing with exactly that set unlocks it; topics are grouped by that exact
 set, worded by kind (`Master Alpha and Beta and you unlock …`, `Check Alpha and you unlock …`,
-or mixed: `Check Alpha and master Gamma and you unlock …` — `unlockSentence` in `format.ts`),
-closest sets first, first
+or mixed: `Check Alpha and master Gamma and you unlock …` — `unlockSentence`/`unlockParts` in
+`format.ts`). Targets already started (any status but `not_started`) are not "unlocked" but
+finished: `…, then you can finish …`, or mixed `…, then you unlock X and can finish Y`.
+Closest sets first, first
 three groups shown. It is derived from the concepts-and-edges response; no extra API field was
 needed (the checklist above was the one genuine gap, and is why `checklists` exists).
 

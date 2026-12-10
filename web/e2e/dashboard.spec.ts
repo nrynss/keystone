@@ -453,7 +453,7 @@ test("a practising-only student shows the other groups' empty sentences and an e
   await expect(page.getByTestId("today-plain")).toContainText("2 more days to master Plain language sentences");
   const row = page.getByTestId("concept-plain");
   await expect(row).toHaveAttribute("data-group", "practising");
-  await expect(row).toContainText("Score 5/8 · Days 1/3 · Questions 2/2");
+  await expect(row).toContainText("Score 5/8 · Days 1/3 · Questions ✓");
   // The other three groups are empty in the browser, each with its when-it-fills sentence.
   await expect(page.getByText(/Topics with nothing left to master first will appear here\./)).toBeVisible();
   await expect(page.getByText(/Topics still waiting on an earlier topic will appear here\./)).toBeVisible();
@@ -479,10 +479,16 @@ test("a due blocker reads check-first in the row, the detail and what unlocks ne
     concepts: {
       student: "due-blocker",
       concepts: [
-        { id: "fractions", name: "Fractions", status: "due", dependents: 1 },
-        { id: "plain", name: "Plain language sentences", status: "practising", dependents: 0 }
+        { id: "fractions", name: "Fractions", status: "due", dependents: 3 },
+        { id: "plain", name: "Plain language sentences", status: "practising", dependents: 0 },
+        { id: "lists", name: "Lists and tables", status: "not_started", dependents: 0 },
+        { id: "tables", name: "Tables", status: "not_started", dependents: 0 }
       ],
-      edges: [{ from: "plain", to: "fractions" }]
+      edges: [
+        { from: "plain", to: "fractions" },
+        { from: "lists", to: "fractions" },
+        { from: "tables", to: "fractions" }
+      ]
     },
     answers: { student: "due-blocker", total: 0, answers: [] },
     panels: {
@@ -519,8 +525,10 @@ test("a due blocker reads check-first in the row, the detail and what unlocks ne
   await expect(detail.getByText(/Check Fractions first\./)).toBeVisible();
   await expect(detail).not.toContainText("Master Fractions first.");
   await expect(page.getByTestId("concept-plain")).toContainText("Check Fractions first.");
+  // Mixed targets: unstarted ones are unlocked (with ", " between links), the started
+  // one is finished.
   await expect(page.locator('section[aria-labelledby="unlocks-h"]')).toContainText(
-    "Check Fractions and you unlock Plain language sentences."
+    "Check Fractions, then you unlock Lists and tables, Tables and can finish Plain language sentences."
   );
   await expectNoBannedTerms(page);
 });

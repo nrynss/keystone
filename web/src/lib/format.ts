@@ -280,7 +280,9 @@ export function checklistById(checklists: readonly Checklist[] | undefined): Map
 }
 
 /**
- * The mastery checklist as plain progress: "Score 5/8 · Days 1/3 · Questions 2/2".
+ * The mastery checklist as plain progress: "Score 5/8 · Days 1/3 · Questions ✓".
+ * A gate that is met (current >= required — it can overshoot, like score 11/8) shows a
+ * tick instead of the numbers; below the required amount the numbers show progress.
  * A mastered (or review-due) topic appends "— complete". Empty when no checklist is known.
  */
 export function formatChecklist(
@@ -288,10 +290,12 @@ export function formatChecklist(
   status?: Status | string
 ): string {
   if (!checklist) return "";
+  const gate = (label: string, current: number, required: number) =>
+    current >= required ? `${label} ✓` : `${label} ${current}/${required}`;
   const text =
-    `Score ${checklist.score.current}/${checklist.score.required_mastered}` +
-    ` · Days ${checklist.distinct_days.current}/${checklist.distinct_days.required}` +
-    ` · Questions ${checklist.distinct_questions.current}/${checklist.distinct_questions.required}`;
+    `${gate("Score", checklist.score.current, checklist.score.required_mastered)}` +
+    ` · ${gate("Days", checklist.distinct_days.current, checklist.distinct_days.required)}` +
+    ` · ${gate("Questions", checklist.distinct_questions.current, checklist.distinct_questions.required)}`;
   return status === "mastered" || status === "due" ? `${text} — complete` : text;
 }
 
@@ -326,11 +330,27 @@ export interface TopicNoteInput {
  * At most one sentence per concern, in the order: check due prerequisites, master the
  * rest first, resting (which wins over spacing — a resting topic's next useful moment is
  * its rest end), come back tomorrow, answer today for the next day, spacing, then
- * review/recheck notes.
+ * review/recheck notes. Mastered/due topics short-circuit above: "Mastered." (plus the
+ * due-check sentence when due, and any worth-rechecking note), never gate deficits.
  */
 export function topicNotes(input: TopicNoteInput): string[] {
   const notes: string[] = [];
   const cl = input.checklist ?? undefined;
+  // Mastered is sticky: a mastered topic can show a gate still unmet on paper (the
+  // spacing requirement grows with the subject span), but it must never read as
+  // not-yet-mastered. No gate-deficit notes here — only the due-check prompt, and the
+  // worth-rechecking note (which is about an earlier topic, not this one's gates).
+  if (input.status === "mastered" || input.status === "due") {
+    notes.push(
+      input.status === "due" || input.dueToday
+        ? "Mastered. Due for a quick check today."
+        : "Mastered."
+    );
+    if (input.recheckNames?.length) {
+      notes.push(`Worth rechecking — ${joinNames(input.recheckNames)} needs practice again first.`);
+    }
+    return notes;
+  }
   const dueNames = input.missingDueNames ?? [];
   if (dueNames.length) {
     notes.push(`Check ${joinNames(dueNames)} first.`);
@@ -367,9 +387,6 @@ export function topicNotes(input: TopicNoteInput): string[] {
   ) {
     const left = Math.ceil(Math.max(0, cl.spread.required_secs - cl.spread.current_secs) / 86_400);
     notes.push(`Needs ${left} more ${plural(left, "day", "days")} of spacing before it counts as mastered.`);
-  }
-  if ((input.status === "mastered" || input.status === "due") && input.dueToday) {
-    notes.push("Due for a quick check today.");
   }
   if (input.recheckNames?.length) {
     notes.push(`Worth rechecking — ${joinNames(input.recheckNames)} needs practice again first.`);
@@ -442,6 +459,13 @@ export function buildToday(input: {
 
   for (const item of input.study) {
     if (seen.has(item.concept_id)) continue;
+    // A mastered/due topic that somehow reaches the study list (e.g. past the due list's
+    // cap) gets due-check wording, never a gate-deficit reason.
+    if (item.status === "mastered" || item.status === "due") {
+      seen.add(item.concept_id);
+      items.push({ id: item.concept_id, name: item.name, reason: "Mastered earlier and due for a quick check today.", kind: "due" });
+      continue;
+    }
     const cl = byId.get(item.concept_id);
     if (cl?.cooldown.in_cooldown) {
       waitUntil(cl.cooldown.cooldown_until);
@@ -518,6 +542,8 @@ export interface UnlockGroup {
   /** Topics those unlock, by name. */
   unlockNames: string[];
   unlockIds: string[];
+  /** The same targets with ids and started-ness, for the unlock/finish wording. */
+  targets: UnlockTarget[];
 }
 
 /**
@@ -545,24 +571,60 @@ export function blockerSplit(
   return { missingNames, missingDueNames, missingMasterNames };
 }
 
+/** One topic a set unlocks (or lets the student finish), with whether it was started. */
+export interface UnlockTarget {
+  id: string;
+  name: string;
+  /** Started = status is not `not_started` (seen/practising/slipped/due all count). */
+  started: boolean;
+}
+
 /**
- * The unlocks sentence lead, splitting the set by what each topic needs: due ones are
- * checked, the rest mastered — "Check A and master C", "Check X", "Master X". With
- * `targetNames` it appends "and you unlock …."; without, the caller renders the linked
- * target names itself after the lead.
+ * The unlocks sentence, split for rendering: the lead (what to check/master, plus the
+ * verb phrase) and the target lists. Targets not yet started are *unlocked*; targets
+ * already started are *finished* once the set is dealt with — "… and you unlock X",
+ * "…, then you can finish X", or mixed "…, then you unlock X and can finish Y".
+ * With no targets the lead is just the check/master clause.
+ */
+export function unlockParts(
+  missingDueNames: readonly string[],
+  missingMasterNames: readonly string[],
+  targets: readonly UnlockTarget[] = []
+): { lead: string; unlockTargets: UnlockTarget[]; finishTargets: UnlockTarget[] } {
+  const clauses: string[] = [];
+  if (missingDueNames.length) clauses.push(`Check ${joinNames(missingDueNames)}`);
+  if (missingMasterNames.length) {
+    clauses.push(`${missingDueNames.length ? "master" : "Master"} ${joinNames(missingMasterNames)}`);
+  }
+  const missingLead = clauses.join(" and ");
+  const unlockTargets = targets.filter((t) => !t.started);
+  const finishTargets = targets.filter((t) => t.started);
+  let lead = missingLead;
+  if (unlockTargets.length && finishTargets.length) lead += ", then you unlock";
+  else if (unlockTargets.length) lead += " and you unlock";
+  else if (finishTargets.length) lead += ", then you can finish";
+  return { lead, unlockTargets, finishTargets };
+}
+
+/**
+ * The unlocks sentence as plain text, splitting the set by what each topic needs: due
+ * ones are checked, the rest mastered — "Check A and master C", "Check X", "Master X".
+ * Targets named here are treated as not yet started ("… and you unlock …"); without
+ * targets it returns just the lead. The page uses `unlockParts` so started targets can
+ * be worded "can finish" and rendered as links.
  */
 export function unlockSentence(
   missingDueNames: readonly string[],
   missingMasterNames: readonly string[],
   targetNames: readonly string[] = []
 ): string {
-  const clauses: string[] = [];
-  if (missingDueNames.length) clauses.push(`Check ${joinNames(missingDueNames)}`);
-  if (missingMasterNames.length) {
-    clauses.push(`${missingDueNames.length ? "master" : "Master"} ${joinNames(missingMasterNames)}`);
-  }
-  const lead = clauses.join(" and ");
-  return targetNames.length ? `${lead} and you unlock ${joinNames(targetNames)}.` : lead;
+  const parts = unlockParts(
+    missingDueNames,
+    missingMasterNames,
+    targetNames.map((name) => ({ id: name, name, started: false }))
+  );
+  if (!targetNames.length) return parts.lead;
+  return `${parts.lead} ${joinNames(parts.unlockTargets.map((t) => t.name))}.`;
 }
 
 /**
@@ -608,7 +670,12 @@ export function unlocksNext(
         missingDueNames: dueIds.map(name),
         missingMasterNames: masterIds.map(name),
         unlockNames: g.unlockIds.map(name),
-        unlockIds: g.unlockIds
+        unlockIds: g.unlockIds,
+        targets: g.unlockIds.map((id) => ({
+          id,
+          name: name(id),
+          started: byId.get(id)?.status !== "not_started"
+        }))
       };
     });
 }
