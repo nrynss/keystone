@@ -413,10 +413,12 @@ the query string.
    could ride an earlier GitHub approval.
 7. Allow: a code (60 s, single use) goes to the client's `redirect_uri` with `state` and `iss`
    (RFC 9207). Deny: `access_denied`. The flow is taken out of the table atomically, so two
-   answers at once (a double click) issue one code; the other gets 409. The redirect is a 302,
-   except to an IPv6 loopback redirect (`http://[::1]:PORT/…`): a CSP `form-action` source
-   cannot name an IPv6 address, so that answer is a small page with a link and a
-   `Refresh: 0` header instead.
+   answers at once (a double click) issue one code; the other gets 409. The answer is never a
+   redirect but a small page with a link and a `Refresh: 0` header. Chromium applies the
+   consent page's `form-action` to every hop of a form's redirect chain, and some clients'
+   callbacks redirect on to an origin nobody can name in advance. Gemini's
+   (`oauth-redirect.googleusercontent.com`) does, and with a 302 its *Allow* did nothing.
+   The consent page's `form-action` is therefore just `'self'`.
 8. The client redeems the code at `/oauth/token` with the PKCE verifier, the same `redirect_uri`
    and `client_id`, and `resource`. It gets an access token (1 hour) and a refresh token.
 

@@ -333,7 +333,13 @@ impl McpHttp {
         let service = StreamableHttpService::new(
             move || Ok(StudyServer::per_request(tools.clone())),
             sessions.clone(),
-            config.with_cancellation_token(cancel.clone()),
+            // No SSE priming event (an empty `data:` before the answer). Keystone keeps no event
+            // store, so a client could never resume from it anyway, and Gemini's connector gave
+            // up after the primed reply to `initialize` (2026-12-10). (`json_response` would be
+            // plainer still, but rmcp honours it only for stateless servers.)
+            config
+                .with_sse_retry(None)
+                .with_cancellation_token(cancel.clone()),
         );
         Self {
             state: Arc::new(HttpState {
