@@ -524,6 +524,33 @@ async fn handle_public(
     let Mode::Public(auth) = &st.mode else {
         return not_in_public_mode().await;
     };
+    // A DELETE with the session header but no `Authorization` header ends the session as its
+    // owner. Gemini's connector ends each session this way; a 401 made it give up. This needs
+    // no secret beyond the session id: the id is a random, unguessable value that only the
+    // client which opened the session holds, so it is itself the proof of ownership, and
+    // ending a session reveals and changes no study data. Anything else still needs a token.
+    if req.method() == Method::DELETE
+        && !req.headers().contains_key(header::AUTHORIZATION)
+        && let Some(id) = req
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    {
+        let Some(owner) = st.sessions.owner(&id) else {
+            return unknown_session();
+        };
+        return dispatch(
+            &st,
+            StudentRoute {
+                student: owner,
+                timezone: None,
+                public: true,
+            },
+            req,
+        )
+        .await;
+    }
     let token = match auth.authenticate(req.headers()).await {
         Ok(t) => t,
         Err(res) => return res,
@@ -551,6 +578,15 @@ async fn handle_public(
         req,
     )
     .await
+}
+
+/// The 404 for an MCP session that is unknown, or that belongs to another account.
+fn unknown_session() -> Response {
+    refuse(
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        "no such MCP session: start a new one",
+    )
 }
 
 async fn not_in_public_mode() -> Response {
@@ -596,11 +632,7 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
             .owner(id)
             .is_none_or(|owner| owner != route.student)
     {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "session_not_found",
-            "no such MCP session: start a new one",
-        );
+        return unknown_session();
     }
     let body_timeout = match &st.mode {
         Mode::Public(auth) => Some(auth.limits().read_timeout),
