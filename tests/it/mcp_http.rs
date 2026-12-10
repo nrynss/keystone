@@ -7,14 +7,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::common::{Client, call_raw, ok, rl_files};
 use keystone::dashboard::json::rows;
 use keystone::mcp::http::{HttpOptions, store_id};
 use keystone::queries;
 use keystone::schema;
 use keystone::serve::{self, HttpConfig, HttpServer};
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, CallToolResult};
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::service::{Peer, RoleClient};
 use rmcp::transport::StreamableHttpClientTransport;
 use serde_json::{Value as Json, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -33,8 +33,6 @@ async fn start_with(dir: &Path, f: impl FnOnce(&mut HttpConfig)) -> HttpServer {
     serve::start(cfg).await.unwrap()
 }
 
-type Client = RunningService<RoleClient, ()>;
-
 async fn try_connect(url: &str) -> Result<Client, String> {
     let transport = StreamableHttpClientTransport::from_uri(url.to_string());
     tokio::time::timeout(Duration::from_secs(30), ().serve(transport))
@@ -47,24 +45,6 @@ async fn connect(url: &str) -> Client {
     try_connect(url)
         .await
         .unwrap_or_else(|e| panic!("{url}: {e}"))
-}
-
-async fn call_raw(peer: &Peer<RoleClient>, name: &str, args: Json) -> CallToolResult {
-    let args = args.as_object().unwrap().clone();
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        peer.call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(args)),
-    )
-    .await
-    .expect("tool call timed out")
-    .unwrap_or_else(|e| panic!("{name}: {e}"))
-}
-
-async fn ok(peer: &Peer<RoleClient>, name: &str, args: Json) -> Json {
-    let r = call_raw(peer, name, args).await;
-    let v = r.structured_content.clone().expect("structured content");
-    assert_eq!(r.is_error, Some(false), "{name}: {v}");
-    v
 }
 
 /// One raw HTTP/1.1 request (so the test controls `Host` and `Origin`); returns the status and
@@ -135,16 +115,6 @@ fn read_store(path: &Path) -> (String, Vec<Json>, Vec<Json>) {
             .unwrap(),
     );
     (meta.timezone, answers, concepts)
-}
-
-fn rl_files(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".rl"))
-        .collect();
-    v.sort();
-    v
 }
 
 /// A small study session: a material, a concept, a question, a right answer, then next and

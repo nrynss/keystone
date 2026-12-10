@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::common::store;
 use keystone::Error;
 use keystone::grade::{self, Key, NewQuestion};
 use keystone::graph::{self, NewConcept};
@@ -13,24 +14,11 @@ use keystone::mastery::{
     PRACTISING_SCORE, SPREAD_CAP_DAYS, Status,
 };
 use keystone::queries::{self, Params, params, s};
-use keystone::relate::{Connection, Database, Value};
+use keystone::relate::{Connection, Value};
 use keystone::schema::{self, StoreConfig};
 use keystone::study;
 
 const T0: &str = "2026-11-01T09:00:00Z";
-
-struct Store {
-    dir: tempfile::TempDir,
-    _db: Database,
-    conn: Connection,
-}
-
-fn store() -> Store {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _) = schema::open(dir.path().join("t.rl"), &StoreConfig::default()).unwrap();
-    let conn = db.connect().unwrap();
-    Store { dir, _db: db, conn }
-}
 
 fn concept(id: &str, name: &str, prerequisites: &[&str]) -> NewConcept {
     NewConcept {

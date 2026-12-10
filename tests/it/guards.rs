@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::common::col;
 use keystone::grade::{self, Choice, Key, Kind, NewQuestion, Submitted};
 use keystone::queries::{self, Params, Query, params, s, str_list};
 use keystone::relate::{Connection, Database, QueryResult, Value};
@@ -30,11 +31,6 @@ fn store_with(config: &StoreConfig) -> Store {
 
 fn store() -> Store {
     store_with(&StoreConfig::default())
-}
-
-fn col<'a>(r: &'a QueryResult, row: usize, name: &str) -> &'a Value {
-    let i = r.header.columns.iter().position(|c| c == name).unwrap();
-    &r.rows[row][i]
 }
 
 impl Store {

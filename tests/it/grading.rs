@@ -2,11 +2,12 @@
 //! numeric with tolerance, short exact), keys hidden until an answer is submitted, and model-graded
 //! free text recorded as weaker evidence that never reaches mastery.
 
+use super::common::col;
 use keystone::grade::{
     self, Choice, Grader, Key, Kind, NewQuestion, Submitted, normalize_short, parse_numeric,
 };
 use keystone::queries::{self, params, s, str_list};
-use keystone::relate::{Connection, Database, QueryResult, Value};
+use keystone::relate::{Connection, Database, Value};
 use keystone::schema::{self, StoreConfig};
 use keystone::{Error, graph};
 
@@ -36,11 +37,6 @@ fn store() -> Store {
         conn,
         next: 0,
     }
-}
-
-fn col<'a>(r: &'a QueryResult, row: usize, name: &str) -> &'a Value {
-    let i = r.header.columns.iter().position(|c| c == name).unwrap();
-    &r.rows[row][i]
 }
 
 fn choice(id: &str, text: &str) -> Choice {

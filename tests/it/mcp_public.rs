@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::common::{Client, call_raw, ok, rl_files};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -26,8 +27,6 @@ use keystone::queries;
 use keystone::schema;
 use keystone::serve::{self, HttpConfig, HttpServer};
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, CallToolResult};
-use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::AuthorizationManager;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -556,8 +555,6 @@ async fn refresh(p: &Public, c: &OAuthClient, refresh: &str) -> (StatusCode, Jso
 
 // MCP ---------------------------------------------------------------------------------------------
 
-type Client = RunningService<RoleClient, ()>;
-
 async fn mcp(p: &Public, token: &str) -> Client {
     let cfg =
         StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", p.base)).auth_header(token);
@@ -566,26 +563,6 @@ async fn mcp(p: &Public, token: &str) -> Client {
         .await
         .expect("initialize timed out")
         .unwrap()
-}
-
-async fn call_raw(peer: &Peer<RoleClient>, name: &str, args: Json) -> CallToolResult {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        peer.call_tool(
-            CallToolRequestParams::new(name.to_string())
-                .with_arguments(args.as_object().unwrap().clone()),
-        ),
-    )
-    .await
-    .expect("tool call timed out")
-    .unwrap()
-}
-
-async fn ok(peer: &Peer<RoleClient>, name: &str, args: Json) -> Json {
-    let r = call_raw(peer, name, args).await;
-    let v = r.structured_content.clone().expect("structured content");
-    assert_eq!(r.is_error, Some(false), "{name}: {v}");
-    v
 }
 
 const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#;
@@ -613,18 +590,6 @@ async fn status_with_token(p: &Public, token: &str) -> (StatusCode, String) {
         .map(|v| v.to_str().unwrap().to_string())
         .unwrap_or_default();
     (status, challenge)
-}
-
-fn rl_files(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.unwrap().file_name().into_string().unwrap();
-            n.ends_with(".rl").then_some(n)
-        })
-        .collect();
-    v.sort();
-    v
 }
 
 /// Opens a student's store after the server has released it.
