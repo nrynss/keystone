@@ -355,7 +355,7 @@ crate over `reqwest`.
 | `/students/{identity}/mcp` | 404 `not_found` in public mode: the student is never chosen by the URL |
 | `GET /.well-known/oauth-protected-resource/mcp` | Protected Resource Metadata (RFC 9728) for `https://HOST/mcp`. Also at `/.well-known/oauth-protected-resource` (for the origin as the resource; a token asked for with either is bound to `/mcp`) |
 | `GET /.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414). Issuer `https://HOST` |
-| `POST /oauth/register` | Dynamic Client Registration (RFC 7591): public clients only (`token_endpoint_auth_method` `none`), ids `kc_…`. At most 4 KiB, 5 `redirect_uris` of at most 1024 bytes, a `client_name` of at most 64 characters with no control, zero-width or bidi characters |
+| `POST /oauth/register` | Dynamic Client Registration (RFC 7591): public clients only (`token_endpoint_auth_method` `none`), ids `kc_…`. At most 4 KiB, 20 `redirect_uris` of at most 1024 bytes (Gemini registers more than five), a `client_name` of at most 64 characters with no control, zero-width or bidi characters |
 | `GET /oauth/authorize` | Authorization request: `response_type=code`, PKCE `S256`, `state` and `resource` (RFC 8707) all required, `scope` (`keystone`, `offline_access`). Other methods (HEAD included) are 405 and start nothing |
 | `GET /oauth/github/callback` | GitHub's redirect back (register this as the GitHub OAuth app's callback). 404 when GitHub sign-in is off |
 | `POST /auth/github` | The sign-in choice page's *Continue with GitHub* (flow cookie, CSRF token, `Origin` checked) |

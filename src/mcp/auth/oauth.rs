@@ -28,8 +28,11 @@ use super::{
     cookie, ct_eq, pages, random_token, set_cookie,
 };
 
-/// Most redirect URIs per client, and the longest one.
-const MAX_REDIRECT_URIS: usize = 5;
+/// Redirect URIs one client may register. Google's Gemini registers more than five (seen
+/// 2026-12-10, refused at the old cap of 5); 20 keeps a generous margin and the registration
+/// stays bounded by `MAX_REGISTRATION` anyway.
+const MAX_REDIRECT_URIS: usize = 20;
+/// The longest redirect URI, in bytes.
 const MAX_URI: usize = 1024;
 /// Longest client name, in characters.
 const MAX_CLIENT_NAME: usize = 64;
@@ -135,7 +138,7 @@ async fn blocking<T: Send + 'static>(
 
 // Registration ------------------------------------------------------------------------------------
 
-/// Checks redirect URIs (registration and metadata documents): 1 to 5, each at most 1024
+/// Checks redirect URIs (registration and metadata documents): 1 to 20, each at most 1024
 /// bytes, absolute, no fragment or user info, and `https`, or `http` on a loopback host (the MCP
 /// spec: "either localhost or HTTPS").
 pub fn check_redirect_uris(uris: &[String]) -> Result<Vec<String>, String> {
@@ -259,11 +262,34 @@ pub struct Registration {
     scope: Option<String>,
 }
 
+/// A refused registration: logged with its reason (operators otherwise see only a 400 in the
+/// proxy log, as with Gemini on 2026-12-10), then answered like any OAuth error.
+fn refuse(status: StatusCode, error: &str, description: &str) -> Response {
+    tracing::warn!(error, reason = description, "client registration refused");
+    oauth_error(status, error, description)
+}
+
+/// The distinct hosts of some redirect URIs, for a log line (never the paths or queries).
+fn redirect_hosts(uris: &[String]) -> String {
+    let mut hosts: Vec<String> = uris
+        .iter()
+        .map(|u| {
+            Url::parse(u)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "(unparsable)".into())
+        })
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts.join(",")
+}
+
 /// `POST /oauth/register` (RFC 7591). Public clients only: `token_endpoint_auth_method` must be
 /// `none` (or absent), so there is no secret. Other metadata is ignored.
 pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) -> Response {
     if body.len() > MAX_REGISTRATION {
-        return oauth_error(
+        return refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid_client_metadata",
             "the registration is over 4 KiB",
@@ -272,7 +298,7 @@ pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) ->
     let reg: Registration = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return oauth_error(
+            return refuse(
                 StatusCode::BAD_REQUEST,
                 "invalid_client_metadata",
                 &format!("not a JSON client registration: {e}"),
@@ -281,18 +307,26 @@ pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) ->
     };
     let redirect_uris = match check_redirect_uris(reg.redirect_uris.as_deref().unwrap_or(&[])) {
         Ok(u) => u,
-        Err(why) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", &why),
+        Err(why) => {
+            let uris = reg.redirect_uris.as_deref().unwrap_or(&[]);
+            tracing::warn!(
+                count = uris.len(),
+                hosts = %redirect_hosts(uris),
+                "client registration refused: redirect URIs"
+            );
+            return refuse(StatusCode::BAD_REQUEST, "invalid_redirect_uri", &why);
+        }
     };
     let name = match check_client_name(reg.client_name.as_deref()) {
         Ok(n) => n,
-        Err(why) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &why),
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, "invalid_client_metadata", &why),
     };
     if reg
         .token_endpoint_auth_method
         .as_deref()
         .is_some_and(|m| m != "none")
     {
-        return oauth_error(
+        return refuse(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
             "only public clients are supported: token_endpoint_auth_method must be none",
@@ -306,7 +340,7 @@ pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) ->
         .iter()
         .any(|g| g != "authorization_code" && g != "refresh_token")
     {
-        return oauth_error(
+        return refuse(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
             "grant_types may be authorization_code and refresh_token only",
@@ -317,7 +351,7 @@ pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) ->
         .as_ref()
         .is_some_and(|r| r.iter().any(|t| t != "code"))
     {
-        return oauth_error(
+        return refuse(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
             "response_types may be code only",
@@ -328,7 +362,7 @@ pub async fn register(State(auth): State<Arc<Auth>>, body: axum::body::Bytes) ->
             .split(' ')
             .any(|s| !s.is_empty() && !SCOPES_ACCEPTED.contains(&s))
     {
-        return oauth_error(
+        return refuse(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
             "unknown scope",
@@ -1155,6 +1189,30 @@ mod tests {
         assert!(!ok("myapp://cb"));
         assert!(!ok("/relative"));
         assert!(check_redirect_uris(&[]).is_err());
+    }
+
+    #[test]
+    fn a_client_may_register_up_to_twenty_redirect_uris() {
+        let uris = |n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("https://app{i}.example.com/oauth/callback"))
+                .collect()
+        };
+        // Gemini registers more than five; the old cap refused it.
+        assert!(check_redirect_uris(&uris(6)).is_ok());
+        assert!(check_redirect_uris(&uris(MAX_REDIRECT_URIS)).is_ok());
+        assert!(check_redirect_uris(&uris(MAX_REDIRECT_URIS + 1)).is_err());
+    }
+
+    #[test]
+    fn redirect_hosts_names_hosts_only() {
+        let uris = [
+            "https://b.example/cb?x=secret".to_string(),
+            "https://a.example/cb".to_string(),
+            "https://b.example/other".to_string(),
+            "not a url".to_string(),
+        ];
+        assert_eq!(redirect_hosts(&uris), "(unparsable),a.example,b.example");
     }
 
     #[test]

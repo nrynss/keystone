@@ -1697,7 +1697,8 @@ async fn registration_is_checked() {
             "invalid_client_metadata",
         ),
         (
-            json!({"redirect_uris": (0..6).map(|i| format!("{CALLBACK}{i}")).collect::<Vec<_>>()}),
+            // 21: one past the cap (Gemini registers more than five, so the cap is 20).
+            json!({"redirect_uris": (0..21).map(|i| format!("{CALLBACK}{i}")).collect::<Vec<_>>()}),
             "invalid_redirect_uri",
         ),
         (
