@@ -297,7 +297,26 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
     assert!(instructions.contains("never count as mastery evidence"));
     assert!(instructions.contains("dashboard_url"), "{instructions}");
     assert!(instructions.contains("clickable link"), "{instructions}");
+    assert!(
+        instructions.contains("known to this session"),
+        "{instructions}"
+    );
     assert!(instructions.contains("Never invent"), "{instructions}");
+    // Only the tools capability is advertised: no resources (see docs/mcp.md), prompts,
+    // completions, logging or anything else.
+    let caps = &info.capabilities;
+    assert!(caps.tools.is_some(), "tools capability enabled");
+    assert!(caps.resources.is_none(), "no resources capability");
+    assert!(caps.prompts.is_none(), "no prompts capability");
+    assert!(caps.completions.is_none(), "no completions capability");
+    assert!(caps.logging.is_none(), "no logging capability");
+    assert!(caps.experimental.is_none(), "no experimental capability");
+    assert!(caps.extensions.is_none(), "no extensions capability");
+    assert!(
+        caps.extra.is_empty(),
+        "unexpected capabilities: {:?}",
+        caps.extra
+    );
 }
 
 #[tokio::test]

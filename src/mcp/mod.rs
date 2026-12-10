@@ -54,8 +54,9 @@ student says what they are stuck on (\"confused about rates\"), recall finds the
 concepts and the weak prerequisites under them. free_text \
 answers are graded by you with grade_free_text and never count as mastery evidence. Responses \
 carry dashboard links (links.page) the student can open to check any claim. When a dashboard \
-is running, every result also carries dashboard_url (and a 'Dashboard: …' line in its text) \
-for the student's dashboard page: show that URL as a clickable link the first time you mention \
+is running and the student is known to this session, every result also carries dashboard_url \
+(and a 'Dashboard: …' line in its text) for the student's dashboard page: show that URL as a \
+clickable link the first time you mention \
 progress in a session, and again whenever you cite progress, so the student can open their \
 dashboard. Never invent a dashboard URL; use the one in the result.";
 
@@ -165,8 +166,10 @@ impl StudyServer {
 /// When `dashboard_url` is given (the dashboard is running and the student is known), the
 /// top-level structured content also carries it as `dashboard_url` — success and error alike,
 /// inserted once at the top level only, never overwriting a value a tool set — and the text
-/// content gains a final `Dashboard: …` line after the JSON, so the link survives an assistant
-/// summarising the structured content. `None` is byte-for-byte the plain result.
+/// content gains a final `Dashboard: …` line after the JSON naming the `dashboard_url` actually
+/// in the structured content (the tool's own, if it set one), so the link survives an assistant
+/// summarising the structured content. A non-object value cannot carry one, so it gets no line
+/// either. `None` is byte-for-byte the plain result.
 pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolResult {
     let (mut value, error) = match r {
         Ok(v) => (v, false),
@@ -178,14 +181,18 @@ pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolRes
         obj.entry("dashboard_url")
             .or_insert_with(|| serde_json::Value::String(url.to_string()));
     }
+    // The URL the text line names: whatever the structured content carries, inserted or the
+    // tool's own. Nothing for a non-object, or a non-string value under that key.
+    let effective = value
+        .get("dashboard_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let mut result = if error {
         CallToolResult::structured_error(value)
     } else {
         CallToolResult::structured(value)
     };
-    if let Some(url) = dashboard_url
-        && let Some(ContentBlock::Text(text)) = result.content.first_mut()
-    {
+    if let (Some(url), Some(ContentBlock::Text(text))) = (&effective, result.content.first_mut()) {
         text.text.push_str(&format!("\nDashboard: {url}"));
     }
     result
@@ -408,15 +415,28 @@ mod tests {
         assert_eq!(v["code"], "invalid_input");
         assert_eq!(v["dashboard_url"], URL);
         assert_eq!(text(&r), format!("{}\nDashboard: {URL}", v));
-        // An existing dashboard_url is never overwritten.
+        // An existing dashboard_url is never overwritten, and the text line names the tool's
+        // own value, not the one passed in.
         let r = to_call_result(
             Ok(json!({"dashboard_url": "https://example.invalid/x"})),
             Some(URL),
         );
+        let v = r.structured_content.clone().unwrap();
+        assert_eq!(v["dashboard_url"], "https://example.invalid/x");
         assert_eq!(
-            r.structured_content.unwrap()["dashboard_url"],
-            "https://example.invalid/x"
+            text(&r),
+            format!("{}\nDashboard: https://example.invalid/x", v)
         );
+    }
+
+    #[test]
+    fn a_non_object_result_gets_no_dashboard_url_or_line() {
+        for v in [json!(42), json!([1, 2]), json!("text")] {
+            let r = to_call_result(Ok(v.clone()), Some(URL));
+            assert_eq!(r.structured_content, Some(v.clone()));
+            assert_eq!(text(&r), v.to_string());
+            assert!(!text(&r).contains("Dashboard:"), "{v}");
+        }
     }
 
     #[test]
@@ -432,8 +452,39 @@ mod tests {
 
     #[test]
     fn instructions_tell_the_assistant_to_show_the_dashboard_link() {
-        for want in ["dashboard_url", "clickable link", "Never invent"] {
+        for want in [
+            "dashboard_url",
+            "clickable link",
+            "Never invent",
+            "known to this session",
+        ] {
             assert!(INSTRUCTIONS.contains(want), "{want}");
         }
+    }
+
+    #[test]
+    fn an_unusable_student_id_gets_no_dashboard_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(
+            crate::store::StoreManager::new(dir.path(), 1, crate::schema::StoreConfig::default())
+                .unwrap(),
+        );
+        let tools = Arc::new(Tools::new(
+            manager,
+            crate::dashboard::ChangeFeed::new(),
+            wall_clock(),
+            Ids::new("t"),
+            Some(Links::new("127.0.0.1:7878".parse().unwrap())),
+            Syncer::disabled(),
+        ));
+        // A known student: her dashboard URL, exactly.
+        assert_eq!(
+            StudyServer::new(tools.clone(), "ann").dashboard_url(),
+            Some(URL.to_string())
+        );
+        // No student (a per-request server before binding) or an id validation refuses: none,
+        // rather than a dead `/students/` link.
+        assert_eq!(StudyServer::new(tools.clone(), "").dashboard_url(), None);
+        assert_eq!(StudyServer::new(tools, "../x").dashboard_url(), None);
     }
 }

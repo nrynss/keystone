@@ -48,12 +48,6 @@ impl Links {
         self.student_page(student)
     }
 
-    /// The `Dashboard: …` line appended to a result's text content, so the link survives an
-    /// assistant summarising the structured content.
-    pub fn dashboard_line(&self, student: &str) -> String {
-        format!("Dashboard: {}", self.dashboard_url(student))
-    }
-
     /// The student's dashboard page with one concept selected.
     pub fn concept_page(&self, student: &str, concept: &str) -> String {
         format!("{}/students/{student}?concept={concept}", self.base)
@@ -98,10 +92,6 @@ mod tests {
             "http://127.0.0.1:7878/students/ann"
         );
         assert_eq!(local.dashboard_url("ann"), local.student_page("ann"));
-        assert_eq!(
-            local.dashboard_line("ann"),
-            "Dashboard: http://127.0.0.1:7878/students/ann"
-        );
         // Public mode keeps the https base as configured; local mode is never forced to https.
         let public = Links::with_base("https://keystone.nryn.dev/");
         assert_eq!(

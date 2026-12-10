@@ -828,23 +828,28 @@ texts, `correct_choice`, accepted answers) allows no control character at all; m
 (material `source`, concept `description`, question `prompt`, `rubric`, the student's `answer`)
 allows newline, carriage return and tab.
 
-Results are returned as `structuredContent`. The text content is the same JSON with one line
-appended (below), for clients that ignore structured content. When the dashboard runs, every
-result whose student is known — success or refusal alike — carries a top-level `dashboard_url`
-(the student's dashboard home) in its structured content, and its text ends with
-`Dashboard: <dashboard_url>` after the JSON, so the link the student can click survives an
-assistant summarising the structured content. The server's `instructions` tell the assistant to
-show that URL as a clickable link the first time it mentions progress in a session and whenever
-it cites progress, and never to invent one. Every result also carries `links` (`page`: the
-dashboard page, `api`/`answers`: the JSON behind it): the student page at the top level, and a
-concept's page (`?concept=`) on the items that are about one concept. With `--no-dashboard`
-neither `dashboard_url` nor `links` appears anywhere, and the text is exactly the JSON. (The
-URLs below are the loopback forms; in public mode the base is the configured public URL,
+Results are returned as `structuredContent`. The text content is the same JSON, plus — when a
+`dashboard_url` is carried (below) — one final `Dashboard: <dashboard_url>` line after it, for
+clients that ignore structured content. When the dashboard runs, every result whose student is
+known to the session carries a top-level `dashboard_url` (the student's dashboard home) in its
+structured content, success or refusal alike, and the text line names that same URL, so the link
+the student can click survives an assistant summarising the structured content. The server's
+`instructions` tell the assistant to show that URL as a clickable link the first time it mentions
+progress in a session and whenever it cites progress, and never to invent one.
+
+A successful result also carries `links` (`page`: the dashboard page, `api`/`answers`: the JSON
+behind it) when the dashboard runs: the student page at the top level, except `get_question`,
+`why` and `submit_answer`, whose top-level `links.page` is the page of the concept they are
+about (`?concept={id}`; `submit_answer`'s links also carry `answers`). Items about one concept
+carry that concept's page on the item too. A refusal carries no `links` at all — only `code`,
+`error` and, when the student is known, `dashboard_url`. With `--no-dashboard` neither
+`dashboard_url` nor `links` appears anywhere, and the text is exactly the JSON. (The URLs below
+are the loopback forms; in public mode the base is the configured public URL,
 `https://keystone.nryn.dev`.)
 
 | link | URL |
 |---|---|
-| dashboard home (every result's `dashboard_url`, and the top-level `links.page`) | `http://127.0.0.1:PORT/students/{student}` |
+| dashboard home (every result's `dashboard_url` where the student is known; also the top-level `links.page` of a student-level success) | `http://127.0.0.1:PORT/students/{student}` |
 | concept page | `http://127.0.0.1:PORT/students/{student}?concept={id}` (the SPA selects it) |
 | concept JSON | `http://127.0.0.1:PORT/api/students/{student}/concepts/{id}` (history included) |
 | answer log | `http://127.0.0.1:PORT/api/students/{student}/answers` |
@@ -936,7 +941,8 @@ A refusal is a tool result with `isError: true` and structured content
 `{"code": "...", "error": "..."}`. `code` is stable; `error` is for people. Nothing is written by a
 refused call. When the dashboard runs and the student is known, the structured content also
 carries `dashboard_url` and the text ends with its `Dashboard: …` line, exactly as a success does
-— including a refusal for arguments that never reached the tool. Two refusals carry neither: one
+— including a refusal for arguments that never reached the tool — but no `links`, which successes
+carry and refusals never do. Two refusals carry neither: one
 from binding, where no student is known to the session (no student in the request URL, or the
 session is pinned to another student), and every refusal when the dashboard is not running
 (`--no-dashboard`).

@@ -704,7 +704,24 @@ async fn rmcp_client_signs_in_through_github_and_lands_in_its_own_store() {
     assert!(token.starts_with("ksa_"), "{token}");
 
     let client = mcp(&p, &token).await;
-    let added = ok(&client, "add_concepts", concept("fractions")).await;
+    let added_r = call_raw(&client, "add_concepts", concept("fractions")).await;
+    let added = added_r
+        .structured_content
+        .clone()
+        .expect("structured content");
+    assert_eq!(added_r.is_error, Some(false), "{added}");
+    // The public-mode dashboard_url on a real MCP result: the configured base (this fixture's
+    // http loopback stand-in for https://keystone.test) plus the signed-in student's page,
+    // named again by the text's Dashboard line.
+    assert_eq!(
+        added["dashboard_url"],
+        format!("{}/students/gh-1001", p.base)
+    );
+    let text = added_r.content[0].as_text().unwrap().text.clone();
+    assert_eq!(
+        text,
+        format!("{}\nDashboard: {}/students/gh-1001", added, p.base)
+    );
     let link = added["new_concepts"][0]["links"]["page"].as_str().unwrap();
     assert_eq!(
         link,
