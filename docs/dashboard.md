@@ -74,7 +74,9 @@ Relate is synchronous, so each request runs in `spawn_blocking`; no connection i
 
 Requests whose `Host` header is missing, empty, duplicated, has a non-numeric or out-of-range
 port, or is not `localhost`, `127.0.0.1` or `[::1]` get 403 (DNS rebinding). There is
-no CORS header. Responses carry `nosniff`, `no-referrer`, `X-Frame-Options: DENY`, a
+no CORS header. Responses carry `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`
+(`same-origin` for the page, so nothing leaks cross-site and a same-origin form would carry a
+real `Origin`; `no-referrer` for JSON and the rest), a
 `frame-ancestors 'none'` CSP, and API responses are `no-store`. The page's own CSP is a `<meta>`
 tag that SvelteKit writes with hashes (`script-src 'self'` plus its one bootstrap script).
 
@@ -140,10 +142,14 @@ cargo build --release
 - `cd web && npm test`: vitest (error parser, the live-refresh logic against the exact SSE bytes
   the server writes, Chaaya's `contrastGate` and `checkTokens` on `app.css`). `npm run check` is
   svelte-check.
-- `cd web && npm run build && (cd .. && cargo build --example dashboard_demo) && npx playwright
-  test`: drives the real binary in Chromium; a page loads a student, an answer is submitted by
-  the writer, the page updates with no reload; axe finds no serious violation in both themes.
-  The demo server is started with `timeout 120`.
+- `cd web && npm run build && (cd .. && cargo build --example dashboard_demo --example
+  public_demo) && npx playwright test`: drives the real binary in Chromium; a page loads a
+  student, an answer is submitted by the writer, the page updates with no reload; axe finds no
+  serious violation in both themes. `e2e/public.spec.ts` runs public mode (`public_demo`) behind
+  a TLS proxy with a throwaway `openssl` certificate and submits Keystone's own sign-in, consent
+  and sign-out forms, checking the `Origin` and `Sec-Fetch-Site` Chromium sends, including from
+  pages forced to `no-referrer` (Chromium's `Origin: null`). The demo servers are started with
+  `timeout 120`.
 
 Dashboard GETs project elapsed reviews as due. The resulting study frontier matches MCP after it
 applies those reviews. The risk and load-bearing lists show up to 20 entries each and report their

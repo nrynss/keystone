@@ -434,7 +434,7 @@ async fn guard(State(st): State<Arc<HttpState>>, req: Request, next: Next) -> Re
         Mode::Loopback { port } => (host_allowed(&req), origin_allowed(req.headers(), *port)),
         Mode::Public(auth) => (
             auth.settings().host_allowed(&req),
-            auth.settings().origin_allowed(req.headers()),
+            auth.settings().mcp_origin_allowed(req.headers()),
         ),
     };
     let mut res = if !host_ok {

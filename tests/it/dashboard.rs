@@ -503,12 +503,17 @@ async fn the_page_is_served_with_a_spa_fallback() {
             .starts_with("text/html")
     );
     assert!(body.to_lowercase().contains("<!doctype html>"));
+    // The page is `same-origin`: a form on it would post with its real `Origin` (under
+    // `no-referrer` a browser sends `Origin: null`), and nothing leaks cross-site.
+    assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
     // A client-side route has no file and gets the same page; a missing asset is a 404.
-    let (status, _, again) = get(&f.app, "/students/ann").await;
+    let (status, headers, again) = get(&f.app, "/students/ann").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again, body);
-    let (status, _, _) = get(&f.app, "/_app/missing.js").await;
+    assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
+    let (status, headers, _) = get(&f.app, "/_app/missing.js").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
 }
 
 #[tokio::test]

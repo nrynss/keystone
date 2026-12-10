@@ -66,7 +66,9 @@ These are not style preferences. Review and CI enforce them.
 
   The one exception is YouTube, and only click-to-load: the page shows a poster with a play
   button, and only a click inserts the `youtube-nocookie.com` iframe. The page keeps
-  `<meta name="referrer" content="no-referrer">`.
+  `<meta name="referrer" content="same-origin">`: no referrer to YouTube or any other site
+  (`no-referrer` would also strip the `Origin` of Keystone's own form posts, see
+  `dashboard::referrer_policy`).
 - **Public and safe.**
   - The public pages reveal nothing about accounts or students, and make no API call that needs
     sign-in.

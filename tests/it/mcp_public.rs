@@ -358,6 +358,26 @@ impl Browser {
         res
     }
 
+    /// A form POST with exactly these extra headers (e.g. `Origin: null` and the
+    /// `Sec-Fetch-Site` a browser would send).
+    async fn post_form_with(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> reqwest::Response {
+        let mut req = self.with_ip(self.http.post(url).form(form), url);
+        if let Some(c) = self.cookie_header(url) {
+            req = req.header("cookie", c);
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = req.send().await.unwrap();
+        self.keep(&res);
+        res
+    }
+
     fn forget(&self) {
         self.jar.lock().unwrap().clear();
     }
@@ -1509,6 +1529,9 @@ async fn hosts_origins_and_healthz() {
     // A browser Origin other than our own on /mcp.
     let res = post_mcp(&p, &[("origin", "https://evil.example")]).await;
     assert_eq!(res.status(), 403);
+    // `null` on /mcp, even same-origin (only the forms take that).
+    let res = post_mcp(&p, &[("origin", "null"), ("sec-fetch-site", "same-origin")]).await;
+    assert_eq!(res.status(), 403);
     p.server.shutdown().await.unwrap();
 }
 
@@ -2365,6 +2388,167 @@ async fn consent_is_explicit_and_single_use() {
         refresh.starts_with("0;url=http://[::1]:7777/cb?"),
         "{refresh}"
     );
+    p.server.shutdown().await.unwrap();
+}
+
+/// The production bug (claude.ai from Vivaldi): Chromium posts a form from a `no-referrer` page
+/// with `Origin: null` and `Sec-Fetch-Site: same-origin`. That consent goes through and its code
+/// redeems; the same `null` from anywhere else is refused, and leaves the flow usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_origin_null_origin_consent_issues_a_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let c = register(&p, CALLBACK).await;
+    let b = Browser::new(&p);
+    let v = verifier();
+    let html = to_consent(
+        &p,
+        &b,
+        &authorize_url(&p, &c, &s256(&v), "st"),
+        (82, "chromium"),
+    )
+    .await;
+    let consent = format!("{}/oauth/consent", p.base);
+    let csrf = csrf_of(&html);
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("decision", "allow"),
+        ("tz", "UTC"),
+    ];
+    for site in [Some("cross-site"), Some("same-site"), Some("none"), None] {
+        let mut headers = vec![("origin", "null")];
+        headers.extend(site.map(|s| ("sec-fetch-site", s)));
+        let res = b.post_form_with(&consent, &form, &headers).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{site:?}");
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains("cross-site form submission refused"),
+            "{body}"
+        );
+    }
+    let res = b
+        .post_form_with(
+            &consent,
+            &form,
+            &[("origin", "null"), ("sec-fetch-site", "same-origin")],
+        )
+        .await;
+    assert_eq!(res.headers()["referrer-policy"], "no-referrer");
+    let to = location(&res);
+    assert!(to.starts_with(&format!("{CALLBACK}?")), "{to}");
+    let q = query_of(&to);
+    assert_eq!(q["state"], "st");
+    let (status, body) = redeem(&p, &c, &q["code"], &v).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    p.server.shutdown().await.unwrap();
+}
+
+/// Every page with a form that posts back here is `Referrer-Policy: same-origin` (so the
+/// browser sends its real `Origin`); JSON and redirects stay `no-referrer`. Each form (the
+/// sign-in choice, consent, sign-out) also takes Chromium's `Origin: null` + `same-origin`.
+#[tokio::test(flavor = "multi_thread")]
+async fn form_pages_are_same_origin_and_their_forms_take_a_same_origin_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _r) = start_email(dir.path(), |_| {}).await;
+    let same_origin_null = [("origin", "null"), ("sec-fetch-site", "same-origin")];
+    let policy = |res: &reqwest::Response| {
+        res.headers()["referrer-policy"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    // JSON stays `no-referrer`.
+    let res = p
+        .http
+        .get(format!("{}/.well-known/oauth-authorization-server", p.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(policy(&res), "no-referrer");
+
+    // MCP: the sign-in choice page, *Continue with GitHub*, the consent page and its answer.
+    let c = register(&p, CALLBACK).await;
+    let b = Browser::new(&p);
+    p.signs_in_next(83, "vivaldi");
+    let res = b.get(&authorize_url(&p, &c, &s256(&verifier()), "s")).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(policy(&res), "same-origin", "the sign-in choice page");
+    let html = res.text().await.unwrap();
+    assert!(html.contains("Continue with GitHub"), "{html}");
+    let res = b
+        .post_form_with(
+            &format!("{}/auth/github", p.base),
+            &[("csrf", &csrf_of(&html))],
+            &same_origin_null,
+        )
+        .await;
+    assert_eq!(policy(&res), "no-referrer", "the redirect to GitHub");
+    let back = location(&b.get(&location(&res)).await);
+    let res = b.get(&back).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(policy(&res), "same-origin", "the consent page");
+    let html = res.text().await.unwrap();
+    let res = b
+        .post_form_with(
+            &format!("{}/oauth/consent", p.base),
+            &[
+                ("csrf", &csrf_of(&html)),
+                ("decision", "allow"),
+                ("tz", "UTC"),
+            ],
+            &same_origin_null,
+        )
+        .await;
+    assert!(query_of(&location(&res)).contains_key("code"));
+
+    // The dashboard: sign in the same way, the page, then the sign-out page and its form.
+    let b = Browser::new(&p);
+    p.signs_in_next(84, "dash");
+    let res = b.get(&format!("{}/auth/login", p.base)).await;
+    assert_eq!(policy(&res), "same-origin", "the dashboard's choice page");
+    let html = res.text().await.unwrap();
+    let res = b
+        .post_form_with(
+            &format!("{}/auth/github", p.base),
+            &[("csrf", &csrf_of(&html))],
+            &same_origin_null,
+        )
+        .await;
+    let back = location(&b.get(&location(&res)).await);
+    assert_eq!(location(&b.get(&back).await), format!("{}/", p.base));
+    let res = b.get(&format!("{}/", p.base)).await;
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(policy(&res), "same-origin", "the dashboard page");
+    let res = b.get(&format!("{}/api/students", p.base)).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(policy(&res), "no-referrer", "the dashboard's JSON");
+    let res = b.get(&format!("{}/auth/logout", p.base)).await;
+    assert_eq!(policy(&res), "same-origin", "the sign-out page");
+    let html = res.text().await.unwrap();
+    let logout = format!("{}/auth/logout", p.base);
+    let csrf = csrf_of(&html);
+    let res = b
+        .post_form_with(
+            &logout,
+            &[("csrf", &csrf)],
+            &[("origin", "null"), ("sec-fetch-site", "cross-site")],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
+    let res = b
+        .post_form_with(&logout, &[("csrf", &csrf)], &same_origin_null)
+        .await;
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains("Signed out"));
+    assert!(!b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE));
     p.server.shutdown().await.unwrap();
 }
 
