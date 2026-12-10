@@ -1,0 +1,16 @@
+name: ONNX Runtime download cache
+description: >-
+  ort downloads a static ONNX Runtime library (about 107 MB) at build time. Its version is pinned
+  by Cargo.lock, so the key changes only when Cargo.lock does: a pull request hits main's entry
+  exactly and saves nothing new unless it changes Cargo.lock.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/ort.pyke.io
+          ~/Library/Caches/ort.pyke.io
+        key: ort-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ort-${{ runner.os }}-${{ runner.arch }}-

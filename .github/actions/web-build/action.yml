@@ -1,0 +1,62 @@
+name: Web build
+description: >-
+  Builds the SvelteKit dashboard in web/ so the Rust binary embeds the real page (build.rs embeds
+  web/build/ when it holds index.html, a stub otherwise). Installs Node, runs npm ci, svelte-check,
+  vitest and vite build, then fails unless web/build/index.html exists. Shared by ci.yml and
+  release.yml; T7.3's image workflow can reuse it.
+
+inputs:
+  node-version:
+    description: Node.js version to install.
+    required: false
+    # Latest 24.x (https://nodejs.org/dist/index.json).
+    default: "24.24.0"
+  checks:
+    description: >-
+      Run svelte-check and vitest before building. Jobs that only need the built page pass
+      "false"; CI's web job runs the checks once.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: npm
+        cache-dependency-path: web/package-lock.json
+
+    # Every dependency, @nrynss/chaaya included, resolves from the public registry.npmjs.org
+    # (web/package-lock.json), so npm ci needs no token.
+    - name: npm ci
+      shell: bash
+      working-directory: web
+      run: npm ci
+
+    - name: Type check (svelte-check)
+      if: inputs.checks == 'true'
+      shell: bash
+      working-directory: web
+      run: npm run check
+
+    # web/package.json has no lint script; add a step here if one is added.
+
+    - name: Unit tests (vitest)
+      if: inputs.checks == 'true'
+      shell: bash
+      working-directory: web
+      run: npm test
+
+    - name: Build
+      shell: bash
+      working-directory: web
+      run: npm run build
+
+    - name: Check the built page exists
+      shell: bash
+      run: |
+        test -f web/build/index.html || { echo "::error::web/build/index.html missing after npm run build"; exit 1; }
+        grep -q '_app/immutable/' web/build/index.html || { echo "::error::web/build/index.html does not reference SvelteKit assets"; exit 1; }
+        echo "web/build/index.html: $(wc -c < web/build/index.html) bytes"
