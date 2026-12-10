@@ -150,3 +150,38 @@ Btrfs on NVMe, with the release profile and other activity on the host, produced
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1,000 | 54.526 | 18.34 | 45.898 / 65.844 / 93.657 | 8.330 / 14.126 / 25.091 | 129,536 |
 | 5,000 | 381.913 | 13.09 | 66.708 / 111.113 / 159.356 | 8.493 / 27.085 / 39.825 | 131,348 |
+
+## CI and releases
+
+GitHub Actions run two workflows from `.github/workflows/`. Both build the dashboard with the
+shared `.github/actions/web-build` action first: Node 24, `npm ci`, `npm run check`
+(svelte-check), `npm test` (vitest) and `npm run build`. `web/package.json` has no lint script,
+so there is no lint step. The action fails unless `web/build/index.html` exists, so the binary
+always embeds the real page rather than the stub.
+
+- **`ci.yml`**, on pull requests and pushes to `main`: `cargo fmt --check`, then
+  `cargo clippy --all-targets -- -D warnings` and `cargo test` against the built page, a smoke
+  test that `keystone serve` returns `web/build/index.html` at `/`, and the Playwright checks in
+  `web/e2e` against the `dashboard_demo` example. A newer push cancels the older run.
+- **`release.yml`**, on `v*` tags and by hand: `cargo build --release` for
+  `x86_64-unknown-linux-gnu` (Ubuntu 24.04) and `aarch64-apple-darwin` (macOS 26), a check of
+  the run-time libraries, the same smoke test, and a `.tar.gz` with a SHA-256 file per target
+  as a workflow artifact. A tag also creates a GitHub Release with those files.
+
+Release binaries link ONNX Runtime statically but need the C++ runtime at run time:
+`libstdc++.so.6` (13.2 or later) and glibc 2.39 or later on Linux, so Ubuntu 24.04, Debian 13 or
+newer. The macOS binary needs macOS 13.4 or later. Windows is not built. ort's Windows library
+always includes DirectML and needs a recent Windows 11, and Keystone has not been run there.
+
+**Caches.** `Swatinem/rust-cache` keeps `~/.cargo` (registry and git) and the dependency part of
+`target/`. `actions/cache` keeps the ONNX Runtime library that `ort` downloads at build time
+(about 107 MB, `~/.cache/ort.pyke.io`), keyed on `Cargo.lock`. `setup-node` caches npm's
+download cache. CI builds without debug info (`CARGO_PROFILE_DEV_DEBUG=0`,
+`CARGO_INCREMENTAL=0`). Every test binary links ONNX Runtime, and with debug info `target/`
+reaches tens of GB. Without it the test build is about 5 GB, which fits a standard runner.
+
+**Left out.** The real-model test (`cargo test --test embed -- --ignored`) downloads about
+128 MB from Hugging Face, so CI does not run it. Run it locally.
+
+**Secrets.** None. Every npm package, `@nrynss/chaaya` included, comes from the public npm
+registry, and the release job uses the workflow's own `GITHUB_TOKEN`.
