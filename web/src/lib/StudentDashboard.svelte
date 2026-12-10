@@ -3,7 +3,7 @@
   import { page } from "$app/state";
   import { attach, reactive } from "@nrynss/chaaya/svelte";
   import { createLive, type Snapshot } from "./live";
-  import { countByStatus, statusLabel, verdict, when } from "./format";
+  import { countByStatus, failureText, statusLabel, verdict, when } from "./format";
   import ConceptGraph from "./ConceptGraph.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import QueryReveal from "./QueryReveal.svelte";
@@ -94,7 +94,7 @@
 
 {#if failure && !snapshot}
   <p class="problem" role="alert" data-testid="failure">
-    {failure.code === "not_found" ? `No student called “${student}”.` : `Could not load: ${failure.message}`}
+    {failureText(failure, student)}
     <a href="/">Back to students</a>
   </p>
 {:else if !snapshot}

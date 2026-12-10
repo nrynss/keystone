@@ -482,6 +482,87 @@ async fn a_bad_student_id_or_a_held_store_fails_at_startup() {
     assert!(!err.contains("loading the embedding model"), "{err}");
 }
 
+/// The one-process rule, from the other side: while a real `serve --stdio` child holds ann's
+/// store, a dashboard and the MCP tools of another process (this test, with its own
+/// `StoreManager`, as a separate `keystone serve` would have) answer `store_in_use`, not
+/// `internal`, and never show the path. Once the child has gone, the same router reads the store.
+#[tokio::test]
+async fn a_store_held_by_a_stdio_process_is_store_in_use_elsewhere() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use keystone::dashboard::{self, ChangeFeed};
+    use keystone::mcp::{Ids, Syncer, Tools};
+    use keystone::schema::StoreConfig;
+    use keystone::store::StoreManager;
+    use tower::ServiceExt as _;
+
+    const IN_USE: &str = "this student's store is open in another Keystone process; \
+                          close that session or use its dashboard";
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = spawn(dir.path(), &["--no-dashboard"]).await;
+    held.stderr.wait_for("MCP server ready on stdio").await;
+
+    let manager = Arc::new(StoreManager::new(dir.path(), 4, StoreConfig::default()).unwrap());
+    let feed = ChangeFeed::new();
+    let app = dashboard::router(manager.clone(), feed.clone());
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::get(uri)
+                .header(header::HOST, "127.0.0.1:7878")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    let path = dir.path().to_string_lossy().into_owned();
+    for uri in [
+        "/api/students/ann/concepts",
+        "/api/students/ann/answers",
+        "/api/students/ann/panels",
+    ] {
+        let (status, body) = get(uri).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        let body: Json = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({ "code": "store_in_use", "error": IN_USE }),
+            "{uri}"
+        );
+        assert!(!body.to_string().contains(&path), "{uri} shows the path");
+    }
+
+    let tools = Tools::new(
+        manager.clone(),
+        feed,
+        Arc::new(|| "2026-12-01T09:00:00Z".to_string()),
+        Ids::new("t"),
+        None,
+        Syncer::disabled(),
+    );
+    let err = tools.with_store("ann", |_| Ok(())).await.unwrap_err();
+    assert_eq!(err.code, "store_in_use");
+    assert_eq!(err.message, IN_USE);
+    // Nothing failed half-way: the child's file is still there and nothing was cached here.
+    assert_eq!(manager.cached(), 0);
+    assert_eq!(manager.students().unwrap(), ["ann"]);
+
+    let Server { client, stderr, .. } = held;
+    tokio::time::timeout(Duration::from_secs(30), client.cancel())
+        .await
+        .unwrap()
+        .unwrap();
+    stderr.wait_for("store checkpointed and closed").await;
+    let (status, body) = get("/api/students/ann/concepts").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tools.with_store("ann", |_| Ok(())).await.unwrap();
+}
+
 /// Starts the server with stdin piped and held open, but never sends `initialize`.
 async fn spawn_without_handshake(data: &std::path::Path) -> (tokio::process::Child, Stderr) {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_keystone"))

@@ -24,3 +24,19 @@ export function countByStatus(
   for (const c of concepts) counts[c.status] = (counts[c.status] ?? 0) + 1;
   return counts;
 }
+
+/**
+ * What the page says when a student's data could not be read. `store_in_use` (HTTP 409) means
+ * another Keystone process, an MCP session started by a chat client, holds this student's store;
+ * the page's minute refresh recovers by itself once that session ends.
+ */
+export function failureText(failure: { code: string; message: string }, student: string): string {
+  switch (failure.code) {
+    case "not_found":
+      return `No student called “${student}”.`;
+    case "store_in_use":
+      return "This student's store is open in another Keystone process; close that session or use its dashboard.";
+    default:
+      return `Could not load: ${failure.message}`;
+  }
+}

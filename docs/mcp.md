@@ -2,7 +2,9 @@
 
 The student studies in the AI chat they already use; the chat reaches Keystone over MCP
 (`src/mcp/`, the official Rust SDK `rmcp`). This page is the contract: how the server runs, every
-tool's input and output, and the error codes.
+tool's input and output, and the error codes. To connect a particular client (Claude Code,
+Codex, opencode, Claude Desktop, ChatGPT and others, local or hosted), see the
+[client setup guide](clients.md).
 
 ## Running it
 
@@ -35,7 +37,9 @@ keystone serve --http [--data data] [--addr 127.0.0.1:7878] [--embedder none|has
   below). A `.rl` file is locked whole by the process that writes it, so the
   dashboard cannot be a second process. `--stdio` runs the MCP server on stdin/stdout **and** the
   dashboard HTTP server on loopback in the same process, sharing one `StoreManager` and one
-  `ChangeFeed`. A second server for the same student fails at startup (`cannot open student`).
+  `ChangeFeed`. A second server for the same student fails at startup (`cannot open student`),
+  and a dashboard or `--http` server in another process gets `store_in_use` for that student
+  ([the one-process rule](clients.md#the-one-process-rule)).
   `--student` is validated like every student id (`store::validate_student_id`).
 * **The student's store is opened at startup**, so a held lock or an embedding-contract mismatch is
   an immediate error on stderr and a non-zero exit, not a failure on the first tool call.
@@ -315,9 +319,10 @@ or in `.mcp.json`:
     "type": "http", "url": "http://127.0.0.1:7878/students/ann/mcp?tz=Asia/Kolkata" } } }
 ```
 
-Claude Desktop: Settings, Connectors, *Add custom connector*, with the same URL. The connector
-must be able to reach that URL: a loopback server is reachable only from a client that connects
-from the same machine. Where it is not, use the stdio config above (one student per process).
+Claude Desktop: not through a custom connector. Claude's remote connectors connect from
+Anthropic's cloud, not from your machine, so they cannot reach a loopback URL; use the stdio
+config above (one student per process). Other clients, and the hosted server's connectors, are
+in the [client setup guide](clients.md).
 
 ### HTTP errors
 
@@ -920,6 +925,7 @@ refused call.
 | `quota_exceeded` | the public store count, logical graph bytes, or per-store node limit was reached |
 | `embedding_mismatch` | the store was embedded with another model |
 | `shutting_down` | the server is shutting down |
+| `store_in_use` | another Keystone process holds this student's store (for example `serve --http` reaching a student whose `serve --stdio` session is running); close that session and retry. The message names no path. See [the one-process rule](clients.md#the-one-process-rule) |
 | `internal` | anything else; the cause is in the server log, not the response |
 
 **Echoed input is bounded.** An error that quotes the caller's input (an id, an mcq answer that is

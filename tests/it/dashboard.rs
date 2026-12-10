@@ -631,6 +631,47 @@ async fn students_list_and_routes_ignore_directories_and_symlinks() {
     }
 }
 
+/// A dashboard whose `StoreManager` cannot take the student's lock (another one holds it, as a
+/// `serve --stdio` process does; the real child process is in `mcp_stdio.rs`) answers 409
+/// `store_in_use` without the path, caches nothing, and reads the store once it is released.
+#[tokio::test]
+async fn a_store_held_by_another_manager_is_409_store_in_use() {
+    let f = fixture(); // f.manager holds ann's store open
+    let other = Arc::new(StoreManager::new(f.dir.path(), 4, StoreConfig::default()).unwrap());
+    let app = dashboard::router(other.clone(), ChangeFeed::new());
+    let path = f.dir.path().to_string_lossy().into_owned();
+    for uri in [
+        "/api/students/ann/concepts",
+        "/api/students/ann/concepts/fractions",
+        "/api/students/ann/answers",
+        "/api/students/ann/panels",
+    ] {
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": "store_in_use",
+                "error": "this student's store is open in another Keystone process; \
+                          close that session or use its dashboard"
+            }),
+            "{uri}"
+        );
+        assert!(!body.to_string().contains(&path), "{uri}");
+    }
+    // The list reads the directory only, so it still works.
+    let (status, body) = get_json(&app, "/api/students").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["students"], serde_json::json!(["ann"]));
+    assert_eq!(other.cached(), 0);
+    assert!(f.dir.path().join("ann.rl").is_file());
+
+    f.manager.shutdown().unwrap();
+    let (status, body) = get_json(&app, "/api/students/ann/concepts").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["concepts"].as_array().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn shutdown_ends_open_sse_streams_and_refuses_new_ones() {
     let f = fixture();
