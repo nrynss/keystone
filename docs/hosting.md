@@ -337,7 +337,7 @@ encrypt it, because the auth store holds token hashes and account emails. To res
 container, replace `/srv/keystone/data` with the archive's `data/`, run
 `chown -R 65532:65532 /srv/keystone/data`, and start the container.
 
-### Server snapshots and restore (staged)
+### Server snapshots and restore
 
 HTTP mode can be configured with `--backup-dir DIR --backup-every 1d --backup-keep 14`.
 The interval accepts positive integer `s`, `m`, `h` or `d` units; the defaults are one day
@@ -359,19 +359,18 @@ Restore into a new, non-existing directory with `scripts/restore.sh SNAPSHOT DIR
 set `AGE_IDENTITY` to the private identity file on the recovery machine and give the
 `.tar.age` file as SNAPSHOT. The restore verifies the manifest before writing the new data
 directory atomically after validation. Restore refuses an existing target. Treat both scratch
-data and temporary decrypted archives as sensitive. The off-box restore path has not yet been
-verified on the hosted server. When backups are enabled in public mode, the default
+data and temporary decrypted archives as sensitive. The hosted off-box restore was verified as
+recorded below. When backups are enabled in public mode, the default
 `--data/.auth/auth.rl` auth store is included as `.auth/auth.rl` in the snapshot. A custom auth
 store is supported when it is a regular single-file path ending in `.rl`; backup restore places
 that file at the default `.auth/auth.rl` location. Directory-based auth stores are refused when
 backups are enabled.
 
-### Staged off-box uploader
+### Off-box uploader
 
 `deploy/backup-upload.sh` and `deploy/keystone-backup.{service,timer}` are installed by
-deployment, but deployment does not enable or start the timer. The configured private EU R2
-bucket lifecycle deletes objects 14 days after upload. End-to-end hosted restore has not yet
-been demonstrated.
+deployment, but deployment does not itself enable or start the timer. The hosted timer is active.
+The configured private EU R2 bucket lifecycle deletes objects 14 days after upload.
 
 The host needs `age`, `curl` with AWS SigV4 support, `tar` and util-linux `setpriv` at
 `/usr/bin/setpriv`. The service switches to uid/gid 65532 with `setpriv`, so no matching host
@@ -410,6 +409,44 @@ upload, so an uploaded object expires after 14 days and may remain about 15 days
 streams the archive into age and uploads the
 encrypted file. Each R2 request has a finite connection and total deadline. Check
 `journalctl -u keystone-backup.service` for errors.
+
+
+### Hosted restore verification (2026-12-11)
+
+[Deploy run 48804771562](https://github.com/nrynss/keystone/actions/runs/48804771562)
+rolled out the backup-enabled service. The first hosted snapshot was `20261211T144024Z`;
+`/healthz` reported a successful snapshot and zero failures. The hourly
+`keystone-backup.timer` was active. The encrypted object was fetched back from the private
+EU R2 bucket and restored on a recovery machine with the private age identity off-host.
+`scripts/restore.sh` verified the manifest and files in **0.11 seconds**. An isolated loopback
+HTTP server opened the restored data and `auth.rl`. Its `progress` concept, question and answer
+counts matched live; `why` for an existing practising topic matched prerequisites, status,
+evidence and blocking. The real record contained no mastered topic, so a separate synthetic
+mastered-history round trip checked the same tools and matched. This is one point-in-time test,
+not a guarantee that every future backup will restore. The hosted throwaway-account deletion
+check still awaits the one-time sign-in code and is not claimed here.
+
+The following sanitized procedure shows how to repeat the check. Supply the private R2 curl
+configuration and age identity on the recovery machine; do not print credentials or publish the
+restored files. The scratch target must not exist. The curl configuration supplies the bucket-scoped
+credentials, as in the uploader; `R2_ENDPOINT` is the EU endpoint and `R2_BUCKET` the private bucket.
+
+```sh
+snapshot=20261211T144024Z
+curl --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' \
+  --config "$R2_CURL_CONFIG" \
+  "$R2_ENDPOINT/$R2_BUCKET/$snapshot.tar.age" -o "$snapshot.tar.age"
+AGE_IDENTITY="$RECOVERY_IDENTITY" KEYSTONE_BIN="$KEYSTONE_BIN" \
+  time scripts/restore.sh "$snapshot.tar.age" "$SCRATCH_DATA"
+"$KEYSTONE_BIN" serve --http --data "$SCRATCH_DATA" --addr 127.0.0.1:7878
+```
+
+Use a local MCP client against the isolated scratch server to compare `progress` and `why` with
+live for the same record and topic. Open the restored auth store as part of the check. Keep the
+scratch data and ciphertext private and remove them securely after the test. The recorded result
+was: manifest and files verified; restore 0.11 s; auth store opened; counts and `why` fields
+matched. No student identifiers, topic names, email addresses, keys, credentials or backup contents
+are included in this record.
 
 ### Logs
 

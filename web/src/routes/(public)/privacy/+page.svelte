@@ -98,17 +98,14 @@
     after registering — or sooner if the cap on unused clients needs the space.
   </p>
   <p>
-    Local backups require the operator's root-owned <span class="num">BACKUP_ENABLED=1</span>
-    configuration. Off-box uploads also require the encrypted upload configuration and the systemd
-    timer to be enabled; deployment installs that timer but does not activate it. When enabled, the
-    server takes daily snapshots and retains the newest complete snapshot for each of
+    The hosted server takes daily snapshots and retains the newest complete snapshot for each of
     14 UTC dates locally. This is a date-count limit rather than a strict age limit, so a missed
     snapshot can leave an older complete copy on disk. Encrypted copies are uploaded to a private Cloudflare R2 bucket in the EU;
-    the bucket lifecycle deletes objects 14 days after upload. The uploader runs hourly and skips
+    the private recovery key is kept off the host, and the bucket lifecycle deletes objects 14 days after upload. The uploader runs hourly and skips
     snapshots at least 24 hours old, so an uploaded copy can remain up to about 15 days after
     capture. These limits come from local date-based pruning, the upload age limit, and the bucket's
-    upload-based lifecycle. The hosted restore process has not yet been verified, so backups should
-    not be relied on as a complete recovery guarantee. Backups include personal data and answer keys.
+    upload-based lifecycle. An off-box restore and comparison with live study data have been verified.
+    Backups include personal data and answer keys.
   </p>
 </section>
 
@@ -119,8 +116,7 @@
     your identity as shown. This removes your study file and account, sessions, grants, tokens and
     pending email codes from the live data, and signs you out. A later sign-in starts a fresh record.
     Some internal usage-budget and lease records may remain after deletion. A retained backup may
-    still contain deleted data; restoring it can bring that data back. When backups are enabled,
-    local snapshots retain the newest complete copy for up to 14 UTC dates, while uploaded copies
+    still contain deleted data; restoring it can bring that data back. Local snapshots retain the newest complete copy for up to 14 UTC dates, while uploaded copies
     are scheduled for deletion 14 days after upload.
     On a server you run yourself, stop Keystone and delete the files in its data directory.
   </p>

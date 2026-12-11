@@ -74,13 +74,12 @@ hashes of lower-cased addresses, so someone who knows an address can match it to
 From their dashboard, a hosted user can choose **Delete my account** and confirm. This removes their
 live study file and authentication records and signs them out. Internal usage-budget and lease records
 may remain. Older backups may retain deleted data until expiry, and restoring one may bring it back.
-Local snapshots require the operator's root-owned `BACKUP_ENABLED=1` configuration. Off-box copies
-also require the encrypted upload configuration and an enabled systemd timer; deployment installs
-the timer without activating it. When enabled, the server retains the newest complete snapshot for
-each of 14 UTC dates locally. Encrypted copies go to a private EU Cloudflare R2 bucket; its lifecycle
-deletes objects 14 days after upload. Hourly uploads skip snapshots older than 24 hours, so uploaded
-copies can remain up to about 15 days after capture. An off-box restore still needs verification on
-the hosted server. See the hosted
+The hosted server takes daily snapshots and keeps the newest complete snapshot for each of 14 UTC
+dates locally. An hourly uploader sends encrypted copies to a private EU Cloudflare R2 bucket, whose
+lifecycle deletes objects 14 days after upload. The private recovery key is kept off the host.
+Uploads skip snapshots older than 24 hours, so uploaded copies can remain up to about 15 days after
+capture. An off-box restore and comparison with live study data have been verified; see the
+[rollout record](docs/hosting.md#hosted-restore-verification-2026-12-11) and the hosted
 [privacy page](https://keystone.nryn.dev/privacy).
 
 [Key access by mode](docs/graph-model.md#who-can-read-the-answer-keys) · [Hosted MCP setup](docs/mcp.md#hosted-public-mode)
