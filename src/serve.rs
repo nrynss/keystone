@@ -106,17 +106,17 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     if cfg.backup_dir.is_some() && (cfg.backup_every.is_zero() || cfg.backup_keep == 0) {
         return Err("backup interval and retention must be positive".into());
     }
-    if cfg.backup_dir.is_some() {
-        if let Some(path) = cfg.public.as_ref().and_then(|p| p.auth_store.as_ref()) {
-            if path.extension().is_none_or(|ext| ext != "rl") {
-                return Err("backups require a single-file .rl auth store; directory auth stores cannot be backed up".into());
-            }
-            match std::fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.file_type().is_file() => {}
-                Ok(_) => return Err("backups require the configured .rl auth store to be a regular file, not a directory or symlink".into()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("cannot inspect configured auth store {}: {error}", path.display()).into()),
-            }
+    if cfg.backup_dir.is_some()
+        && let Some(path) = cfg.public.as_ref().and_then(|p| p.auth_store.as_ref())
+    {
+        if path.extension().is_none_or(|ext| ext != "rl") {
+            return Err("backups require a single-file .rl auth store; directory auth stores cannot be backed up".into());
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => return Err("backups require the configured .rl auth store to be a regular file, not a directory or symlink".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect configured auth store {}: {error}", path.display()).into()),
         }
     }
     if cfg.http.max_sessions == 0 {
