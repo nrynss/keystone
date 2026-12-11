@@ -442,6 +442,7 @@ keep the identity and all requests private. The historical first hosted snapshot
 
 ```bash
 # Bash is required for the `time` reserved word below.
+set -euo pipefail
 umask 077
 work=$(mktemp -d)
 snapshot=${SNAPSHOT_ID:?set an ID for a currently retained snapshot}
@@ -464,16 +465,24 @@ contents in logs or the rollout record. Any repeat of the historical live compar
 explicit authorization and the same identity on both sides; keep that identity and all requests
 private and out of the record.
 
-After stopping the loopback study server, start a second scratch instance in public mode to check
-that the auth store opens. Pass the restored data directory explicitly. Use the test Host value
-`keystone.nryn.dev` and dummy provider credentials; the service is bound only to loopback, and
-no provider login is performed:
+After stopping the loopback study server, return to the Bash shell that set `scratch_data` and
+start a second scratch instance in public mode to check that the restored auth store opens. The
+guard below requires the restore to contain an existing regular auth-store file before startup,
+so the server cannot create an empty one and appear to pass. Pass the restored data directory
+explicitly. Use the test Host value `keystone.nryn.dev` and dummy provider credentials; the
+service is bound only to loopback, and no provider login is performed:
 
-```sh
+```bash
+set -euo pipefail
+auth_store="$scratch_data/.auth/auth.rl"
+if [[ ! -f "$auth_store" || -L "$auth_store" ]]; then
+  echo "restored auth store is missing or is not a regular file: $auth_store" >&2
+  exit 1
+fi
 KEYSTONE_GITHUB_CLIENT_ID=dummy-client-id \
 KEYSTONE_GITHUB_CLIENT_SECRET=dummy-client-secret \
   "$KEYSTONE_BIN" serve --http --public-host keystone.nryn.dev \
-    --data "$scratch_data" --auth-store "$scratch_data/.auth/auth.rl" \
+    --data "$scratch_data" --auth-store "$auth_store" \
     --addr 127.0.0.1:7879 \
     --client-ip-header none
 ```
