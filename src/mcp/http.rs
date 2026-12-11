@@ -27,8 +27,8 @@
 //!
 //! See `docs/mcp.md`, "Streamable HTTP" and "Hosted (public mode)".
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -274,6 +274,7 @@ struct HttpState {
     responses: Arc<Semaphore>,
     closing: AtomicBool,
     cancel: CancellationToken,
+    deletion_listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Public mode: one lock per account, held by an `initialize` from making room through
     /// recording the new session's owner, so one account's `initialize`s run one at a time and
     /// cannot close each other's sessions part-way through creation. Bounded as
@@ -335,7 +336,10 @@ impl McpHttp {
         let cancel = CancellationToken::new();
         let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
         let (deletions, deletion_auth) = match &mode {
-            Mode::Public(auth) => (Some(auth.subscribe_account_deletions()), Some(auth.clone())),
+            Mode::Public(auth) => (
+                Some(auth.subscribe_account_deletions()),
+                Some(Arc::downgrade(auth)),
+            ),
             Mode::Loopback { .. } => (None, None),
         };
         let service = StreamableHttpService::new(
@@ -358,27 +362,41 @@ impl McpHttp {
                 closing: AtomicBool::new(false),
                 cancel,
                 init_locks: WriterLocks::default(),
+                deletion_listener: Mutex::new(None),
             }),
         };
         if let (Some(mut deletions), Some(deletion_auth)) = (deletions, deletion_auth)
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let sessions = http.state.sessions.clone();
-            runtime.spawn(async move {
+            let cancel = http.state.cancel.clone();
+            let listener = runtime.spawn(async move {
                 loop {
-                    match deletions.recv().await {
+                    let received = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        received = deletions.recv() => received,
+                    };
+                    match received {
                         Ok((account, generation)) => {
                             sessions.close_account_before(&account, generation).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             // Reconcile against current per-account generations so a lost event
                             // never closes a session established after a deletion completed.
-                            sessions.close_stale_generations(&deletion_auth).await;
+                            let Some(auth) = deletion_auth.upgrade() else {
+                                break;
+                            };
+                            sessions.close_stale_generations(&auth).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
+            *http
+                .state
+                .deletion_listener
+                .lock()
+                .expect("listener mutex poisoned") = Some(listener);
         }
         http
     }
@@ -415,6 +433,19 @@ impl McpHttp {
     pub fn close(&self) {
         self.state.closing.store(true, Ordering::SeqCst);
         self.state.cancel.cancel();
+    }
+
+    /// Wait for the public account-deletion listener to release its receiver on shutdown.
+    pub async fn wait_deletion_listener(&self) {
+        let listener = self
+            .state
+            .deletion_listener
+            .lock()
+            .expect("listener mutex poisoned")
+            .take();
+        if let Some(listener) = listener {
+            let _ = listener.await;
+        }
     }
 }
 

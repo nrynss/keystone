@@ -340,6 +340,7 @@ impl HttpServer {
             tracing::warn!("MCP responses still being written after {STAGE_TIMEOUT:?}");
         }
         self.mcp.close();
+        self.mcp.wait_deletion_listener().await;
         self.dashboard.trigger();
         let _ = self.stop_http.send(());
         match tokio::time::timeout(STAGE_TIMEOUT, self.task).await {
