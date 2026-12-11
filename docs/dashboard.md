@@ -101,8 +101,9 @@ deletion takes it exclusively, #83), the store open/connect, and the query itsel
 run on blocking threads with a fresh connection per request, and nothing in the path serialises
 same-student reads — measured concurrently they scale with cores. When a whole request takes
 over 500 ms the guard logs `slow dashboard request` at `info` with `total_ms` and the per-stage
-`viewer_ms`, `admission_ms`, `open_ms` and `query_ms`, so a burst can be attributed to a stage
-from the log alone.
+`viewer_ms`, `admission_ms`, `check_ms` (the request-budget check), `open_ms` (store
+open/connect, recorded even when the open fails) and `query_ms`, so a burst can be attributed
+to a stage from the log alone.
 
 The panels handler evaluates every concept's mastery checklist. Each evaluation needs the
 concept's *subject start* (the earliest answer in its subject, for the spread gate), and that

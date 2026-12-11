@@ -220,15 +220,17 @@ tokio::task_local! {
 }
 
 /// Per-request stage timings (#87): set by [`guard`] around every request, filled in as the
-/// request passes the sign-in viewer lookup, the account-admission lease and the store
-/// open/connect + query inside [`read`]. When the whole request took longer than
-/// [`SLOW_REQUEST`] the guard logs the stages at `info`, so a slow burst can be attributed
-/// to a stage from the log alone. Recording is a few `Instant::now`s and a mutex store per
-/// stage; nothing is logged (or allocated beyond the timings themselves) on the fast path.
+/// request passes the sign-in viewer lookup, the request-budget check, the account-admission
+/// lease and the store open/connect + query inside [`read`]. When the whole request took
+/// longer than [`SLOW_REQUEST`] the guard logs the stages at `info`, so a slow burst can be
+/// attributed to a stage from the log alone. Recording is a few `Instant::now`s and a mutex
+/// store per stage, and the slow log borrows the path in place: nothing is copied or logged
+/// on the fast path.
 #[derive(Debug, Default)]
 struct Stages {
     viewer: Duration,
     admission: Duration,
+    check: Duration,
     open: Duration,
     query: Duration,
 }
@@ -272,6 +274,7 @@ impl ReqTimings {
             total_ms = ms(total),
             viewer_ms = ms(stages.viewer),
             admission_ms = ms(stages.admission),
+            check_ms = ms(stages.check),
             open_ms = ms(stages.open),
             query_ms = ms(stages.query),
             "slow dashboard request"
@@ -478,19 +481,22 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     let trimmed = req.uri().path().trim_start_matches('/');
     let is_api = trimmed == "api" || trimmed.starts_with("api/");
     let timings = Arc::new(ReqTimings::new());
-    let log_path = req.uri().path().to_string();
+    // Cloning the Uri shares its buffer (no copy), so the slow log inside the scope can
+    // borrow the path in place; the fast path allocates no path string (#87 review).
+    let uri = req.uri().clone();
     let mut res = REQ_TIMINGS
         .scope(timings.clone(), async move {
-            match &st.sign_in {
+            let res = match &st.sign_in {
                 None if host_allowed(&req) => next.run(req).await,
                 Some(sign_in) if sign_in.host_allowed(&req) => {
                     signed_in(sign_in.as_ref(), is_api, req, next).await
                 }
                 _ => ApiError::Forbidden.into_response(),
-            }
+            };
+            timings.log_slow(uri.path(), res.status());
+            res
         })
         .await;
-    timings.log_slow(&log_path, res.status());
     if res.status() == StatusCode::METHOD_NOT_ALLOWED
         && !res.headers().contains_key(header::CONTENT_TYPE)
     {
@@ -575,7 +581,13 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
         // route).
         req.extensions_mut().insert(viewer.clone());
         if is_api {
-            if let Err(wait) = sign_in.check_request(&viewer.student) {
+            let check_started = std::time::Instant::now();
+            let check = sign_in.check_request(&viewer.student);
+            if let Ok(timings) = REQ_TIMINGS.try_with(Clone::clone) {
+                let elapsed = check_started.elapsed();
+                timings.record(|s| s.check = elapsed);
+            }
+            if let Err(wait) = check {
                 return crate::mcp::auth::limits::too_many(wait, false);
             }
             let admission_started = std::time::Instant::now();
@@ -815,20 +827,35 @@ async fn read<T: Send + 'static>(
     let found = tokio::task::spawn_blocking(move || -> Result<Option<T>> {
         let _admission = admission;
         let opened = std::time::Instant::now();
-        // `existing_store` never creates: a file removed since the check above is a 404, not a
-        // fresh empty store.
-        let Some(store) = manager.existing_store(&id)? else {
-            if let Some(timings) = &timings {
+        // Recorded on every path out of the open/connect step, errors included, so a slow
+        // failure still shows its open_ms in the slow log (#87 review).
+        let record_open = |timings: &Option<Arc<ReqTimings>>| {
+            if let Some(timings) = timings {
                 let elapsed = opened.elapsed();
                 timings.record(|s| s.open = elapsed);
             }
-            return Ok(None);
         };
-        let mut conn = store.connect()?;
-        if let Some(timings) = &timings {
-            let elapsed = opened.elapsed();
-            timings.record(|s| s.open = elapsed);
-        }
+        // `existing_store` never creates: a file removed since the check above is a 404, not a
+        // fresh empty store.
+        let store = match manager.existing_store(&id) {
+            Ok(Some(store)) => store,
+            Ok(None) => {
+                record_open(&timings);
+                return Ok(None);
+            }
+            Err(e) => {
+                record_open(&timings);
+                return Err(e);
+            }
+        };
+        let mut conn = match store.connect() {
+            Ok(conn) => conn,
+            Err(e) => {
+                record_open(&timings);
+                return Err(e);
+            }
+        };
+        record_open(&timings);
         let queried = std::time::Instant::now();
         let found = f(&mut conn).map(Some);
         if let Some(timings) = &timings {

@@ -46,6 +46,10 @@ function server() {
 
 const until = (cond: () => boolean) => vi.waitFor(() => expect(cond()).toBe(true));
 
+/** Overrides document.visibilityState (jsdom), as a tab switch would present it. */
+const setVisibility = (v: string) =>
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+
 describe("createLive", () => {
   let snapshots: Snapshot[];
   let errors: unknown[];
@@ -55,7 +59,10 @@ describe("createLive", () => {
     errors = [];
     selected = null;
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setVisibility("visible");
+  });
 
   function start(debounceMs = 10) {
     const live = createLive({
@@ -160,8 +167,6 @@ describe("createLive", () => {
     const { stop } = start();
     await until(() => snapshots.length === 1);
     // A hidden tab: change events arrive but refetch nothing.
-    const setVisibility = (v: string) =>
-      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
     setVisibility("hidden");
     const before = s.calls.length;
     s.change();
@@ -172,6 +177,37 @@ describe("createLive", () => {
     setVisibility("visible");
     s.change();
     await until(() => snapshots.length === 2);
+    stop();
+  });
+
+  it("does not let a debounce armed while visible fire after hiding (#87 review)", async () => {
+    const s = server();
+    const { stop } = start();
+    await until(() => snapshots.length === 1);
+    const before = s.calls.length;
+    s.change(); // arms the 10 ms debounce while visible
+    setVisibility("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(snapshots).toHaveLength(1);
+    expect(s.calls.length).toBe(before);
+    stop();
+  });
+
+  it("opens no stream while hidden, and catch-up lands once visible (#87 review)", async () => {
+    // Chaaya pauses streams in a hidden tab (its own visibility watch), so while hidden
+    // there is not even an /events fetch; the catchUp gate in live.ts is defence in depth
+    // for a flip landing between pause check and catch-up. Becoming visible resumes the
+    // stream and its catch-up reads the snapshot then.
+    const s = server();
+    setVisibility("hidden");
+    const { stop } = start();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(s.opened).toHaveLength(0);
+    expect(snapshots).toHaveLength(0);
+    setVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => snapshots.length === 1);
     stop();
   });
 
