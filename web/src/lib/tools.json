@@ -1,7 +1,7 @@
 [
   {
     "name": "add_concepts",
-    "description": "Add concepts to the student's concept graph, each with the concepts it requires (prerequisites) and the materials it comes from. All or nothing; cycles are refused. Existing concepts are kept as they are. Similarity candidates are advisory; ask the student to confirm before merging or linking.",
+    "description": "Add concepts to the student's concept graph, each with the concepts it requires (prerequisites) and the materials it comes from. All or nothing; cycles are refused. Existing concepts are kept as they are; re-adding a retired concept's id restores it. A concept added by mistake can be retired with remove_concept and brought back with restore_concept. Similarity candidates are advisory; ask the student to confirm before merging or linking.",
     "inputs": "1 to 100 topics, each with an id, a name, what it needs first, and where it came from",
     "example": "Add fractions, ratios and percentages, with ratios needing fractions first."
   },
@@ -78,10 +78,28 @@
     "example": "What am I stuck on? I am confused about ratios."
   },
   {
+    "name": "remove_concept",
+    "description": "Retire a concept that was added by mistake or is no longer needed: the topic and its prerequisite edges stop counting everywhere (it no longer appears in study lists or progress and no longer holds back topics built on it), but its questions, answers and history stay in the record, and restore_concept brings it straight back. Pass dry_run=true to see what would change (dependents, questions, answers) without changing anything; show that to the student first when other topics rest on it. Retiring an already-retired topic is a harmless no-op.",
+    "inputs": "concept id, and dry_run to preview the change first (optional)",
+    "example": "I added ratios by mistake. Show me what retiring it would change, then retire it."
+  },
+  {
+    "name": "restore_concept",
+    "description": "Restore a retired concept: it and its prerequisite edges count again. Restoring a topic that is not retired is a harmless no-op.",
+    "inputs": "concept id",
+    "example": "Bring ratios back."
+  },
+  {
     "name": "submit_answer",
     "description": "Submit the student's answer exactly as given. Keystone grades mcq, numeric and short_exact answers, records them, and returns whether it was correct, the key (now that it is answered) and the mastery change. A free_text answer is recorded ungraded with its rubric; grade it with grade_free_text.",
     "inputs": "question_id, and the answer exactly as given",
     "example": "My answer is b."
+  },
+  {
+    "name": "unlink_concepts",
+    "description": "Remove one prerequisite link: unlink_concepts(source, target) removes the link saying source requires target (source is the topic built on target). Ask the student first when it changes what they need to learn. Related links are not touched; removing a link that is not there is a harmless no-op.",
+    "inputs": "source (the topic built on the other) and target (its prerequisite)",
+    "example": "Percentages does not really need ratios first; remove that link."
   },
   {
     "name": "why",

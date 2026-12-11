@@ -239,8 +239,9 @@
   <p class="num query-name">queries/next_to_study.cypher</p>
   <pre class="num snippet">// Frontier concepts ready to study: not mastered, with every direct prerequisite mastered.
 MATCH (c:Concept)
-WHERE c.status &lt;&gt; 'mastered'
+WHERE c.status &lt;&gt; 'mastered' AND c.retired_at IS NULL
 OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)
+  WHERE p.retired_at IS NULL
 WITH c, collect(p) AS prereqs
 WHERE all(p IN prereqs WHERE p.status = 'mastered')
 OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)

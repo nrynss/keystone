@@ -41,7 +41,7 @@ export const DASHBOARD =
   "When the dashboard is running, it is a web page in your browser showing today’s topics, your progress group by group, and what each topic still needs. Your assistant shows you its link as a clickable link when it mentions your progress; use the link in a tool result rather than typing an address yourself.";
 
 export const MISTAKES =
-  "If a topic was added by mistake, you cannot delete a topic yet. If it is a duplicate of another topic, ask your assistant to merge it into the right one: the right topic keeps its progress, and the questions and answers move across to it. If it is a topic you do not need, just leave it where it is — an unused topic does not block anything on its own.";
+  "If a topic was added by mistake, you can retire it: ask your assistant to retire the topic, and it stops appearing in your study lists and progress and no longer holds back topics built on it. Its questions and answers stay in your record, and you can bring the topic back any time if it turns out to be needed. If it is a duplicate of another topic, ask your assistant to merge it into the right one instead: the right topic keeps its progress, and the questions and answers move across to it.";
 
 export interface GuideSection {
   id: string;

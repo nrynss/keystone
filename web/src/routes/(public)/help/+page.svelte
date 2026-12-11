@@ -227,8 +227,10 @@
 
   <h3>Can I delete a topic?</h3>
   <p>
-    Not yet. A duplicate can be merged into the right topic (its questions and answers move
-    across); a topic you do not need can simply be left alone. See <a href="#mistakes">Mistakes and
+    You can retire it: ask your assistant to retire the topic, and it leaves your study lists and
+    progress and stops holding back topics built on it. Its questions and answers stay in your
+    record, and you can ask for it back at any time. A duplicate is better merged into the right
+    topic (its questions and answers move across). See <a href="#mistakes">Mistakes and
     duplicates</a> above.
   </p>
 

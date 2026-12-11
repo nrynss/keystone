@@ -397,7 +397,7 @@ async fn tool_reference_snapshot_matches_the_server() {
          name/description pairs from list_all_tools (sorted) and keep the authored \
          inputs/example fields"
     );
-    assert_eq!(page.len(), 15, "the snapshot lists every tool");
+    assert_eq!(page.len(), 18, "the snapshot lists every tool");
 }
 
 #[tokio::test]
