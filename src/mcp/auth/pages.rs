@@ -34,8 +34,15 @@ const STYLE: &str = ":root{color-scheme:light;--ground:#f3efe7;--surface:#fffdf8
 font-family:var(--font-ui);font-size:16px;line-height:1.5;padding:1rem .75rem}\
 .panel{max-width:36rem;margin:1.5rem auto;background:var(--surface);border:1px solid var(--line);\
 border-radius:var(--radius-panel);padding:1.5rem}\
-.brand{display:flex;align-items:center;gap:.5rem;font-weight:650;color:var(--text);margin:0 0 1rem}\
+.brand{display:flex;align-items:center;gap:.5rem;font-weight:650;color:var(--text);text-decoration:none}\
 .brand svg{color:var(--accent);flex:none}\
+.top{position:relative;display:flex;align-items:center;gap:1rem;max-width:80rem;margin:0 auto;padding:.65rem 1rem;border-bottom:1px solid var(--line)}\
+.top-menu-toggle{display:none;margin-left:auto;cursor:pointer;font-weight:600;padding:.35rem .6rem}\
+.top nav{display:flex;gap:.8rem;align-items:center;margin-left:auto;flex-wrap:wrap}\
+.top nav a{color:var(--text);font-weight:550}\
+.top nav a[aria-current]{color:var(--accent);text-underline-offset:.25em}\
+.top .signin{padding:.4rem .8rem;border-radius:var(--radius-control);background:var(--accent);color:var(--on-accent);text-decoration:none}\
+@media (max-width:767px){body.has-nav-toggle .top-menu-toggle{display:block}body.has-nav-toggle .top nav{display:none}body.has-nav-toggle .top.nav-open nav{display:grid;position:absolute;right:.75rem;top:3.5rem;z-index:10;padding:.75rem 1rem;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-panel);min-width:12rem}}\
 h1{font-size:1.5rem;line-height:1.25;font-weight:650;margin:0 0 .75rem}\
 h2{font-size:1.05rem;line-height:1.3;font-weight:600;margin:1.25rem 0 .35rem}\
 p{margin:.6rem 0}a{color:var(--accent)}\
@@ -62,14 +69,19 @@ color:var(--on-accent)}\
 
 /// The brand mark and name, as in the dashboard header (`web/src/routes/+layout.svelte`): the
 /// arch path inline, decorative, so it adds no heading and loads nothing.
-const BRAND: &str = "<p class=\"brand\"><svg viewBox=\"0 0 24 24\" width=\"22\" height=\"22\" \
+const BRAND: &str = "<a class=\"brand\" href=\"/\"><svg viewBox=\"0 0 24 24\" width=\"22\" height=\"22\" \
 aria-hidden=\"true\" focusable=\"false\">\
 <path d=\"M3 21V12a9 9 0 0 1 18 0v9h-5v-8.5a4 4 0 0 0-8 0V21z\" fill=\"currentColor\"/></svg>\
-<span>Keystone</span></p>";
+<span>Keystone</span></a>";
 
 /// Fills the zone field with the browser's zone when the page asks for it (`data-auto`).
 const SCRIPT: &str = "var t=document.getElementById('tz');if(t&&t.dataset.auto==='1'){try{\
-var z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(z){t.value=z}}catch(e){}}";
+var z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(z){t.value=z}}catch(e){}}\
+var h=document.querySelector('.top'),b=document.querySelector('.top-menu-toggle'),n=h&&h.querySelector('nav');if(h&&b&&n){document.body.classList.add('has-nav-toggle');\
+function close(){h.classList.remove('nav-open');b.setAttribute('aria-expanded','false')}\
+b.addEventListener('click',function(){var o=b.getAttribute('aria-expanded')==='true';if(o)close();else{h.classList.add('nav-open');b.setAttribute('aria-expanded','true')}});\
+h.addEventListener('keydown',function(e){if(e.key==='Escape'&&b.getAttribute('aria-expanded')==='true'){close();b.focus()}});\
+n.querySelectorAll('a').forEach(function(a){a.addEventListener('click',close)})}";
 
 fn csp_hash(s: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(s.as_bytes())))
@@ -96,9 +108,18 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>{} - Keystone</title><style>{STYLE}</style></head><body>\
-         <main class=\"panel\">{BRAND}{body}</main>\
+         <header class=\"top\">{BRAND}<button class=\"top-menu-toggle\" type=\"button\" aria-expanded=\"false\" aria-controls=\"auth-nav\">Menu</button><nav id=\"auth-nav\" aria-label=\"Main\">\
+         <a href=\"/#how-it-works\">How it works</a><a href=\"/#connect\">Connect</a>\
+         <a href=\"/relate\">Built on Relate</a><a href=\"/help\">Help</a><a href=\"/privacy\">Privacy</a>\
+         <a href=\"https://github.com/nrynss/keystone\">GitHub</a>{sign_in}</nav></header>\
+         <main class=\"panel\">{body}</main>\
          <script>{SCRIPT}</script></body></html>",
-        esc(title)
+        esc(title),
+        sign_in = if title == "Sign in" {
+            "<span class=\"signin\" aria-current=\"page\">Sign in</span>"
+        } else {
+            "<a class=\"signin\" href=\"/auth/login\">Sign in</a>"
+        }
     );
     let csp = format!(
         "default-src 'none'; style-src {}; script-src {}; form-action {form_action}; \
@@ -822,6 +843,9 @@ mod tests {
             assert_eq!(body.matches("<h1").count(), 1, "{name}: {body}");
             assert!(body.contains("class=\"brand\""), "{name} brand: {body}");
             assert!(body.contains("Keystone"), "{name} brand name: {body}");
+            for link in ["/relate", "/help", "/privacy", "github.com/nrynss/keystone"] {
+                assert!(body.contains(link), "{name} header link {link}: {body}");
+            }
             let csp = header(&headers, "content-security-policy");
             assert!(csp.contains("default-src 'none'"), "{name}: {csp}");
             assert!(csp.contains("frame-ancestors 'none'"), "{name}: {csp}");

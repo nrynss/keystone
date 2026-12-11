@@ -36,6 +36,9 @@
   --st-slip-fill: #f2c0ba; --st-slip-line: #a73530;
   --st-due-fill: #dcebdf; --st-due-line: #2d6a45;
 
+  --page-width: 86rem;
+  --prose-width: 76ch;
+  --section-space: clamp(3rem, 6vw, 6rem);
   --radius-control: 6px;
   --radius-panel: 10px;
 
@@ -180,8 +183,8 @@ body {
   background: var(--ground);
   color: var(--text);
   font-family: var(--font-ui);
-  font-size: 15px;
-  line-height: 1.5;
+  font-size: 16px;
+  line-height: 1.6;
 }
 
 :focus-visible {
@@ -199,14 +202,25 @@ h3 {
   line-height: 1.25;
   margin: 0;
 }
+h1 { font-size: clamp(1.8rem, 1.3rem + 2vw, 2.5rem); font-weight: 650; margin-bottom: .75rem; }
+h2 { font-size: clamp(1.5rem, 1.1rem + 1.5vw, 2rem); font-weight: 650; margin-bottom: 1rem; }
+h3 { font-size: 1.1rem; font-weight: 600; margin: 1.5rem 0 .4rem; }
+.public-page > section { margin-top: 3rem; }
+@media (min-width: 768px) { .public-page > section { margin-top: 6rem; } }
 
 button {
   font: inherit;
   color: inherit;
 }
+button, .btn { border:1px solid var(--line); border-radius:var(--radius-control); padding:.55rem .9rem; background:var(--surface); color:var(--text); font-weight:600; }
+.btn { display:inline-block; padding:.65rem 1rem; text-decoration:none; font-weight:650; }
+.btn.primary, button.primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+.btn.secondary, button.secondary { background:var(--surface); color:var(--text); border-color:var(--line); }
+.btn.quiet, button.quiet { background:transparent; color:var(--accent); border-color:transparent; }
 
 .num {
   font-family: var(--font-numeric);
+  overflow-wrap: anywhere;
 }
 
 .visually-hidden {

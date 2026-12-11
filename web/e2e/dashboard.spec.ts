@@ -144,15 +144,17 @@ test("an unknown student shows a not-found message, not a crash", async ({ page 
 });
 
 test("the three-state theme paints before first paint and persists", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
   await page.goto(`${base}/students/ann`);
   const html = page.locator("html");
-  await page.getByRole("button", { name: "dark" }).click();
+  const toggle = page.getByRole("button", { name: /^Theme:/ });
+  await toggle.click();
   await expect(html).toHaveAttribute("data-theme", "dark");
   await page.reload();
   await expect(html).toHaveAttribute("data-theme", "dark");
-  await page.getByRole("button", { name: "light" }).click();
+  await toggle.click();
   await expect(html).toHaveAttribute("data-theme", "light");
-  await page.getByRole("button", { name: "system" }).click();
+  await toggle.click();
   await expect(html).not.toHaveAttribute("data-theme", /.+/);
 });
 
@@ -256,8 +258,8 @@ test("graph remains usable on a narrow screen in both themes", async ({ page }) 
   await graph.focus();
   await page.keyboard.press("ArrowRight");
   await expect.poll(() => graph.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
-  for (const theme of ["light", "dark"]) {
-    await page.getByRole("button", { name: theme, exact: true }).click();
+  for (const _ of [0, 1]) {
+    await page.getByRole("button", { name: /^Theme:/ }).click();
     // Status words moved off the nodes (#72): they live in the accessible name
     // (and hover title), which keeps the plain wording in both themes.
     await expect(page.getByTestId("graph-node-ratios")).toHaveAccessibleName(

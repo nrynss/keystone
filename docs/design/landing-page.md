@@ -354,3 +354,7 @@ The builder doesn't decide these; ask in the PR.
 - Whether to show vendor logos or text names on the client cards.
 - The YouTube demo link, once it exists (T6.3, #24).
 - The hackathon entry link, once it exists (T6.4, #25).
+
+The header's theme button cycles between system, light and dark. From system,
+the first click chooses the opposite of the current system appearance. Continue
+clicking until the button announces “system” to follow system changes again.

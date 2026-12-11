@@ -1,4 +1,7 @@
 <script lang="ts">
+  import MediaSlot from "#lib/MediaSlot.svelte";
+  import { CLIENTS, type ClientStatus } from "#lib/clients.ts";
+  const pillLabel: Record<ClientStatus, string> = { verified: "Verified", connected: "Connected", untested: "Untested", parked: "Not available yet", local: "Local" };
   import CopyButton from "#lib/CopyButton.svelte";
   import {
     ASSISTANT_CTA,
@@ -44,6 +47,107 @@
   {WHAT} The same words are in the <span class="num">help</span> tool in your chat, so you can ask
   either place.
 </p>
+
+<section id="session" aria-labelledby="session-h">
+  <h2 id="session-h">A study session, step by step</h2>
+  <ol class="steps">
+    <li>
+      <h3>1. Paste a chapter</h3>
+      <MediaSlot name="session-paste-01" caption="The chapter goes into the chat; the tool that records it is add_material." />
+      <p>You paste a page or two of notes and ask your assistant to use Keystone.</p>
+    </li>
+    <li>
+      <h3>2. Topics and their order appear</h3>
+      <MediaSlot name="session-topics-01" caption="Topics are added with what each one needs first (add_concepts)." />
+      <p>Fractions before ratios, ratios before percentages — the order the chapter itself states.</p>
+    </li>
+    <li>
+      <h3>3. Answer questions</h3>
+      <MediaSlot name="session-answer-01" caption="One question at a time (get_question, then submit_answer with your answer exactly as given)." />
+      <p>Your answer is recorded word for word, and Keystone grades it.</p>
+    </li>
+    <li>
+      <h3>4. A topic is held back, and the checklist says why</h3>
+      <MediaSlot name="session-gate-why-01" caption="Why Percentages is not ready yet (the why tool): the gate checklist — score, days and questions — says what is still needed, here correct answers on another day and Ratios mastered first." />
+      <p>
+        A topic counts as mastered only with a score of at least 8, correct answers to at least 2
+        different questions on at least 3 different days, spread over time. The checklist shows
+        what is left, in plain words.
+      </p>
+    </li>
+    <li>
+      <h3>5. A topic needs practice again</h3>
+      <MediaSlot
+        name="session-slip-01"
+        caption="From a guide with three weeks of history (the sample guide): Fractions needs practice again, so topics built on it are worth rechecking."
+      />
+      <p>
+        If your latest answer on a mastered topic, or one due for a quick check, is wrong, that topic
+        needs practice again. Topics built on it are worth rechecking, and a topic you have not
+        started that needs it first is Not ready yet.
+      </p>
+    </li>
+    <li>
+      <h3>6. What next matches the dashboard</h3>
+      <MediaSlot name="session-next-01" caption="The chat's suggestion (next_to_study) and the dashboard's Today list agree." />
+      <p>
+        Coming back tomorrow is part of the plan: {ASSISTANT_CTA}.
+      </p>
+    </li>
+  </ol>
+</section>
+
+
+<section id="client-guides" aria-labelledby="connect-h">
+  <h2 id="connect-h">Connect to your AI</h2>
+  <p class="prose">
+    Keystone connects to AI chats over MCP (Model Context Protocol, the standard AI apps use to
+    connect to tools). On the hosted server every client uses the same URL; you sign in{' '}{#if config.github && config.email}with GitHub or an emailed code{:else if config.github}with GitHub{:else if config.email}with an emailed code{:else}at the sign-in page{/if}, and the sign-in chooses your study record. There is no client id or secret
+    to copy: clients register themselves and send you to the sign-in page.
+  </p>
+  <CopyButton field text={HOSTED_URL} label="Hosted MCP URL" />
+  <p class="prose small">
+    Status words below are from the client trials (docs/clients.md, December 2026): <strong>Verified</strong>
+    means a full study session ran with no tool errors; <strong>Connected</strong> means the client signed
+    in and called tools but the full session has not been run yet; <strong>Untested</strong> means the setup
+    comes from the client's own docs only; <strong>Not available yet</strong> means the provider does not
+    currently offer it or the connection is parked (see the card's reason); <strong>Local</strong> means it
+    runs on your own machine.
+  </p>
+  <div class="cards">
+    {#each CLIENTS as card (card.id)}
+      <article class="card">
+        <h3>{card.name}</h3>
+        <p><span class="pill" data-status={card.status}>{pillLabel[card.status]}</span></p>
+        <p class="where">{card.where}</p>
+        <p class="note">{card.note}</p>
+        <MediaSlot name={card.media} compact />
+        <details>
+          <summary>Set up {card.name}</summary>
+          <ol class="card-steps">
+            {#each card.steps as step (step)}
+              <li>{step}</li>
+            {/each}
+          </ol>
+          {#if card.copyText.startsWith("http")}
+            <p><CopyButton text={card.copyText} label={card.copyLabel} /></p>
+          {:else}
+            <pre class="num snippet">{card.copyText}</pre>
+            <p><CopyButton text={card.copyText} label={card.copyLabel} /></p>
+          {/if}
+        </details>
+        <p class="check"><strong>Check it connected:</strong> {card.check.replaceAll("`", "")}</p>
+      </article>
+    {/each}
+  </div>
+  <p class="prose">
+    One thing to know: a second Keystone process for the same student cannot open the same
+    store. Use the dashboard that the running process printed at start-up; see <a href="/help#troubleshooting"
+      >troubleshooting on the help page</a
+    >.
+  </p>
+</section>
+
 
 <section id="start" aria-labelledby="start-h">
   <h2 id="start-h">Getting started</h2>
@@ -94,7 +198,7 @@
   </p>
   <CopyButton field text={HOSTED_URL} label="Hosted MCP URL" />
   <p>
-    Step-by-step setup for each client is on the <a href="/#connect">landing page</a> and in the
+    Step-by-step setup for each client is in the <a href="#client-guides">client guides above</a> and in the
     <a href="https://github.com/nrynss/keystone/blob/main/docs/clients.md">client setup guide</a>.
   </p>
 </section>
@@ -145,7 +249,7 @@
   <p>
     Interactive Codex asks for approval before write tools. For headless runs nobody can answer,
     so set <span class="num">default_tools_approval_mode = "approve"</span> for the Keystone server
-    (see the Codex card on the landing page), or leave it out and approve each write yourself.
+    (see the Codex card above), or leave it out and approve each write yourself.
   </p>
 
   <h3>opencode keeps Keystone running afterwards</h3>
@@ -170,7 +274,8 @@
     Every tool your assistant can call, as the server offers it. Inputs are summarised here; the
     server checks them and refuses anything else.
   </p>
-  <div class="table-wrap">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex: the labelled region is keyboard-scrollable -->
+  <div class="table-wrap" role="region" aria-label="Scrollable tool reference table" tabindex="0">
     <table class="tools">
       <thead>
         <tr><th scope="col">Tool</th><th scope="col">What it does</th><th scope="col">Inputs</th><th scope="col">You might say</th></tr>
@@ -178,7 +283,7 @@
       <tbody>
         {#each TOOLS as tool (tool.name)}
           <tr>
-            <td class="num">{tool.name}</td>
+            <td class="num"><span class="tool-name">{tool.name}</span><span class="tool-mode">{tool.annotations.readOnlyHint ? "Read-only" : "Writes"}</span></td>
             <td>{tool.description}</td>
             <td>{tool.inputs}</td>
             <td>“{tool.example}”</td>
@@ -272,39 +377,14 @@
 </section>
 
 <style>
-  h1 {
-    font-size: clamp(1.8rem, 1.3rem + 2vw, 2.5rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 0.75rem;
-  }
-  h2 {
-    font-size: clamp(1.5rem, 1.1rem + 1.5vw, 2rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 1rem;
-  }
-  h3 {
-    font-size: 1.1rem;
-    font-weight: 600;
-    margin: 1.5rem 0 0.4rem;
-  }
-  section {
-    margin-top: 3rem;
-  }
-  @media (min-width: 768px) {
-    section {
-      margin-top: 6rem;
-    }
-  }
   p,
   li {
     line-height: 1.6;
-    max-width: 42rem;
+    max-width: var(--prose-width);
   }
   .lede {
     font-size: 1.125rem;
-    max-width: 42rem;
+    max-width: var(--prose-width);
   }
   .small {
     font-size: 0.85rem;
@@ -319,7 +399,7 @@
     font-size: 0.82rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    max-width: 42rem;
+    max-width: none;
   }
   .table-wrap {
     overflow-x: auto;
@@ -327,6 +407,7 @@
   .tools {
     border-collapse: collapse;
     width: 100%;
+    min-width: 56rem;
     font-size: 0.9rem;
   }
   .tools th,
@@ -337,7 +418,19 @@
     vertical-align: top;
     overflow-wrap: anywhere;
   }
+  .tools th { white-space: nowrap; }
+  .tools td:first-child { white-space: nowrap; overflow-wrap: normal; }
+  .tool-mode { display:block; font:600 .7rem var(--font-ui); color:var(--dim); }
+  .tools td:nth-child(2) { min-width: 20rem; }
+  .tools td:nth-child(3) { min-width: 15rem; }
+  .tools td:nth-child(4) { min-width: 18rem; }
   .tools th {
     background: var(--raised);
   }
+  .cards, .steps { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:1rem; padding:0; list-style:none; }
+  .card, .steps li { background:var(--surface); border:1px solid var(--line); border-radius:var(--radius-panel); padding:1rem; min-width:0; }
+  .card h3, .steps h3 { margin-top:0; }
+  .card p, .steps p { max-width:none; }
+  .pill { color:var(--accent); font-weight:700; }
+  .table-wrap { max-width:100%; }
 </style>
