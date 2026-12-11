@@ -521,7 +521,7 @@ test("a signed-in student confirms account deletion from their dashboard", async
   expect(sent.filter((s) => s.path === "/auth/account/delete")).toEqual([
     { path: "/auth/account/delete", origin: base, site: "same-origin", status: 200 }
   ]);
-  const me = await page.request.get(`${base}/auth/me`);
-  expect(me.status()).toBe(401);
+  const meStatus = await page.evaluate(async () => (await fetch("/auth/me")).status);
+  expect(meStatus).toBe(401);
   await page.context().close();
 });

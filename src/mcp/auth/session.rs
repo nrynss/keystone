@@ -407,6 +407,41 @@ impl SignIn for Auth {
         self.check_account_request(account)
     }
 
+    fn account_admission<'a>(
+        &'a self,
+        account: &'a str,
+        headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = Option<std::fs::File>> + Send + 'a>> {
+        Box::pin(async move {
+            let value = cookie(headers, SESSION_COOKIE)?;
+            if value.is_empty() || value.len() > 128 {
+                return None;
+            }
+            let manager = self.deletion_manager.get()?.clone();
+            let store = self.store.clone();
+            let account = account.to_string();
+            let expected_account = account.clone();
+            let admitted_account = account.clone();
+            let now = self.now();
+            let found = tokio::task::spawn_blocking(move || {
+                let lease = manager.account_admission_lease(&admitted_account).ok()?;
+                if manager.deletion_pending(&admitted_account).ok()? {
+                    return None;
+                }
+                let (owner, login, _) = store.session(&value, now).ok()??;
+                (owner == expected_account).then_some((lease, login))
+            })
+            .await
+            .ok()??;
+            let (lease, login) = found;
+            if self.account_allowed(&account, login.as_deref()) {
+                Some(lease)
+            } else {
+                None
+            }
+        })
+    }
+
     fn streams_per_account(&self) -> usize {
         self.limits.streams_per_account
     }
