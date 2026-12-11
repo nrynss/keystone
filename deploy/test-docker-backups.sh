@@ -20,6 +20,8 @@ if [[ $1 == run && ${2:-} == --rm ]]; then
   if [[ $SUPPORT == yes ]]; then echo 'serve [--backup-dir DIR] [--backup-every 1d] [--backup-keep 14]'; else echo 'serve [--http]'; fi
   exit 1
 fi
+if [[ $1 == stop ]]; then touch "$STOP_STATE"; exit; fi
+if [[ $1 == rm ]]; then touch "$REMOVE_STATE"; exit; fi
 if [[ $1 == run ]]; then printf '%s\n' "$@" > "$DOCKER_CALLS"; touch "$RUN_STATE"; exit; fi
 if [[ $1 == container && $2 == inspect ]]; then
   [[ -f $RUN_STATE ]] || exit 1
@@ -48,7 +50,7 @@ assert_absent() {
   fi
 }
 export PATH="$tmp/bin:$PATH" ENV_FILE="$tmp/env" DATA_DIR="$tmp/data" SECRETS_DIR="$tmp/secrets"
-export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state"
+export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state" STOP_STATE="$tmp/stopped" REMOVE_STATE="$tmp/removed"
 export SUPPORT=yes
 "$repo/deploy/docker-run.sh" > /dev/null
 assert_absent '--backup-dir' "$DOCKER_CALLS"
@@ -62,5 +64,15 @@ export SUPPORT=no
 rm -f "$RUN_STATE"
 "$repo/deploy/docker-run.sh" > /dev/null
 assert_absent '--backup-dir' "$DOCKER_CALLS"
+mkdir -p "$DATA_DIR/.deletions"
+touch "$DATA_DIR/.deletions/gh-42" "$RUN_STATE"
+rm -f "$STOP_STATE"
+if "$repo/deploy/docker-run.sh" >"$tmp/rollback.log" 2>&1; then
+  echo 'unsupported image started with a pending account deletion' >&2
+  exit 1
+fi
+grep -q 'contains a pending deletion' "$tmp/rollback.log"
+[[ ! -e $STOP_STATE ]] || { echo 'active container was stopped before pending deletion guard' >&2; exit 1; }
+rm "$DATA_DIR/.deletions/gh-42"
 printf 'BACKUP_ENABLED=1\nBACKUP_ENABLED=0\n' > "$BACKUP_CONFIG"
 if "$repo/deploy/docker-run.sh" > /dev/null 2>&1; then echo 'duplicate opt-in was accepted' >&2; exit 1; fi

@@ -313,6 +313,11 @@ gh workflow run deploy.yml -f digest=<older digest>
 migrated down, so an image older than a schema change may refuse the stores. Read the logs if
 the rollback's health check fails.
 
+Do not roll back to a pre-#32 image while `/srv/keystone/data/.deletions` contains a valid
+account marker. Those images ignore pending deletion markers. Keep a deletion-aware image
+running until recovery finishes and clears the marker; `docker-run.sh` checks this before
+stopping the active container when the selected image lacks deletion support.
+
 ### Back up `/srv/keystone/data`
 
 The directory holds one Relate store per student (`*.rl`) and the auth store

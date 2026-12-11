@@ -87,6 +87,17 @@ if [[ -e "${BACKUP_CONFIG}" || -L "${BACKUP_CONFIG}" ]]; then
       chown 65532:65532 "${BACKUP_DIR}"
       chmod 0700 "${BACKUP_DIR}"
     else
+      deletions_dir="${DATA_DIR}/.deletions"
+      if [[ -d "${deletions_dir}" && ! -L "${deletions_dir}" ]]; then
+        for marker in "${deletions_dir}"/*; do
+          [[ -e "${marker}" || -L "${marker}" ]] || continue
+          student="${marker##*/}"
+          if [[ "${student}" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ && -f "${marker}" && ! -L "${marker}" ]]; then
+            echo "error: image lacks account-deletion support and ${deletions_dir} contains a pending deletion; deploy a deletion-aware image and let recovery finish before rollback" >&2
+            exit 1
+          fi
+        done
+      fi
       echo "note: image lacks backup flags; starting it without snapshots" >&2
     fi
   fi

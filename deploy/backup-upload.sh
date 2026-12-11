@@ -11,9 +11,17 @@ BACKUP_DIR=${BACKUP_DIR:-/srv/keystone/backups}
 [[ -d $BACKUP_DIR ]] || { echo "backup directory does not exist: $BACKUP_DIR" >&2; exit 1; }
 # This is the same stable advisory lock Rust holds exclusively for staging cleanup, snapshot
 # publication and pruning. Keep a shared lease only while tar reads local files, then upload the
-# private encrypted spool without blocking retention.
-[[ ! -L $BACKUP_DIR/.snapshot.lock ]] || { echo 'snapshot lock must not be a symlink' >&2; exit 1; }
-exec {snapshot_lock_fd}>>"$BACKUP_DIR/.snapshot.lock"
+# private encrypted spool without blocking retention. The systemd uploader has ProtectSystem=strict,
+# so it opens the Rust-created lock read-only and never creates or modifies it.
+snapshot_lock="$BACKUP_DIR/.snapshot.lock"
+if [[ ! -f $snapshot_lock || -L $snapshot_lock || ! -r $snapshot_lock ]]; then
+  echo "no complete snapshots found: expected a readable regular $snapshot_lock; start Keystone with backups enabled to initialize it" >&2
+  exit 1
+fi
+if ! exec {snapshot_lock_fd}<"$snapshot_lock"; then
+  echo "cannot open snapshot lock read-only: $snapshot_lock" >&2
+  exit 1
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Keep the secret out of curl's argument list; the directory and config are private.
@@ -62,4 +70,4 @@ for snapshot in "$BACKUP_DIR"/*; do
   fi
   rm -f "$work/snapshot.tar.age"
 done
-[[ $found == 1 ]] || { echo 'no complete snapshots found' >&2; exit 1; }
+[[ $found == 1 ]] || { echo 'no eligible complete snapshots found inside the 24-hour upload window' >&2; exit 1; }

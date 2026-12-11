@@ -13,6 +13,8 @@ printf '{}' > "$tmp/backups/$eligible/manifest.json"
 printf '{}' > "$tmp/backups/$stale/manifest.json"
 printf 'student data' > "$tmp/backups/$name/student.rl"
 printf 'incomplete' > "$tmp/backups/$incomplete/student.rl"
+printf 'precreated by Keystone\n' > "$tmp/backups/.snapshot.lock"
+chmod 400 "$tmp/backups/.snapshot.lock"
 cat > "$tmp/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -45,12 +47,22 @@ export AGE_LOCK_FREE="$tmp/age-lock-free" UPLOAD_LOCK_FREE="$tmp/upload-lock-fre
 export BACKUP_ENABLED=0
 if "$repo/deploy/backup-upload.sh"; then echo 'disabled upload was accepted' >&2; exit 1; fi
 export BACKUP_ENABLED=1
+mv "$tmp/backups/.snapshot.lock" "$tmp/lock.saved"
+if "$repo/deploy/backup-upload.sh" >"$tmp/missing-lock.log" 2>&1; then
+  echo 'upload accepted a missing snapshot lock' >&2
+  exit 1
+fi
+grep -q 'no complete snapshots found: expected a readable regular' "$tmp/missing-lock.log"
+mv "$tmp/lock.saved" "$tmp/backups/.snapshot.lock"
+[[ $(stat -c '%a' "$tmp/backups/.snapshot.lock") == 400 ]]
 "$repo/deploy/backup-upload.sh"
 [[ $(wc -l < "$CALLS") == 2 ]]
 tar -tf "$UPLOAD" | grep -q "$name/student.rl"
 ! grep -q "$stale" "$CALLS"
 [[ ! -e $AGE_LOCK_FREE ]]
 [[ -e $UPLOAD_LOCK_FREE ]]
+[[ $(cat "$tmp/backups/.snapshot.lock") == 'precreated by Keystone' ]]
+[[ $(stat -c '%a' "$tmp/backups/.snapshot.lock") == 400 ]]
 export PUT_STATUS=412
 "$repo/deploy/backup-upload.sh"
 [[ $(wc -l < "$CALLS") == 4 ]]
