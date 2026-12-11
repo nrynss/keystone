@@ -3687,7 +3687,7 @@ async fn rmcp_client_signs_in_by_email_and_lands_in_its_own_store() {
     let id = em("Ann@School.EDU");
     assert_eq!(id, em("Ann@school.edu"), "the domain part is lower-cased");
     assert!(
-        html.contains("Allow rmcp test client"),
+        html.contains("Allow <!--email_off-->rmcp test client<!--/email_off-->"),
         "the consent page: {html}"
     );
     assert!(

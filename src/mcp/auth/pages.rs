@@ -172,7 +172,7 @@ pub fn error(status: StatusCode, message: &str) -> Response {
         "Sign-in problem",
         &format!(
             "<h1>Keystone could not sign you in</h1><p>{}</p>",
-            esc(message)
+            email_off(&esc(message))
         ),
         "'none'",
     )
@@ -224,7 +224,7 @@ pub fn choose(
         .map(|p| {
             format!(
                 "<p class=\"err\" id=\"email-error\" role=\"alert\">{}</p>",
-                esc(p)
+                email_off(&esc(p))
             )
         })
         .unwrap_or_default();
@@ -270,7 +270,7 @@ pub fn code_entry(
         .map(|p| {
             format!(
                 "<p class=\"err\" id=\"code-error\" role=\"alert\">{}</p>",
-                esc(p)
+                email_off(&esc(p))
             )
         })
         .unwrap_or_default();
@@ -398,7 +398,7 @@ pub fn consent(
             format!(
                 "<p><strong>{name}</strong> (identified by <span class=\"host\">{id}</span>) \
                  is asking to use your study record.</p>",
-                name = esc(&req.client.name),
+                name = email_off(&esc(&req.client.name)),
                 id = esc(&req.client.id),
             ),
             String::new(),
@@ -407,7 +407,7 @@ pub fn consent(
         (
             format!(
                 "<p><strong>{name}</strong> is asking to use your study record.</p>",
-                name = esc(&req.client.name),
+                name = email_off(&esc(&req.client.name)),
             ),
             "<p class=\"warn\">This is an unverified, self-declared name: any app can register \
              under any name, so check where you are sent back to.</p>"
@@ -423,7 +423,7 @@ pub fn consent(
         .map(|p| {
             format!(
                 "<p class=\"err\" id=\"tz-error\" role=\"alert\">{}</p>",
-                esc(p)
+                email_off(&esc(p))
             )
         })
         .unwrap_or_default();
@@ -447,7 +447,7 @@ pub fn consent(
          value=\"allow\">Allow</button><button type=\"submit\" name=\"decision\" \
          value=\"deny\">Deny</button></div>\
          </form>",
-        name = esc(&req.client.name),
+        name = email_off(&esc(&req.client.name)),
         host = esc(&shown_origin),
         via = match user {
             Identity::Github(_) => "GitHub",
@@ -1241,6 +1241,71 @@ mod tests {
         assert!(
             !without_email_off(&body).contains(address),
             "code_entry resend field unwrapped: {body}"
+        );
+        // Problem and message texts are wrapped whole: a caller-supplied sentence may
+        // carry an example address (as `normalize`'s refusal does) or a typed value
+        // (the consent time-zone refusal echoes what was typed).
+        let example = "ann@school.edu";
+        let problem = "enter an email address such as ann@school.edu";
+        let problem_wrapped = format!("<!--email_off-->{problem}<!--/email_off-->");
+        let (_, body) = rendered(choose(&s, "tok", false, None, Some(problem), address)).await;
+        assert_eq!(
+            body.matches(&problem_wrapped).count(),
+            1,
+            "choose problem: {body}"
+        );
+        assert!(
+            !without_email_off(&body).contains(example),
+            "choose problem unwrapped: {body}"
+        );
+        let (_, body) = rendered(error(StatusCode::BAD_REQUEST, problem)).await;
+        assert!(body.contains(&problem_wrapped), "error message: {body}");
+        assert!(
+            !without_email_off(&body).contains(example),
+            "error message unwrapped: {body}"
+        );
+        let (_, body) = rendered(code_entry(&s, "tok", address, 10, Some(problem))).await;
+        assert!(
+            body.contains(&problem_wrapped),
+            "code_entry problem: {body}"
+        );
+        assert!(
+            !without_email_off(&body).contains(example),
+            "code_entry problem unwrapped: {body}"
+        );
+        let (_, body) = rendered(consent(
+            &s,
+            &request("Test client", "dcr", "c1", "https://client.example/cb"),
+            &github(1, "ann"),
+            "tok",
+            "UTC",
+            Some(problem),
+        ))
+        .await;
+        assert!(body.contains(&problem_wrapped), "consent problem: {body}");
+        assert!(
+            !without_email_off(&body).contains(example),
+            "consent problem unwrapped: {body}"
+        );
+        // A client name may itself be address-shaped (`check_client_name` allows `@`):
+        // both display sites (the heading and who-is-asking) are wrapped.
+        let (_, body) = rendered(consent(
+            &s,
+            &request(address, "dcr", "c1", "https://client.example/cb"),
+            &github(1, "ann"),
+            "tok",
+            "UTC",
+            None,
+        ))
+        .await;
+        assert_eq!(
+            body.matches(&wrapped).count(),
+            2,
+            "consent client name: {body}"
+        );
+        assert!(
+            !without_email_off(&body).contains(address),
+            "consent client name unwrapped: {body}"
         );
         // Hostile markup in the confirmation name stays escaped inside the opt-out span.
         let (_, body) = rendered(delete_account(&s, "<b>ann@example.com</b>", "tok")).await;
