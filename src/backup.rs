@@ -175,6 +175,9 @@ fn snapshot_into(
 ) -> Result<PathBuf> {
     let mut files = Vec::new();
     for student in manager.students()? {
+        // The lifecycle lease spans the marker checks and file copy. Deletion may publish its
+        // marker without the lease, but cannot unlink or clear it until this copy is finished.
+        let _lifecycle = manager.lifecycle_read_lease(&student)?;
         if manager.deletion_pending(&student)? {
             return Err("student deletion pending during snapshot".into());
         }
