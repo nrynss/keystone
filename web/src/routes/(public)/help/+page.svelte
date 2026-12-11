@@ -283,7 +283,7 @@
       <tbody>
         {#each TOOLS as tool (tool.name)}
           <tr>
-            <td class="num">{tool.name}<span class="tool-mode">{tool.annotations.readOnlyHint ? "Read-only" : "Writes"}</span></td>
+            <td class="num"><span class="tool-name">{tool.name}</span><span class="tool-mode">{tool.annotations.readOnlyHint ? "Read-only" : "Writes"}</span></td>
             <td>{tool.description}</td>
             <td>{tool.inputs}</td>
             <td>“{tool.example}”</td>

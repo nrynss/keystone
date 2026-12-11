@@ -222,7 +222,8 @@ test("the tool reference on /help lists every tool, and the landing page expands
   }
   await expect(page.locator("#tools td:first-child .tool-mode")).toHaveCount(await page.locator("#tools tbody tr").count());
   for (const [name, mode] of [["at_risk", "Read-only"], ["add_concepts", "Writes"], ["due_for_review", "Writes"]]) {
-    await expect(page.locator("#tools tbody tr").filter({ hasText: name }).locator(".tool-mode")).toHaveText(mode);
+    const toolName = page.locator("#tools td:first-child .tool-name").getByText(name, { exact: true });
+    await expect(toolName.locator("xpath=ancestor::tr").locator(".tool-mode")).toHaveText(mode);
   }
   await expectUniqueLandmarks(page);
   await page.context().close();
