@@ -340,7 +340,8 @@ impl Cimd {
         }
         if !doc.accepts_public_client() {
             return Err(
-                "only public clients (token_endpoint_auth_method none) are supported".into(),
+                "only public clients (token_endpoint_auth_method(s) including none) are supported"
+                    .into(),
             );
         }
         let redirect_uris = super::oauth::check_redirect_uris(&doc.redirect_uris)?;
