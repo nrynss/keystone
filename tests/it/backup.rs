@@ -300,6 +300,7 @@ fn bash_flock_shared_lease_blocks_rust_snapshot_root_lock() {
     let lock = root.join(".snapshot.lock");
     std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&lock)
         .unwrap();
