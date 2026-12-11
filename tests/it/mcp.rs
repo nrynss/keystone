@@ -267,7 +267,10 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
             "next_to_study",
             "progress",
             "recall",
+            "remove_concept",
+            "restore_concept",
             "submit_answer",
+            "unlink_concepts",
             "why",
         ]
     );
@@ -479,7 +482,7 @@ async fn help_returns_the_guide_by_topic_and_opens_no_store() {
         ("mastery", "never count toward mastery"),
         ("mastery", "topic you have not started that needs it first"),
         ("dashboard", "web page in your browser"),
-        ("mistakes", "cannot delete a topic yet"),
+        ("mistakes", "you can retire it"),
         ("mistakes", "merge it into the right one"),
     ] {
         assert!(
@@ -1187,6 +1190,8 @@ async fn no_tool_output_shows_a_key_before_its_question_is_answered() {
                             "answer_with",
                             "choices",
                             "concept_id",
+                            "concept_retired",
+                            "concept_retired_at",
                             "dashboard_url",
                             "kind",
                             "links",
@@ -1993,6 +1998,12 @@ async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
             "link_concepts",
             json!({"source": "fractions", "target": "percentages"}),
         ),
+        (
+            "unlink_concepts",
+            json!({"source": "percentages", "target": "ratios"}),
+        ),
+        ("remove_concept", json!({"concept_id": "percentages"})),
+        ("restore_concept", json!({"concept_id": "percentages"})),
     ] {
         let r = call_raw(&fx.client, name, args).await;
         let v = expect(&r);
@@ -2036,7 +2047,10 @@ async fn every_tool_result_carries_the_dashboard_url_and_a_text_line() {
             "next_to_study",
             "progress",
             "recall",
+            "remove_concept",
+            "restore_concept",
             "submit_answer",
+            "unlink_concepts",
             "why",
         ]
     );
@@ -3092,4 +3106,233 @@ async fn a_store_held_elsewhere_is_store_in_use() {
     // Once the holder lets go, the same tools open it.
     fx.manager.shutdown().unwrap();
     ok(&elsewhere, "progress", json!({})).await;
+}
+
+// Retiring, restoring and unlinking (issue #53) ----------------------------------------------
+
+#[tokio::test]
+async fn retiring_a_topic_unblocks_dependents_and_restore_brings_it_back() {
+    let fx = fixture().await;
+    seed(&fx).await;
+    seed_questions(&fx).await;
+    // One correct answer on fractions, so it has evidence and a rung to keep.
+    ok(
+        &fx,
+        "submit_answer",
+        json!({"question_id": "q-mcq", "answer": "b"}),
+    )
+    .await;
+
+    let why_ratios = |v: &Json| {
+        v["blocking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let v = ok(&fx, "why", json!({"concept_id": "ratios"})).await;
+    assert_eq!(why_ratios(&v), ["fractions"]);
+
+    // Dry run: the full impact, and nothing changes.
+    let dry = ok(
+        &fx,
+        "remove_concept",
+        json!({"concept_id": "fractions", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(
+        dry["retired"], false,
+        "a dry run on a live topic reports its current state"
+    );
+    assert_eq!(dry["retired_at"], Json::Null);
+    assert_eq!(dry["dependents"], json!(["ratios", "percentages"]));
+    assert_eq!(dry["dependents_count"], 2);
+    assert_eq!(dry["questions_count"], 2);
+    assert_eq!(dry["answers_count"], 1);
+    assert!(dry["warning"].as_str().unwrap().contains("ratios"));
+    let v = ok(&fx, "why", json!({"concept_id": "ratios"})).await;
+    assert_eq!(why_ratios(&v), ["fractions"], "a dry run wrote nothing");
+
+    // Real run: same impact, and fractions stops holding ratios back.
+    let done = ok(&fx, "remove_concept", json!({"concept_id": "fractions"})).await;
+    assert_eq!(done["retired"], true);
+    assert_eq!(done["dry_run"], false);
+    assert_eq!(done["already_retired"], false);
+    assert_eq!(done["retired_at"], DAY1);
+    assert_eq!(done["dependents"], dry["dependents"]);
+    assert_eq!(done["questions_count"], dry["questions_count"]);
+    assert_eq!(done["answers_count"], dry["answers_count"]);
+
+    let v = ok(&fx, "why", json!({"concept_id": "ratios"})).await;
+    assert_eq!(why_ratios(&v), Vec::<String>::new());
+    assert_eq!(v["retired"], false);
+    let v = ok(&fx, "why", json!({"concept_id": "fractions"})).await;
+    assert_eq!(v["retired"], true);
+    assert_eq!(v["retired_at"], DAY1);
+    assert_eq!(v["status"], "seen", "stored status and history kept");
+    assert_eq!(v["evidence_count"], 1);
+    assert_eq!(v["blocking"].as_array().unwrap().len(), 0);
+
+    let v = ok(&fx, "next_to_study", json!({})).await;
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["concept_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"ratios") && !ids.contains(&"fractions"),
+        "{ids:?}"
+    );
+
+    let v = ok(&fx, "progress", json!({})).await;
+    assert_eq!(v["concepts"]["total"], 2);
+    assert_eq!(v["concepts"]["retired"], 1);
+    assert_eq!(v["concepts"]["by_status"]["seen"], 0);
+    assert_eq!(v["questions"], 2, "fractions' questions leave the count");
+    assert_eq!(v["answers"]["total"], 0, "and so does its answer");
+
+    let v = ok(&fx, "recall", json!({"text": "parts of a whole"})).await;
+    assert!(
+        !v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["concept_id"] == "fractions"),
+        "recall excludes the retired topic: {v}"
+    );
+
+    // Its questions can still be read by id, but nothing new attaches to the retired topic.
+    let v = ok(&fx, "get_question", json!({"question_id": "q-mcq"})).await;
+    assert_eq!(v["concept_retired"], true);
+    let (code, _) = refused(
+        &fx,
+        "submit_answer",
+        json!({"question_id": "q-num", "answer": "1"}),
+    )
+    .await;
+    assert_eq!(code, "concept_retired");
+    let (code, _) = refused(
+        &fx,
+        "add_questions",
+        json!({"questions": [{"kind": "numeric", "id": "q-new", "concept_id": "fractions", "prompt": "?", "value": 1.0}]}),
+    )
+    .await;
+    assert_eq!(code, "concept_retired");
+    let (code, _) = refused(
+        &fx,
+        "link_concepts",
+        json!({"source": "fractions", "target": "percentages"}),
+    )
+    .await;
+    assert_eq!(code, "concept_retired");
+    let (code, _) = refused(
+        &fx,
+        "merge_concepts",
+        json!({"source": "fractions", "target": "ratios"}),
+    )
+    .await;
+    assert_eq!(code, "concept_retired");
+
+    // Retiring again is an idempotent no-op; unknown ids are refused by both tools.
+    let again = ok(&fx, "remove_concept", json!({"concept_id": "fractions"})).await;
+    assert_eq!(again["already_retired"], true);
+    assert_eq!(again["retired_at"], DAY1);
+    let dry_retired = ok(
+        &fx,
+        "remove_concept",
+        json!({"concept_id": "fractions", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(
+        dry_retired["retired"], true,
+        "a dry run on a retired topic says so"
+    );
+    assert_eq!(dry_retired["already_retired"], true);
+    assert_eq!(dry_retired["retired_at"], DAY1);
+    for (name, args) in [
+        ("remove_concept", json!({"concept_id": "nope"})),
+        ("restore_concept", json!({"concept_id": "nope"})),
+    ] {
+        let (code, _) = refused(&fx, name, args).await;
+        assert_eq!(code, "unknown_concept", "{name}");
+    }
+
+    // Restore brings it and its blocking straight back; answers work again.
+    let v = ok(&fx, "restore_concept", json!({"concept_id": "fractions"})).await;
+    assert_eq!(v["restored"], true);
+    assert_eq!(v["dependents"], json!(["ratios", "percentages"]));
+    let v = ok(&fx, "restore_concept", json!({"concept_id": "fractions"})).await;
+    assert_eq!(v["restored"], false, "restoring a live topic is a no-op");
+    let v = ok(&fx, "why", json!({"concept_id": "ratios"})).await;
+    assert_eq!(why_ratios(&v), ["fractions"]);
+    ok(
+        &fx,
+        "submit_answer",
+        json!({"question_id": "q-num", "answer": SECRET_NUM.to_string()}),
+    )
+    .await;
+
+    // Re-adding a retired id restores it, keeping the stored name.
+    ok(&fx, "remove_concept", json!({"concept_id": "ratios"})).await;
+    let v = ok(
+        &fx,
+        "add_concepts",
+        json!({"concepts": [{"id": "ratios", "name": "Ratios Renamed"}]}),
+    )
+    .await;
+    assert_eq!(v["restored_concepts"][0]["id"], "ratios");
+    assert_eq!(v["new_concepts"].as_array().unwrap().len(), 0);
+    assert_eq!(v["existing_concepts"].as_array().unwrap().len(), 0);
+    let v = ok(&fx, "why", json!({"concept_id": "ratios"})).await;
+    assert_eq!(v["name"], "Ratios");
+    assert_eq!(v["retired"], false);
+
+    // Unlink removes one prerequisite link; a repeat is a harmless no-op, RELATED_TO stays.
+    ok(
+        &fx,
+        "link_concepts",
+        json!({"source": "fractions", "target": "percentages"}),
+    )
+    .await;
+    let v = ok(
+        &fx,
+        "unlink_concepts",
+        json!({"source": "percentages", "target": "ratios"}),
+    )
+    .await;
+    assert_eq!(v["removed"], true);
+    let v = ok(
+        &fx,
+        "unlink_concepts",
+        json!({"source": "percentages", "target": "ratios"}),
+    )
+    .await;
+    assert_eq!(v["removed"], false);
+    let v = ok(&fx, "why", json!({"concept_id": "percentages"})).await;
+    assert_eq!(v["direct_prerequisites"].as_array().unwrap().len(), 0);
+    let related = fx
+        .manager
+        .with_connection("ann", |conn| {
+            let r = conn.query("MATCH ()-[:RELATED_TO]->() RETURN count(*)")?;
+            Ok(matches!(&r.rows[0][0], keystone::relate::Value::Int(1)))
+        })
+        .unwrap();
+    assert!(related, "the related link is untouched by unlink");
+    let (code, _) = refused(
+        &fx,
+        "unlink_concepts",
+        json!({"source": "percentages", "target": "nope"}),
+    )
+    .await;
+    assert_eq!(code, "unknown_concept");
+    let (code, _) = refused(
+        &fx,
+        "unlink_concepts",
+        json!({"source": "ratios", "target": "ratios"}),
+    )
+    .await;
+    assert_eq!(code, "self_requires");
 }

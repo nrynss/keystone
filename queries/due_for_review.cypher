@@ -4,6 +4,7 @@
 // Ordered by overdue elapsed time descending, then c.id ascending on ties.
 MATCH (c:Concept)
 WHERE $now IS NOT NULL
+  AND c.retired_at IS NULL
   AND c.status = 'mastered'
   AND c.review_interval_days IS NOT NULL
   AND c.review_interval_days >= 1

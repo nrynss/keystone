@@ -4,5 +4,6 @@
 // pattern. Used to recompute Concept.dependents and to list what rests on a concept.
 UNWIND $frontier AS fid
 MATCH (c:Concept {id: fid})<-[:REQUIRES]-(d:Concept)
+WHERE c.retired_at IS NULL AND d.retired_at IS NULL
 RETURN d.id AS id, d.name AS name, d.status AS status, c.id AS via
 ORDER BY id, via

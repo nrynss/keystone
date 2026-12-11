@@ -38,7 +38,7 @@
 //! only the concepts an edge can affect, and why not the layer walk: see `docs/graph-model.md`,
 //! "Dependents". `audit_dependents` checks the stored counts from scratch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use relate::{Connection, QueryResult, Value};
@@ -88,6 +88,9 @@ pub struct Added {
     pub new_concepts: Vec<String>,
     /// Concepts that already existed; they keep their stored fields.
     pub existing_concepts: Vec<String>,
+    /// Retired concepts this call restored (their `retired_at` was cleared); they keep their
+    /// stored name, description, status and history.
+    pub restored_concepts: Vec<String>,
     /// `REQUIRES` edges created by this call, as `(from, to)`.
     pub new_edges: Vec<(String, String)>,
     /// `REQUIRES` edges that already existed (kept as they are). Edges stored earlier but not
@@ -214,6 +217,10 @@ pub fn add_concepts(
             )?;
             if flag(&r, "created")? {
                 added.new_concepts.push(c.id.clone());
+            } else if ts_at(&r, "retired_at")?.is_some() {
+                // Re-adding a retired id restores it (retire is reversible, not a clash).
+                queries::RESTORE_CONCEPT.run_applied(conn, params([("id", s(&c.id))]))?;
+                added.restored_concepts.push(c.id.clone());
             } else {
                 added.existing_concepts.push(c.id.clone());
             }
@@ -251,7 +258,13 @@ pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Resu
         if source == target {
             return Err(Error::SelfRequires(source.into()));
         }
-        let edges = queries::LIST_REQUIRES.run(conn, Default::default())?;
+        check_not_retired(conn, [source, target])?;
+        // All stored REQUIRES edges, including ones touching a retired third concept: those are
+        // dropped below rather than moved (a retired endpoint cannot gain a new edge). The
+        // RELATED_TO moves (merge_related_out/in) do the same: the source's related edge to a
+        // retired concept is deleted without recreating it on the target.
+        let retired = retired_ids(conn)?;
+        let edges = queries::LIST_REQUIRES_ALL.run(conn, Default::default())?;
         let mut moved = Vec::new();
         for row in &edges.rows {
             let (a, b) = (id_of(&row[0])?, id_of(&row[1])?);
@@ -273,7 +286,7 @@ pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Resu
             queries::DELETE_REQUIRES.run_applied(conn, params([("from", s(a)), ("to", s(b))]))?;
         }
         for (_, _, a, b) in &moved {
-            if a != b {
+            if a != b && !retired.contains(a) && !retired.contains(b) {
                 create_requires(conn, a, b)?;
             }
         }
@@ -304,6 +317,7 @@ pub fn link_concepts(conn: &mut Connection, from: &str, to: &str) -> Result<bool
     if from == to {
         return Err(Error::SelfRequires(from.into()));
     }
+    check_not_retired(conn, [from, to])?;
     let (from, to) = if from < to { (from, to) } else { (to, from) };
     flag(
         &queries::LINK_RELATED.run_applied(conn, params([("from", s(from)), ("to", s(to))]))?,
@@ -334,6 +348,248 @@ pub fn remove_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bo
     .0)
 }
 
+/// What retiring a concept would change (or, after [`retire_concept`], changed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetireImpact {
+    pub concept_id: String,
+    pub name: String,
+    /// The stored status name (retiring does not change it).
+    pub status: String,
+    /// Whether the concept was already retired before this call (an idempotent no-op).
+    pub already_retired: bool,
+    /// When it was (or, for a dry run on a live concept, would be) retired; `None` on a dry run
+    /// of a concept that is not retired yet.
+    pub retired_at: Option<String>,
+    /// Transitive dependents in the effective graph: the non-retired concepts that require this
+    /// one and stop being held back by it. Empty when already retired (its edges already do not
+    /// count).
+    pub dependents: Vec<String>,
+    /// Questions testing the concept (kept in the store either way).
+    pub questions: i64,
+    /// Answers to those questions (kept in the store either way).
+    pub answers: i64,
+    /// A warning when other concepts rest on this one, in the load-bearing style of
+    /// [`crate::study::load_bearing_warnings`]: `Some` exactly when `dependents` is non-empty.
+    pub warning: Option<String>,
+    /// Concepts whose stored `dependents` changed (0 for a dry run).
+    pub dependents_changed: usize,
+}
+
+/// What restoring a retired concept did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreImpact {
+    pub concept_id: String,
+    /// Whether this call cleared `retired_at` (`false` when it was not retired: a no-op).
+    pub restored: bool,
+    /// Transitive dependents in the effective graph again after the restore.
+    pub dependents: Vec<String>,
+    /// Concepts whose stored `dependents` changed.
+    pub dependents_changed: usize,
+}
+
+/// Reads what retiring `id` would change, writing nothing (no graph-clock bump, no recompute):
+/// the impact a real [`retire_concept`] then reports has the same dependents, questions and
+/// answers. [`Error::UnknownConcept`] for an unknown id.
+pub fn retire_impact(conn: &mut Connection, id: &str) -> Result<RetireImpact> {
+    read_retire_impact(conn, id)
+}
+
+fn read_retire_impact(conn: &mut Connection, id: &str) -> Result<RetireImpact> {
+    let r = queries::CONCEPT_RETIRE_IMPACT.run(conn, params([("id", s(id))]))?;
+    let Some(row) = r.rows.first() else {
+        return Err(Error::UnknownConcept(id.to_string()));
+    };
+    let at = |name: &str| r.header.columns.iter().position(|c| c == name);
+    let retired_at = match at("retired_at").map(|i| &row[i]) {
+        Some(v) => ts_value(v)?,
+        None => None,
+    };
+    let name = match at("name").map(|i| &row[i]) {
+        Some(Value::String(v)) => v.to_string(),
+        _ => id.to_string(),
+    };
+    let status = match at("status").map(|i| &row[i]) {
+        Some(Value::String(v)) => v.to_string(),
+        v => {
+            return Err(Error::BadValue {
+                field: "status",
+                value: format!("{v:?}"),
+            });
+        }
+    };
+    let int = |field: &'static str| -> Result<i64> {
+        match at(field).map(|i| &row[i]) {
+            Some(Value::Int(n)) => Ok(*n),
+            v => Err(Error::BadValue {
+                field,
+                value: format!("{v:?}"),
+            }),
+        }
+    };
+    let dependents = if retired_at.is_some() {
+        Vec::new()
+    } else {
+        crate::graph_walk::concept_dependents(conn, id)?
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    };
+    let warning = if dependents.is_empty() {
+        None
+    } else {
+        let noun = if dependents.len() == 1 {
+            "concept"
+        } else {
+            "concepts"
+        };
+        Some(format!(
+            "{name} holds up {} {noun} ({}) and retiring it stops it counting as their prerequisite",
+            dependents.len(),
+            dependents.join(", ")
+        ))
+    };
+    Ok(RetireImpact {
+        concept_id: id.to_string(),
+        name,
+        status,
+        already_retired: retired_at.is_some(),
+        retired_at,
+        dependents,
+        questions: int("questions")?,
+        answers: int("answers")?,
+        warning,
+        dependents_changed: 0,
+    })
+}
+
+/// Soft-retires `id`: sets `retired_at` to `now` (UTC RFC 3339 with a `Z`) through the graph
+/// write path (graph clock, dependents recompute, one transaction), so the concept and its
+/// `REQUIRES` edges stop counting everywhere reads happen while the node, its questions,
+/// answers and mastery history are kept. Retiring an already-retired concept is an idempotent
+/// no-op that keeps the original `retired_at`. [`Error::UnknownConcept`] for an unknown id.
+pub fn retire_concept(conn: &mut Connection, id: &str, now: &str) -> Result<RetireImpact> {
+    let (mut impact, changed) = change(conn, |conn| {
+        let mut impact = read_retire_impact(conn, id)?;
+        if impact.already_retired {
+            return Ok(impact);
+        }
+        let r =
+            queries::RETIRE_CONCEPT.run_applied(conn, params([("id", s(id)), ("now", s(now))]))?;
+        impact.retired_at = ts_at(&r, "retired_at")?;
+        Ok(impact)
+    })?;
+    impact.dependents_changed = changed;
+    Ok(impact)
+}
+
+/// Restores a retired concept: clears `retired_at` through the graph write path, so it and its
+/// stored `REQUIRES` edges count again. Restoring a concept that is not retired is an idempotent
+/// no-op. [`Error::UnknownConcept`] for an unknown id.
+pub fn restore_concept(conn: &mut Connection, id: &str) -> Result<RestoreImpact> {
+    let (mut impact, changed) = change(conn, |conn| {
+        let was_retired = concept_retired_at(conn, id)?.is_some();
+        if was_retired {
+            queries::RESTORE_CONCEPT.run_applied(conn, params([("id", s(id))]))?;
+        }
+        let dependents = crate::graph_walk::concept_dependents(conn, id)?
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        Ok(RestoreImpact {
+            concept_id: id.to_string(),
+            restored: was_retired,
+            dependents,
+            dependents_changed: 0,
+        })
+    })?;
+    impact.dependents_changed = changed;
+    Ok(impact)
+}
+
+/// Removes the direct prerequisite edge `(source)-[:REQUIRES]->(target)` (`target` is a
+/// prerequisite of `source`), through the graph write path: dependents recompute in the same
+/// transaction. Returns `false` when both concepts exist but there is no such edge (a harmless
+/// repeat); [`Error::UnknownConcept`] for an unknown id and [`Error::SelfRequires`] when
+/// `source == target`, mirroring [`link_concepts`]. `RELATED_TO` links are not touched, and the
+/// edge is removed whether or not either concept is retired.
+pub fn unlink_concepts(conn: &mut Connection, source: &str, target: &str) -> Result<bool> {
+    check_concepts_exist(conn, [source, target])?;
+    if source == target {
+        return Err(Error::SelfRequires(source.into()));
+    }
+    remove_requires(conn, source, target)
+}
+
+/// The `retired_at` of a concept (`None` when it is not retired), or [`Error::UnknownConcept`].
+fn concept_retired_at(conn: &mut Connection, id: &str) -> Result<Option<String>> {
+    let r = queries::READ_CONCEPT.run(conn, params([("id", s(id))]))?;
+    let Some(row) = r.rows.first() else {
+        return Err(Error::UnknownConcept(id.to_string()));
+    };
+    match r.header.columns.iter().position(|c| c == "retired_at") {
+        Some(i) => ts_value(&row[i]),
+        None => Ok(None),
+    }
+}
+
+/// Refuses with [`Error::ConceptRetired`] when any named concept is retired (each must exist).
+fn check_not_retired<'a>(
+    conn: &mut Connection,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for id in ids {
+        if concept_retired_at(conn, id)?.is_some() {
+            return Err(Error::ConceptRetired(id.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// The ids of every retired concept.
+fn retired_ids(conn: &mut Connection) -> Result<BTreeSet<String>> {
+    let r = queries::LIST_DEPENDENTS.run(conn, Default::default())?;
+    let retired_at = r.header.columns.iter().position(|c| c == "retired_at");
+    let mut out = BTreeSet::new();
+    for row in &r.rows {
+        let is_retired = retired_at
+            .map(|i| !matches!(row[i], Value::Null))
+            .unwrap_or(false);
+        if is_retired && let Value::String(id) = &row[0] {
+            out.insert(id.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// A timestamp property's value as an RFC 3339 string, or `None` for null.
+fn ts_value(v: &Value) -> Result<Option<String>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.to_string())),
+        other => {
+            let shown = other.to_display_string();
+            shown
+                .parse::<jiff::Timestamp>()
+                .map(|t| Some(t.to_string()))
+                .map_err(|_| Error::BadValue {
+                    field: "retired_at",
+                    value: shown,
+                })
+        }
+    }
+}
+
+/// The timestamp column `name` of the first row, as an RFC 3339 string.
+fn ts_at(r: &QueryResult, name: &'static str) -> Result<Option<String>> {
+    match r.header.columns.iter().position(|c| c == name) {
+        Some(i) => match r.rows.first().map(|row| &row[i]) {
+            Some(v) => ts_value(v),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
 /// Runs the guarded `create_requires`: `true` if it created the edge, `false` if the edge was
 /// already there, and when it refuses, a typed error that says why.
 fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
@@ -345,6 +601,7 @@ fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> 
     if from == to {
         return Err(Error::SelfRequires(from.to_string()));
     }
+    check_not_retired(conn, [from, to])?;
     Err(Error::Cycle {
         from: from.to_string(),
         to: to.to_string(),
@@ -397,17 +654,28 @@ fn flag(r: &QueryResult, name: &'static str) -> Result<bool> {
 /// the count in Rust ([`count_reachable`]), and one `set_dependents` write of the changed counts.
 pub fn recompute_dependents(conn: &mut Connection) -> Result<usize> {
     let stored = queries::LIST_DEPENDENTS.run(conn, Default::default())?;
-    // Concept id -> the concepts that directly require it.
+    let retired_at = stored.header.columns.iter().position(|c| c == "retired_at");
+    // Concept id -> the concepts that directly require it, over the effective graph only:
+    // retired concepts are not nodes here and their edges do not count, so a retired
+    // concept's stored count is left as it stands, frozen, and shown only by by-id inspection
+    // (why/read_concept/dashboard concept detail), never by list or study reads; counts of live
+    // concepts drop whatever reached them only through a retired concept.
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut current = BTreeMap::new();
     for row in &stored.rows {
+        if retired_at.is_some_and(|i| !matches!(row[i], Value::Null)) {
+            continue;
+        }
         let id = id_of(&row[0])?;
         current.insert(id.clone(), row[1].clone());
         adj.insert(id, Vec::new());
     }
     for row in &queries::LIST_REQUIRES.run(conn, Default::default())?.rows {
         let (from, to) = (id_of(&row[0])?, id_of(&row[1])?);
-        adj.entry(to).or_default().push(from);
+        let both_live = adj.contains_key(&to) && adj.contains_key(&from);
+        if both_live {
+            adj.get_mut(&to).unwrap().push(from);
+        }
     }
     let rows: Vec<Value> = count_reachable(&adj)
         .into_iter()

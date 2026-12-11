@@ -49,6 +49,9 @@ pub fn without_keys(source: impl AsRef<Path>, out: impl AsRef<Path>) -> Result<(
         let db = Database::open(stage_uri)?;
         let mut conn = db.connect()?;
         queries::EXPORT_REMOVE_KEYS.run_applied(&mut conn, Default::default())?;
+        // Retired concepts left the copy with the keys; recount dependents over what remains so
+        // the exported guide's stored counts match its (effective) graph from the first read.
+        crate::graph::recompute_dependents(&mut conn)?;
         drop(conn);
         db.checkpoint_if_pending()?;
     }

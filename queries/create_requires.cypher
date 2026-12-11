@@ -6,7 +6,7 @@
 // `EXISTS { (b)-[:REQUIRES*1..]->(a) }` enumerates paths when no path exists, which took
 // 30 s on a 4 x 13 diamond DAG, while shortestPath takes microseconds.
 MATCH (a:Concept {id: $from}), (b:Concept {id: $to})
-WHERE a <> b
+WHERE a <> b AND a.retired_at IS NULL AND b.retired_at IS NULL
   AND NOT EXISTS { MATCH p = shortestPath((b)-[:REQUIRES*1..]->(a)) RETURN p } // walk-exempt: existential cycle check
 WITH a, b, EXISTS { (a)-[:REQUIRES]->(b) } AS existed
 MERGE (a)-[:REQUIRES]->(b)

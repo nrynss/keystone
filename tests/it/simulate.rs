@@ -153,7 +153,7 @@ fn the_same_seed_gives_the_same_store_and_another_seed_differs() {
 /// The default run, pinned: any change to the ladder, grading, study order or the simulation
 /// itself changes this. If you changed those on purpose, check the run still shows what the other
 /// tests assert, then replace `GOLDEN` with the numbers in the failure message.
-const GOLDEN: (usize, usize, usize, usize, u64) = (276, 67, 7, 112, 7233664293607536887);
+const GOLDEN: (usize, usize, usize, usize, u64) = (276, 67, 7, 112, 6749473925940056284);
 
 #[test]
 fn the_default_run_matches_its_golden_digest() {

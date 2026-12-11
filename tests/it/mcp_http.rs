@@ -177,7 +177,7 @@ async fn two_students_at_once_over_http_each_land_in_their_own_store() {
         server.mcp_url("Bob%20Smith")
     ))
     .await;
-    assert_eq!(ann.list_all_tools().await.unwrap().len(), 15);
+    assert_eq!(ann.list_all_tools().await.unwrap().len(), 18);
 
     let ((ann_answer, ann_next), (bob_answer, bob_next)) =
         tokio::join!(study(ann.peer(), "ann"), study(bob.peer(), "bob"));
