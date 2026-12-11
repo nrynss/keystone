@@ -104,6 +104,17 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     if cfg.backup_dir.is_some() && (cfg.backup_every.is_zero() || cfg.backup_keep == 0) {
         return Err("backup interval and retention must be positive".into());
     }
+    if cfg.backup_dir.is_some()
+        && cfg
+            .public
+            .as_ref()
+            .and_then(|p| p.auth_store.as_ref())
+            .is_some_and(|p| p != &cfg.data.join(".auth").join("auth.rl"))
+    {
+        return Err(
+            "backups support only the default auth store under --data/.auth/auth.rl".into(),
+        );
+    }
     if cfg.http.max_sessions == 0 {
         return Err("--max-sessions must be at least 1".into());
     }

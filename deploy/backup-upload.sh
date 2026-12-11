@@ -27,11 +27,11 @@ for snapshot in "$BACKUP_DIR"/*; do
   found=1
   url="$R2_ENDPOINT/$R2_BUCKET/$name.tar.age"
   # Never overwrite an existing object: doing so would reset lifecycle retention.
-  status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --head --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" "$url")
+  status=$(curl --connect-timeout 10 --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' --head --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" "$url")
   if [[ $status == 200 ]]; then continue; fi
   [[ $status == 404 ]] || { echo "R2 HEAD failed: HTTP $status" >&2; exit 1; }
   tar -C "$BACKUP_DIR" -cf - -- "$name" | age -r "$AGE_RECIPIENT" -o "$work/snapshot.tar.age"
-  curl --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" --upload-file "$work/snapshot.tar.age" "$url" > /dev/null
+  curl --connect-timeout 10 --max-time 120 --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" --upload-file "$work/snapshot.tar.age" "$url" > /dev/null
   rm -f "$work/snapshot.tar.age"
   echo "uploaded $name"
 done

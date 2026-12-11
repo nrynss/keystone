@@ -94,6 +94,24 @@ fn snapshot_name(name: &str) -> bool {
             .enumerate()
             .all(|(i, c)| i == 8 || i == 15 || c.is_ascii_digit())
 }
+fn clean_staging(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = entry.path();
+        if snapshot_name(name)
+            && entry.file_type()?.is_dir()
+            && !path.join("manifest.json").exists()
+        {
+            // Timestamp-shaped directories are exclusively created by this implementation.
+            // Without a complete manifest they are failed/private plaintext staging areas.
+            fs::remove_dir_all(path)?;
+        }
+    }
+    sync_dir(root)?;
+    Ok(())
+}
 fn valid_path(name: &str) -> bool {
     if name == ".auth/auth.rl" {
         return true;
@@ -134,21 +152,45 @@ pub fn snapshot(
         return Err("backup retention must be at least one".into());
     }
     private_dir(root, true)?;
+    clean_staging(root)?;
     let name = timestamp();
     let dir = root.join(name);
     private_dir(&dir, false)?; // never overwrite an earlier snapshot
+    let result = snapshot_into(manager, auth, root, keep, &dir);
+    if result.is_err() {
+        // The directory name is ours and was created exclusively above. Remove plaintext
+        // remnants on every failure so interrupted runs cannot accumulate private data.
+        let _ = fs::remove_dir_all(&dir);
+        let _ = sync_dir(root);
+    }
+    result
+}
+
+fn snapshot_into(
+    manager: &StoreManager,
+    auth: Option<&Auth>,
+    root: &Path,
+    keep: usize,
+    dir: &Path,
+) -> Result<PathBuf> {
     let mut files = Vec::new();
     for student in manager.students()? {
+        if manager.deletion_pending(&student)? {
+            return Err("student deletion pending during snapshot".into());
+        }
         let Some(store) = manager.existing_store(&student)? else {
             return Err("student disappeared during snapshot".into());
         };
-        files.push(stage(&dir, &format!("{student}.rl"), |out| {
+        files.push(stage(dir, &format!("{student}.rl"), |out| {
             store.snapshot_copy(out)?;
             Ok(())
         })?);
+        if manager.deletion_pending(&student)? {
+            return Err("student deletion began during snapshot".into());
+        }
     }
     if let Some(auth) = auth {
-        files.push(stage(&dir, ".auth/auth.rl", |out| {
+        files.push(stage(dir, ".auth/auth.rl", |out| {
             auth.store().snapshot_copy(out)?;
             Ok(())
         })?);
@@ -164,10 +206,10 @@ pub fn snapshot(
     f.write_all(b"\n")?;
     f.sync_all()?;
     fs::rename(dir.join("manifest.json.tmp"), dir.join("manifest.json"))?;
-    sync_dir(&dir)?;
+    sync_dir(dir)?;
     sync_dir(root)?;
     prune(root, keep)?;
-    Ok(dir)
+    Ok(dir.to_path_buf())
 }
 fn prune(root: &Path, keep: usize) -> Result<()> {
     let mut dirs = Vec::new();
@@ -207,6 +249,35 @@ fn prune(root: &Path, keep: usize) -> Result<()> {
 
 /// Restore a directory snapshot into a new directory after checking every file and hash.
 pub fn restore(snapshot: &Path, target: &Path) -> Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Err("restore target already exists".into());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let name = target
+        .file_name()
+        .ok_or("restore target has no name")?
+        .to_string_lossy();
+    let scratch = parent.join(format!(".{name}.restore-{}", timestamp()));
+    private_dir(&scratch, false)?;
+    let result = restore_into(snapshot, &scratch);
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
+    // Publication is a single same-filesystem rename after every member was checked and synced.
+    if let Err(e) = fs::rename(&scratch, target) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(e.into());
+    }
+    sync_dir(parent)?;
+    Ok(())
+}
+
+fn restore_into(snapshot: &Path, target: &Path) -> Result<()> {
     let manifest_path = snapshot.join("manifest.json");
     if !fs::symlink_metadata(&manifest_path)?.file_type().is_file() {
         return Err("manifest is not a regular file".into());
@@ -236,7 +307,6 @@ pub fn restore(snapshot: &Path, target: &Path) -> Result<()> {
             return Err(format!("snapshot checksum mismatch: {}", entry.path).into());
         }
     }
-    private_dir(target, false)?; // refuse to overwrite anything
     for entry in &manifest.files {
         let dest = target.join(&entry.path);
         private_dir(dest.parent().ok_or("missing parent")?, true)?;
@@ -250,6 +320,11 @@ pub fn restore(snapshot: &Path, target: &Path) -> Result<()> {
             return Err("snapshot changed while restoring".into());
         }
     }
+    for entry in &manifest.files {
+        let parent = target.join(&entry.path).parent().unwrap().to_path_buf();
+        sync_dir(&parent)?;
+    }
+    sync_dir(target)?;
     Ok(())
 }
 
@@ -306,6 +381,14 @@ impl Scheduler {
     }
     pub async fn stop(self) {
         self.stop.cancel();
-        let _ = self.task.await;
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_secs(30), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+            tracing::warn!("snapshot scheduler did not stop within 30s; cancellation requested");
+        }
     }
 }

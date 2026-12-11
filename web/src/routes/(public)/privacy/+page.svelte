@@ -98,10 +98,12 @@
     after registering — or sooner if the cap on unused clients needs the space.
   </p>
   <p>
-    The planned backup setup takes daily snapshots and keeps 14 locally. Encrypted off-box copies
-    are intended for a private Cloudflare R2 bucket in the EU with a 14-day expiry. Upload and a
-    restore from an off-box copy must still be verified on the hosted server before this protection
-    can be relied on. Backups include personal data and answer keys.
+    The server can take daily snapshots and keeps the newest complete snapshot for each of 14 UTC
+    dates locally. Encrypted copies are uploaded to a private Cloudflare R2 bucket in the EU; its
+    lifecycle rule deletes objects 14 days after upload, so an off-box copy can remain longer than
+    14 days after capture if upload is delayed. Snapshots older than 14 days are skipped. The
+    hosted restore process must still be verified before this protection can be relied on. Backups
+    include personal data and answer keys.
   </p>
 </section>
 
@@ -113,7 +115,9 @@
     pending email codes from the live data, and signs you out. A later sign-in starts a fresh record.
     Some internal usage-budget and lease records may remain after deletion. Older backups may retain
     deleted data until they expire; restoring one may bring that data back.
-    The intended backup retention is 14 days, subject to the setup and verification described above.
+    Local snapshots retain up to 14 UTC dates. Uploaded off-box copies are scheduled for deletion
+    14 days after upload; the operator cannot verify deletion before an object is uploaded. Restoring
+    an older copy can bring deleted data back.
     On a server you run yourself, stop Keystone and delete the files in its data directory.
   </p>
   <p>

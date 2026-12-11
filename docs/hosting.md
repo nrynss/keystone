@@ -340,7 +340,8 @@ and 14 UTC dates. Retention keeps the newest complete snapshot for each date, so
 do not shorten the window. Backups are off unless a directory is specified. The server
 snapshots on startup and then at the interval; writes to each store wait while its snapshot
 is copied. Each snapshot contains `manifest.json` with SHA-256 hashes and sizes. Incomplete
-snapshots have no manifest and are not pruned automatically. Public `/healthz` reports the
+snapshots have no manifest and are removed at the next snapshot start; failed runs also remove
+their private plaintext staging directory. Public `/healthz` reports the
 last successful snapshot time and a failure counter; details are in server logs. These
 snapshots are per-file consistent, not a single simultaneous transaction across stores.
 
@@ -348,16 +349,16 @@ Restore into a new, non-existing directory with `scripts/restore.sh SNAPSHOT DIR
 `KEYSTONE_BIN` set to the binary if it is not on PATH. To restore an encrypted archive,
 set `AGE_IDENTITY` to the private identity file on the recovery machine and give the
 `.tar.age` file as SNAPSHOT. The restore verifies the manifest before writing the new data
-directory. Treat both scratch data and temporary decrypted archives as sensitive. A real
-off-box restore has not yet been performed.
+directory atomically after validation. Restore refuses an existing target. Treat both scratch
+data and temporary decrypted archives as sensitive. The off-box restore path has not yet been
+verified on the hosted server. When backups are enabled in public mode, the auth store must be
+the default `--data/.auth/auth.rl` path so it is included in the snapshot.
 
 ### Staged off-box uploader
 
-`deploy/backup-upload.sh` and `deploy/keystone-backup.{service,timer}` are staging
-artifacts; deployment installs and updates the uploader and systemd units but does not
-enable or start the timer. Do not enable it until the snapshot and restore path has been
-reviewed and verified on real data. The configured
-EU R2 bucket has a 14-day lifecycle, but an end-to-end upload and restore has not yet
+`deploy/backup-upload.sh` and `deploy/keystone-backup.{service,timer}` are installed by
+deployment, but deployment does not enable or start the timer. The configured private EU R2
+bucket lifecycle deletes objects 14 days after upload. End-to-end hosted restore has not yet
 been demonstrated.
 
 The host needs `age`, `curl` with AWS SigV4 support and `tar`. The service reads the R2
@@ -387,9 +388,10 @@ on the recovery machine with a compatible `age-keygen` (with age 1.4, use
 be able to read both configuration files and snapshots. It uploads only timestamp-named
 snapshot directories containing `manifest.json`; it does not overwrite existing R2 objects,
 so retries do not extend their lifecycle. It skips snapshots 14 days old or older so a long
-outage cannot recreate an expired object. R2 expiry runs from upload, so delayed uploads can
-remain off-box for up to 14 days after the upload rather than after the snapshot date. It streams the archive into age and uploads the
-encrypted file. Check `journalctl -u keystone-backup.service` for errors.
+outage cannot recreate an expired object. R2 expiry runs from upload, so an object expires 14 days
+after upload and may remain nearly 28 days after capture. It streams the archive into age and uploads the
+encrypted file. Each R2 request has a finite connection and total deadline. Check
+`journalctl -u keystone-backup.service` for errors.
 
 ### Logs
 

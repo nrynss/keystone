@@ -62,7 +62,7 @@ fn snapshot_waits_for_live_connection_and_restores_verified_history() {
 }
 
 #[test]
-fn retention_never_prunes_incomplete_snapshots() {
+fn retention_prunes_complete_and_cleans_incomplete_staging() {
     let tmp = tempfile::tempdir().unwrap();
     let manager = StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap();
     let root = tmp.path().join("backups");
@@ -78,8 +78,19 @@ fn retention_never_prunes_incomplete_snapshots() {
     let newest = backup::snapshot(&manager, None, &root, 1).unwrap();
     assert!(!old.exists());
     assert!(!earlier_today.exists());
-    assert!(incomplete.exists());
+    assert!(!incomplete.exists());
     assert!(newest.join("manifest.json").exists());
+}
+
+#[test]
+fn failed_snapshot_removes_plaintext_staging_when_deletion_is_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap();
+    manager.store("ann").unwrap();
+    manager.begin_deletion("ann").unwrap();
+    let root = tmp.path().join("backups");
+    assert!(backup::snapshot(&manager, None, &root, 14).is_err());
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

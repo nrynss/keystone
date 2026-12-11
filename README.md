@@ -73,10 +73,12 @@ hashes of lower-cased addresses, so someone who knows an address can match it to
 
 From their dashboard, a hosted user can choose **Delete my account** and confirm. This removes their
 live study file and authentication records and signs them out. Internal usage-budget and lease records
-may remain. Older backups may retain deleted data
-until expiry, and restoring one may bring it back. Daily snapshots with 14 kept locally and encrypted
-off-box copies in an EU Cloudflare R2 bucket with 14-day expiry are planned; activation and an off-box
-restore still need verification on the hosted server. See the hosted [privacy page](https://keystone.nryn.dev/privacy).
+may remain. Older backups may retain deleted data until expiry, and restoring one may bring it back.
+The server can retain the newest complete snapshot for each of 14 UTC dates locally. Encrypted
+off-box copies go to a private EU Cloudflare R2 bucket; its lifecycle deletes objects 14 days after
+upload, so delayed uploads can remain longer than 14 days after capture. Snapshots older than 14 days
+are skipped. An off-box restore still needs verification on the hosted server. See the hosted
+[privacy page](https://keystone.nryn.dev/privacy).
 
 [Key access by mode](docs/graph-model.md#who-can-read-the-answer-keys) · [Hosted MCP setup](docs/mcp.md#hosted-public-mode)
 
