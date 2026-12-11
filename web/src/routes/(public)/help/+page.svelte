@@ -1,5 +1,4 @@
 <script lang="ts">
-  import MediaSlot from "#lib/MediaSlot.svelte";
   import { CLIENTS, type ClientStatus } from "#lib/clients.ts";
   const pillLabel: Record<ClientStatus, string> = { verified: "Verified", connected: "Connected", untested: "Untested", parked: "Not available yet", local: "Local" };
   import CopyButton from "#lib/CopyButton.svelte";
@@ -51,22 +50,22 @@
   <ol class="steps">
     <li>
       <h3>1. Paste a chapter</h3>
-      <MediaSlot name="session-paste-01" caption="The chapter goes into the chat; the tool that records it is add_material." />
+      <p class="how">The chapter goes into the chat; the tool that records it is add_material.</p>
       <p>You paste a page or two of notes and ask your assistant to use Keystone.</p>
     </li>
     <li>
       <h3>2. Topics and their order appear</h3>
-      <MediaSlot name="session-topics-01" caption="Topics are added with what each one needs first (add_concepts)." />
+      <p class="how">Topics are added with what each one needs first (add_concepts).</p>
       <p>Fractions before ratios, ratios before percentages — the order the chapter itself states.</p>
     </li>
     <li>
       <h3>3. Answer questions</h3>
-      <MediaSlot name="session-answer-01" caption="One question at a time (get_question, then submit_answer with your answer exactly as given)." />
+      <p class="how">One question at a time (get_question, then submit_answer with your answer exactly as given).</p>
       <p>Your answer is recorded word for word, and Keystone grades it.</p>
     </li>
     <li>
       <h3>4. A topic is held back, and the checklist says why</h3>
-      <MediaSlot name="session-gate-why-01" caption="Why Percentages is not ready yet (the why tool): the gate checklist — score, days and questions — says what is still needed, here correct answers on another day and Ratios mastered first." />
+      <p class="how">Why Percentages is not ready yet (the why tool): the gate checklist — score, days and questions — says what is still needed, here correct answers on another day and Ratios mastered first.</p>
       <p>
         A topic counts as mastered only with a score of at least 8, correct answers to at least 2
         different questions on at least 3 different days, spread over time. The checklist shows
@@ -75,10 +74,7 @@
     </li>
     <li>
       <h3>5. A topic needs practice again</h3>
-      <MediaSlot
-        name="session-slip-01"
-        caption="From a guide with three weeks of history (the sample guide): Fractions needs practice again, so topics built on it are worth rechecking."
-      />
+      <p class="how">From a guide with three weeks of history (the sample guide): Fractions needs practice again, so topics built on it are worth rechecking.</p>
       <p>
         If your latest answer on a mastered topic, or one due for a quick check, is wrong, that topic
         needs practice again. Topics built on it are worth rechecking, and a topic you have not
@@ -87,7 +83,7 @@
     </li>
     <li>
       <h3>6. What next matches the dashboard</h3>
-      <MediaSlot name="session-next-01" caption="The chat's suggestion (next_to_study) and the dashboard's Today list agree." />
+      <p class="how">The chat's suggestion (next_to_study) and the dashboard's Today list agree.</p>
       <p>
         Coming back tomorrow is part of the plan: {ASSISTANT_CTA}.
       </p>
@@ -118,7 +114,6 @@
         <p><span class="pill" data-status={card.status}>{pillLabel[card.status]}</span></p>
         <p class="where">{card.where}</p>
         <p class="note">{card.note}</p>
-        <MediaSlot name={card.media} compact />
         <details>
           <summary>Set up {card.name}</summary>
           <ol class="card-steps">
@@ -395,6 +390,7 @@
   .table-wrap {
     overflow-x: auto;
   }
+  .how { font: .85rem var(--font-ui); color: var(--dim); margin: .25rem 0; }
   .tools {
     border-collapse: collapse;
     width: 100%;
