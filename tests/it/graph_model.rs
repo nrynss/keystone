@@ -1221,6 +1221,34 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         r.conn.rollback().unwrap();
         check_later_reads(&mut r);
         check_destructive_writes(&mut r);
+        // Retiring (src/graph.rs): the impact read, retire and restore by name, and the raw
+        // edge list merge uses. Fractions retired unblocks its dependents; restoring undoes it.
+        r.ran.insert(queries::CONCEPT_RETIRE_IMPACT.name);
+        r.ran.insert(queries::RETIRE_CONCEPT.name);
+        r.ran.insert(queries::RESTORE_CONCEPT.name);
+        r.ran.insert(queries::LIST_REQUIRES_ALL.name);
+        let impact = graph::retire_impact(&mut r.conn, "fractions").unwrap();
+        assert_eq!(impact.dependents, ["ratios", "percent", "rates"]);
+        let retired = graph::retire_concept(&mut r.conn, "fractions", NOW).unwrap();
+        assert_eq!(retired.dependents, impact.dependents);
+        assert!(retired.retired_at.is_some());
+        let listed = r.run(queries::LIST_CONCEPTS, Params::new());
+        assert_eq!(
+            listed.rows.len(),
+            4,
+            "retired fractions leaves the concept list"
+        );
+        let all_edges = r.run(queries::LIST_REQUIRES_ALL, Params::new());
+        assert!(!all_edges.rows.is_empty(), "stored edges survive retiring");
+        assert!(
+            r.run(queries::AUDIT_DEPENDENTS, Params::new())
+                .rows
+                .is_empty(),
+            "stored dependents still audit clean while fractions is retired"
+        );
+        let restored = graph::restore_concept(&mut r.conn, "fractions").unwrap();
+        assert!(restored.restored);
+        assert_eq!(restored.dependents, impact.dependents);
         for q in queries::SCHEMA {
             r.run(*q, Params::new());
         }

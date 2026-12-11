@@ -2011,3 +2011,131 @@ fn projected_study_matches_applied_reviews_without_writes() {
     let applied = study::next_to_study(&mut st.conn, now, 5).unwrap();
     assert_eq!(projected, applied);
 }
+
+// Retired concepts --------------------------------------------------------------------------------
+
+#[test]
+fn retired_prerequisite_unblocks_frontier_why_and_warnings() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("a", "A", &[]),
+            concept("b", "B", &["a"]),
+            concept("c", "C", &["b"]),
+        ],
+        T0,
+    )
+    .unwrap();
+    earn_mastery(&mut st.conn, "a", 1, "a1");
+    earn_mastery(&mut st.conn, "c", 5, "c1");
+    // a slips on its newest answer; b needs it, c (mastered) rests on it through b.
+    wrong_answer(
+        &mut st.conn,
+        "q-a-a1-1",
+        "a-slip-a",
+        "2026-01-20T10:00:00Z",
+        "m-slip-a",
+    );
+    let before = study::why(&mut st.conn, "b", "2026-01-21T10:00:00Z").unwrap();
+    assert_eq!(
+        before
+            .blocking
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a"]
+    );
+    assert!(
+        study::at_risk(&mut st.conn)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "c" && r.slipped_prerequisites.iter().any(|s| s.id == "a"))
+    );
+    assert!(
+        study::load_bearing_warnings(&mut st.conn)
+            .unwrap()
+            .iter()
+            .any(|w| w.id == "a")
+    );
+
+    let now = "2026-01-21T10:00:00Z";
+    graph::retire_concept(&mut st.conn, "a", now).unwrap();
+
+    // b is ready now: nothing blocks it, and a no longer appears anywhere in the study reads.
+    let after = study::why(&mut st.conn, "b", now).unwrap();
+    assert!(after.blocking.is_empty());
+    assert!(after.prerequisites.is_empty());
+    assert!(after.direct_prerequisites.is_empty());
+    assert!(!after.retired);
+    let next = study::next_to_study(&mut st.conn, now, 10).unwrap();
+    let ids: Vec<&str> = next.iter().map(|i| i.id.as_str()).collect();
+    assert!(ids.contains(&"b"), "b on the frontier: {ids:?}");
+    assert!(!ids.contains(&"a"));
+    assert!(study::at_risk(&mut st.conn).unwrap().is_empty());
+    assert!(
+        !study::load_bearing_warnings(&mut st.conn)
+            .unwrap()
+            .iter()
+            .any(|w| w.id == "a")
+    );
+
+    // why on the retired concept itself is a sensible retired report, not unknown.
+    let retired = study::why(&mut st.conn, "a", now).unwrap();
+    assert!(retired.retired);
+    assert_eq!(retired.retired_at.as_deref(), Some(now));
+    assert_eq!(retired.status, Status::Slipped, "stored status kept");
+    assert!(retired.blocking.is_empty());
+    assert!(retired.prerequisites.is_empty());
+    assert!(retired.evidence_count > 0, "history is still reported");
+
+    // The dashboard's grouping inputs (the shared list queries) exclude it and its edges.
+    let concepts = queries::LIST_CONCEPTS
+        .run(&mut st.conn, Default::default())
+        .unwrap();
+    let concept_ids: Vec<String> = (0..concepts.rows.len())
+        .map(|i| match &concepts.rows[i][0] {
+            Value::String(v) => v.to_string(),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(concept_ids, ["b", "c"]);
+    let edges = queries::LIST_REQUIRES
+        .run(&mut st.conn, Default::default())
+        .unwrap();
+    assert_eq!(
+        edges.rows.len(),
+        1,
+        "only c -> b survives in the effective graph"
+    );
+}
+
+#[test]
+fn retired_mastered_concept_is_never_due() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[concept("d", "D", &[]), concept("e", "E", &["d"])],
+        T0,
+    )
+    .unwrap();
+    earn_mastery(&mut st.conn, "d", 1, "d1");
+    let now = "2026-01-25T10:00:00Z";
+    assert!(
+        mastery::list_due_for_review(&mut st.conn, now)
+            .unwrap()
+            .iter()
+            .any(|d| d.id == "d")
+    );
+    graph::retire_concept(&mut st.conn, "d", now).unwrap();
+    assert!(
+        mastery::list_due_for_review(&mut st.conn, now)
+            .unwrap()
+            .is_empty()
+    );
+    let next = study::next_to_study(&mut st.conn, now, 10).unwrap();
+    let ids: Vec<&str> = next.iter().map(|i| i.id.as_str()).collect();
+    assert!(ids.contains(&"e") && !ids.contains(&"d"), "{ids:?}");
+}

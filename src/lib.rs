@@ -75,6 +75,10 @@ pub enum Error {
     SelfRequires(String),
     #[error("no concept `{0}`")]
     UnknownConcept(String),
+    #[error(
+        "concept `{0}` is retired; restore it before using it as a prerequisite, merging, linking, adding questions or answering"
+    )]
+    ConceptRetired(String),
     #[error("no material `{0}`")]
     UnknownMaterial(String),
     #[error("no question `{0}`")]

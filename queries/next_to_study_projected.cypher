@@ -3,8 +3,9 @@
 // Keystone practice (never-practiced after practiced), and id ascending.
 // Read-only projection; $due contains elapsed mastered concept ids.
 MATCH (c:Concept)
-WHERE c.status <> 'mastered' OR c.id IN $due
+WHERE (c.status <> 'mastered' OR c.id IN $due) AND c.retired_at IS NULL
 OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)
+  WHERE p.retired_at IS NULL
 WITH c, collect(p) AS prereqs
 WHERE all(p IN prereqs WHERE p.status = 'mastered' AND NOT p.id IN $due)
 OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)

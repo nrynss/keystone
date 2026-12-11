@@ -22,7 +22,8 @@
 //! - `distinct_days >= MIN_DISTINCT_DAYS` (3)
 //! - `spread_met`: correct answers for this concept (at or before the evaluation timestamp) span
 //!   `> 0` seconds and either at least `SPREAD_CAP_DAYS` (14 days = 1,209,600 s) or at least 30%
-//!   of the student's elapsed time on the subject (`eval_ts - min(Answer.answered_at)`), checked
+//!   of the student's elapsed time on the subject (`eval_ts` minus the earliest answer on a
+//!   live (non-retired) concept, `mastery_subject_start`), checked
 //!   with exact `i128` rational math
 //! - `!in_cooldown`: `eval_ts >= cooldown_until` (where effective `cooldown_until` is the max over
 //!   stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`)
@@ -637,6 +638,12 @@ fn evaluate_after_answer_in_tx(
     change_id: &str,
 ) -> Result<Evaluation> {
     let concept = read_concept(conn, concept_id)?;
+    if concept.retired_at.is_some() {
+        // A retired concept earns no mastery and moves no rung; answers to it are refused in
+        // `grade::submit_answer` before evaluation. (Read-only `evaluate_concept`, used by
+        // `why`, still reports its historical gates.)
+        return Err(Error::ConceptRetired(concept_id.to_string()));
+    }
     let evidence = read_evidence(conn, concept_id)?;
     let Some(trigger) = evidence.iter().find(|e| e.id == answer_id) else {
         let history = read_history(conn, concept_id)?;
@@ -829,6 +836,7 @@ struct ConceptState {
     last_correct_at: Option<Timestamp>,
     mastered_at: Option<Timestamp>,
     slipped_at: Option<Timestamp>,
+    retired_at: Option<Timestamp>,
 }
 
 struct StoredEvidence {
@@ -1037,6 +1045,7 @@ fn read_concept(conn: &mut Connection, concept_id: &str) -> Result<ConceptState>
         last_correct_at: opt_ts_at(&r, 0, "last_correct_at")?,
         mastered_at: opt_ts_at(&r, 0, "mastered_at")?,
         slipped_at: opt_ts_at(&r, 0, "slipped_at")?,
+        retired_at: opt_ts_at(&r, 0, "retired_at")?,
     })
 }
 

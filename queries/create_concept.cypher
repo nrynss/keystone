@@ -17,4 +17,4 @@ MERGE (c:Concept {id: $id})
                 c.mastered_at = null,
                 c.slipped_at = null,
                 c.created_at = datetime($now)
-RETURN c.id AS id, c.name AS name, c.status AS status, created
+RETURN c.id AS id, c.name AS name, c.status AS status, created, c.retired_at AS retired_at

@@ -1081,3 +1081,348 @@ fn failed_merge_rolls_back_joined_transaction_including_prior_writes() {
     );
     audit(&mut st.conn);
 }
+
+// Retiring, restoring and unlinking ---------------------------------------------------------
+
+fn graph_clock(conn: &mut Connection) -> i64 {
+    let r = queries::GRAPH_CLOCK_INIT
+        .run(conn, Default::default())
+        .unwrap();
+    match &r.rows[0][0] {
+        Value::Int(n) => *n,
+        v => panic!("{v:?}"),
+    }
+}
+
+fn retired_at(conn: &mut Connection, id: &str) -> Option<String> {
+    let r = queries::READ_CONCEPT
+        .run(conn, params([("id", s(id))]))
+        .unwrap();
+    assert_eq!(r.rows.len(), 1, "{id}");
+    let i = r
+        .header
+        .columns
+        .iter()
+        .position(|c| c == "retired_at")
+        .unwrap();
+    match &r.rows[0][i] {
+        Value::Null => None,
+        v => Some(v.to_display_string()),
+    }
+}
+
+#[test]
+fn retiring_unblocks_dependents_and_restore_reblocks() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("a", &[], &[]),
+            concept("b", &["a"], &[]),
+            concept("c", &["b"], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    grade::create_question(
+        &mut st.conn,
+        &grade::NewQuestion {
+            id: "q-b".into(),
+            concept_id: "b".into(),
+            prompt: "1+1?".into(),
+            choices: vec![],
+            key: grade::Key::Numeric {
+                value: 2.0,
+                tolerance: 0.0,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    grade::submit_answer(&mut st.conn, "q-b", "ans-b", "3", NOW).unwrap();
+
+    let clock = graph_clock(&mut st.conn);
+    let impact = graph::retire_impact(&mut st.conn, "b").unwrap();
+    assert_eq!(impact.dependents, ["c"]);
+    assert_eq!(impact.questions, 1);
+    assert_eq!(impact.answers, 1);
+    assert!(
+        impact
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("holds up 1 concept")
+    );
+    assert!(!impact.already_retired);
+    assert_eq!(impact.retired_at, None);
+    assert_eq!(graph_clock(&mut st.conn), clock);
+    graph::retire_impact(&mut st.conn, "b").unwrap();
+    assert_eq!(
+        graph_clock(&mut st.conn),
+        clock,
+        "dry runs never bump the clock"
+    );
+
+    let done = graph::retire_concept(&mut st.conn, "b", NOW).unwrap();
+    assert_eq!(done.dependents, impact.dependents, "dry run == real change");
+    assert_eq!(done.questions, impact.questions);
+    assert_eq!(done.answers, impact.answers);
+    assert_eq!(done.retired_at.as_deref(), Some(NOW));
+    assert!(
+        graph_clock(&mut st.conn) > clock,
+        "a real retire bumps the clock"
+    );
+    assert_eq!(retired_at(&mut st.conn, "b").as_deref(), Some(NOW));
+
+    let deps = dependents(&mut st.conn);
+    assert_eq!(deps["a"], 0);
+    assert_eq!(deps["c"], 0);
+    assert!(
+        graph_walk::concept_prerequisites(&mut st.conn, "c")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        graph_walk::concept_dependents(&mut st.conn, "a")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:REQUIRES]->() RETURN count(*)"),
+        2
+    );
+    assert_eq!(retired_at(&mut st.conn, "a"), None);
+
+    let again = graph::retire_concept(&mut st.conn, "b", "2026-12-02T09:00:00Z").unwrap();
+    assert!(again.already_retired);
+    assert_eq!(again.retired_at.as_deref(), Some(NOW));
+    assert!(again.dependents.is_empty());
+
+    let restored = graph::restore_concept(&mut st.conn, "b").unwrap();
+    assert!(restored.restored);
+    assert_eq!(restored.dependents, ["c"]);
+    assert_eq!(dependents(&mut st.conn)["a"], 2);
+    audit(&mut st.conn);
+    let restored_again = graph::restore_concept(&mut st.conn, "b").unwrap();
+    assert!(!restored_again.restored);
+
+    assert!(matches!(
+        graph::retire_impact(&mut st.conn, "nope"),
+        Err(Error::UnknownConcept(_))
+    ));
+    assert!(matches!(
+        graph::retire_concept(&mut st.conn, "nope", NOW),
+        Err(Error::UnknownConcept(_))
+    ));
+    assert!(matches!(
+        graph::restore_concept(&mut st.conn, "nope"),
+        Err(Error::UnknownConcept(_))
+    ));
+}
+
+#[test]
+fn re_adding_a_retired_id_restores_it_and_retired_endpoints_are_refused() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[concept("a", &[], &[]), concept("b", &["a"], &[])],
+        NOW,
+    )
+    .unwrap();
+    graph::retire_concept(&mut st.conn, "a", NOW).unwrap();
+
+    assert!(matches!(
+        graph::add_requires(&mut st.conn, "b", "a"),
+        Err(Error::ConceptRetired(_))
+    ));
+    assert!(matches!(
+        graph::add_concepts(&mut st.conn, &[], &[concept("d", &["a"], &[])], NOW),
+        Err(Error::ConceptRetired(_))
+    ));
+    assert!(matches!(
+        graph::link_concepts(&mut st.conn, "a", "b"),
+        Err(Error::ConceptRetired(_))
+    ));
+    assert!(matches!(
+        graph::merge_concepts(&mut st.conn, "a", "b"),
+        Err(Error::ConceptRetired(_))
+    ));
+    assert!(matches!(
+        graph::merge_concepts(&mut st.conn, "b", "a"),
+        Err(Error::ConceptRetired(_))
+    ));
+
+    let added = graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[NewConcept {
+            id: "a".into(),
+            name: "RENAMED".into(),
+            description: "changed".into(),
+            prerequisites: vec![],
+            materials: vec![],
+        }],
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(added.restored_concepts, ["a"]);
+    assert!(added.new_concepts.is_empty() && added.existing_concepts.is_empty());
+    assert_eq!(retired_at(&mut st.conn, "a"), None);
+    let r = queries::READ_CONCEPT
+        .run(&mut st.conn, params([("id", s("a"))]))
+        .unwrap();
+    let name_i = r.header.columns.iter().position(|c| c == "name").unwrap();
+    assert_eq!(
+        r.rows[0][name_i],
+        Value::String("A".into()),
+        "stored name kept"
+    );
+    assert_eq!(dependents(&mut st.conn)["a"], 1, "b counts again");
+    audit(&mut st.conn);
+}
+
+#[test]
+fn unlink_removes_only_the_prerequisite_edge() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("a", &[], &[]),
+            concept("b", &["a"], &[]),
+            concept("c", &["b"], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    assert!(graph::link_concepts(&mut st.conn, "a", "b").unwrap());
+
+    assert!(graph::unlink_concepts(&mut st.conn, "c", "b").unwrap());
+    assert!(
+        !graph::unlink_concepts(&mut st.conn, "c", "b").unwrap(),
+        "a repeat is a no-op"
+    );
+    assert_eq!(dependents(&mut st.conn)["b"], 0);
+    assert_eq!(dependents(&mut st.conn)["a"], 1);
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:RELATED_TO]->() RETURN count(*)"),
+        1
+    );
+    assert!(matches!(
+        graph::unlink_concepts(&mut st.conn, "c", "nope"),
+        Err(Error::UnknownConcept(_))
+    ));
+    assert!(matches!(
+        graph::unlink_concepts(&mut st.conn, "b", "b"),
+        Err(Error::SelfRequires(_))
+    ));
+
+    graph::retire_concept(&mut st.conn, "a", NOW).unwrap();
+    assert!(graph::unlink_concepts(&mut st.conn, "b", "a").unwrap());
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:REQUIRES]->() RETURN count(*)"),
+        0
+    );
+}
+
+#[test]
+fn concurrent_retires_conflict_on_the_graph_clock_and_retry() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("x", &[], &[]),
+            concept("y", &["x"], &[]),
+            concept("z", &["y"], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    let mut other = st._db.connect().unwrap();
+    let mut attempts = 0;
+    let mut b_result = None;
+    let a_result = graph::change(&mut st.conn, |conn| {
+        attempts += 1;
+        if attempts == 1 {
+            b_result = Some(graph::retire_concept(&mut other, "y", NOW));
+        }
+        queries::RETIRE_CONCEPT.run_applied(conn, params([("id", s("x")), ("now", s(NOW))]))?;
+        Ok(())
+    })
+    .map(|(_, n)| n);
+    assert_eq!(attempts, 2, "A conflicted on the graph clock and retried");
+    assert!(a_result.is_ok(), "{a_result:?}");
+    assert!(b_result.unwrap().is_ok());
+    assert!(retired_at(&mut st.conn, "x").is_some());
+    assert!(retired_at(&mut st.conn, "y").is_some());
+    assert_eq!(dependents(&mut st.conn)["z"], 0);
+    audit(&mut st.conn);
+}
+
+#[test]
+fn merge_drops_related_links_to_retired_concepts() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("src", &[], &[]),
+            concept("tgt", &[], &[]),
+            concept("aret", &[], &[]),
+            concept("trot", &[], &[]),
+            concept("live1", &[], &[]),
+            concept("wu", &[], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    // Stored RELATED_TO points at the smaller id: src->trot and src->wu leave src;
+    // aret->src and live1->src arrive at it. Retire one third party in each direction.
+    assert!(graph::link_concepts(&mut st.conn, "src", "trot").unwrap());
+    assert!(graph::link_concepts(&mut st.conn, "src", "wu").unwrap());
+    assert!(graph::link_concepts(&mut st.conn, "aret", "src").unwrap());
+    assert!(graph::link_concepts(&mut st.conn, "live1", "src").unwrap());
+    graph::retire_concept(&mut st.conn, "aret", NOW).unwrap();
+    graph::retire_concept(&mut st.conn, "trot", NOW).unwrap();
+
+    graph::merge_concepts(&mut st.conn, "src", "tgt").unwrap();
+
+    let mut pair = |a: &str, b: &str| {
+        count(
+            &mut st.conn,
+            &format!(
+                "MATCH (x:Concept {{id: '{a}'}})-[:RELATED_TO]-(y:Concept {{id: '{b}'}}) \
+                 RETURN count(*)"
+            ),
+        )
+    };
+    assert_eq!(
+        pair("tgt", "trot"),
+        0,
+        "no new RELATED_TO to a retired concept (out)"
+    );
+    assert_eq!(
+        pair("tgt", "aret"),
+        0,
+        "no new RELATED_TO to a retired concept (in)"
+    );
+    assert_eq!(
+        pair("tgt", "wu"),
+        1,
+        "the live related link still moves (out)"
+    );
+    assert_eq!(
+        pair("tgt", "live1"),
+        1,
+        "the live related link still moves (in)"
+    );
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:RELATED_TO]->() RETURN count(*)"),
+        2,
+        "the source's related edges to retired concepts were deleted, not moved"
+    );
+    audit(&mut st.conn);
+}

@@ -133,16 +133,36 @@ pub struct AddConceptsInput {
     pub concepts: Vec<ConceptInput>,
 }
 
-/// Two concept IDs for an explicit merge or related link.
+/// Two concept IDs for an explicit merge, related link or prerequisite unlink.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConceptPairInput {
-    /// Source concept (removed by merge).
+    /// Source concept (removed by merge; the dependent concept for unlink_concepts:
+    /// unlink_concepts(source, target) removes the edge source REQUIRES target).
     #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
     pub source: String,
-    /// Surviving concept for merge, or other endpoint for link.
+    /// Surviving concept for merge, other endpoint for link, or the prerequisite for unlink.
     #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
     pub target: String,
+}
+
+/// `remove_concept` (retire) and `restore_concept`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveConceptInput {
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub concept_id: String,
+    /// Report what retiring would change without changing anything (default false).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `restore_concept`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreConceptInput {
+    #[schemars(length(min = 1, max = 64), pattern(ID_PATTERN))]
+    pub concept_id: String,
 }
 
 /// One option of a multiple-choice question.
@@ -784,7 +804,10 @@ impl Tools {
                 Ok(graph::add_concepts(conn, &[], &concepts, &now)?)
             })
             .await?;
-        if !added.new_concepts.is_empty() || !added.new_edges.is_empty() {
+        if !added.new_concepts.is_empty()
+            || !added.new_edges.is_empty()
+            || !added.restored_concepts.is_empty()
+        {
             self.feed.publish(student, ChangeKind::Graph);
         }
         // Queue sync immediately; candidate matching is advisory, bounded and does not
@@ -804,13 +827,14 @@ impl Tools {
             json!({
                 "new_concepts": added.new_concepts.iter().map(concept).collect::<Vec<_>>(),
                 "existing_concepts": added.existing_concepts.iter().map(concept).collect::<Vec<_>>(),
+                "restored_concepts": added.restored_concepts.iter().map(concept).collect::<Vec<_>>(),
                 "new_requires": added.new_edges.iter().map(edge).collect::<Vec<_>>(),
                 "existing_requires": added.existing_edges.iter().map(edge).collect::<Vec<_>>(),
                 "dependents_changed": added.dependents_changed,
                 "duplicate_candidates": duplicates,
                 "duplicate_search": duplicate_search,
                 "embedding": if self.syncer.enabled() { "queued" } else { "off" },
-                "note": "existing concepts keep their stored name and description",
+                "note": "existing concepts keep their stored name and description; re-adding a retired concept's id restores it (see restored_concepts)",
             }),
             self.student_links(student),
         ))
@@ -839,9 +863,14 @@ impl Tools {
                 let eligible = self.with_store(student, move |conn| {
                     let _permit = check_permit;
                     crate::embed::check_contract(conn, &*check_embedder)?;
-                    let state = queries::VECTOR_EMBEDDING_STATE.run(conn, Default::default())?;
+                    // The same filtered snapshot duplicate_matches ranks from, so a guide whose
+                    // only embedded concepts are retired is not eligible (and no vector is
+                    // wasted embedding the new concepts). Its last column is the embedding
+                    // itself (a vector here, null when none), where vector_embedding_state
+                    // had a boolean.
+                    let state = queries::DUPLICATE_VECTOR_STATE.run(conn, Default::default())?;
                     Ok(state.rows.iter().any(|row| match (&row[0], &row[1], &row[2], &row[3], &row[4]) {
-                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Bool(true)) =>
+                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Vector { .. }) =>
                             !ids.contains(id.as_ref()) && text.as_ref() == crate::embed::concept_text(name, desc),
                         _ => false,
                     }))
@@ -907,6 +936,114 @@ impl Tools {
         }
         Ok(self.with_links(
             json!({"source": input.source, "target": input.target, "created": created}),
+            self.student_links(student),
+        ))
+    }
+
+    // remove_concept / restore_concept / unlink_concepts ----------------------------------------
+
+    /// Retires a concept (soft delete): it and its prerequisite edges stop counting everywhere
+    /// reads happen, while its questions, answers and history stay in the record. With
+    /// `dry_run` it only reports what would change and writes nothing.
+    pub async fn remove_concept(&self, student: &str, input: RemoveConceptInput) -> ToolResult {
+        check_id("concept", &input.concept_id)?;
+        let now = self.now()?;
+        let id = input.concept_id.clone();
+        let dry_run = input.dry_run;
+        let impact = if dry_run {
+            self.with_store(student, move |conn| Ok(graph::retire_impact(conn, &id)?))
+                .await?
+        } else {
+            let done = self
+                .with_writer(student, move |conn| {
+                    Ok(graph::retire_concept(conn, &id, &now)?)
+                })
+                .await?;
+            if !done.already_retired {
+                self.feed.publish(student, ChangeKind::Graph);
+            }
+            done
+        };
+        Ok(self.with_links(
+            json!({
+                "concept_id": impact.concept_id,
+                // A dry run reports the current state; a real run reports the new one.
+                "retired": !dry_run || impact.already_retired,
+                "already_retired": impact.already_retired,
+                "retired_at": impact.retired_at,
+                "dry_run": dry_run,
+                "dependents": impact.dependents,
+                "dependents_count": impact.dependents.len(),
+                "questions_count": impact.questions,
+                "answers_count": impact.answers,
+                "dependents_changed": impact.dependents_changed,
+                "warning": impact.warning,
+                "note": if dry_run {
+                    "dry run only: nothing was retired or changed"
+                } else if impact.already_retired {
+                    "already retired: nothing changed"
+                } else {
+                    "retired: the topic and its prerequisite edges no longer count, but its \
+                     questions, answers and history stay in the record; restore_concept brings \
+                     it back"
+                },
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    /// Brings a retired concept back: clears `retired_at` so it and its prerequisite edges count
+    /// again. Restoring a concept that is not retired is a harmless no-op.
+    pub async fn restore_concept(&self, student: &str, input: RestoreConceptInput) -> ToolResult {
+        check_id("concept", &input.concept_id)?;
+        let id = input.concept_id.clone();
+        let impact = self
+            .with_writer(student, move |conn| Ok(graph::restore_concept(conn, &id)?))
+            .await?;
+        if impact.restored {
+            self.feed.publish(student, ChangeKind::Graph);
+        }
+        Ok(self.with_links(
+            json!({
+                "concept_id": impact.concept_id,
+                "retired": false,
+                "restored": impact.restored,
+                "dependents": impact.dependents,
+                "dependents_count": impact.dependents.len(),
+                "dependents_changed": impact.dependents_changed,
+                "note": if impact.restored {
+                    "restored: the topic and its prerequisite edges count again"
+                } else {
+                    "not retired: nothing changed"
+                },
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    /// Removes one prerequisite link: `unlink_concepts(source, target)` removes the edge
+    /// `source REQUIRES target` (source is the dependent concept, target its prerequisite).
+    /// Related-to links are not touched. A missing edge is a harmless no-op (`removed: false`).
+    pub async fn unlink_concepts(&self, student: &str, input: ConceptPairInput) -> ToolResult {
+        check_id("concept", &input.source)?;
+        check_id("concept", &input.target)?;
+        let source = input.source.clone();
+        let target = input.target.clone();
+        let removed = self
+            .with_writer(student, move |conn| {
+                Ok(graph::unlink_concepts(conn, &source, &target)?)
+            })
+            .await?;
+        if removed {
+            self.feed.publish(student, ChangeKind::Graph);
+        }
+        Ok(self.with_links(
+            json!({
+                "source": input.source,
+                "target": input.target,
+                "removed": removed,
+                "note": "only the prerequisite link source-requires-target was removed; related links are untouched",
+            }),
             self.student_links(student),
         ))
     }
@@ -1083,6 +1220,8 @@ impl Tools {
             json!({
                 "question_id": q.id,
                 "concept_id": q.concept_id,
+                "concept_retired": q.retired_at.is_some(),
+                "concept_retired_at": q.retired_at,
                 "kind": q.kind.as_str(),
                 "prompt": q.prompt,
                 "choices": choices,
@@ -1296,6 +1435,8 @@ impl Tools {
             "name": r.name,
             "description": r.description,
             "status": r.status.as_str(),
+            "retired": r.retired,
+            "retired_at": r.retired_at,
             "dependents": r.dependents,
             "review_interval_days": r.review_interval_days,
             "last_correct_at": r.last_correct_at,
@@ -1622,16 +1763,22 @@ impl Tools {
 
     pub async fn progress(&self, student: &str, _input: ProgressInput) -> ToolResult {
         let now = self.now()?;
-        let (concepts, answers, questions, pending) = self
+        let (concepts, retired, answers, questions, pending) = self
             .with_store(student, move |conn| {
                 let concepts = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+                // Retired concepts are out of every count above; list_dependents still names
+                // them (with retired_at), which is how the retired total is reported.
+                let retired = rows::rows(&queries::LIST_DEPENDENTS.run(conn, Default::default())?)
+                    .iter()
+                    .filter(|c| !c["retired_at"].is_null())
+                    .count();
                 let answers = rows::rows(&queries::LIST_ANSWERS.run(conn, Default::default())?);
                 let questions = queries::LIST_QUESTIONS
                     .run(conn, Default::default())?
                     .rows
                     .len();
                 let pending = mastery::list_due_for_review(conn, &now)?.len();
-                Ok((concepts, answers, questions, pending))
+                Ok((concepts, retired, answers, questions, pending))
             })
             .await?;
         let mut by_status: BTreeMap<&str, usize> = [
@@ -1662,6 +1809,7 @@ impl Tools {
         let out = json!({
             "concepts": {
                 "total": concepts.len(),
+                "retired": retired,
                 "by_status": by_status,
             },
             "questions": questions,

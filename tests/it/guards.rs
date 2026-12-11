@@ -344,6 +344,7 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
             }
             "vector_search_keyword" => params([("text", s("k")), ("limit", Value::Int(5))]),
             "vector_read_embedding" => params([("id", s("k"))]),
+            "concept_retire_impact" => params([("id", s("k"))]),
             "recall" => params([
                 (
                     "embedding",
@@ -1467,6 +1468,8 @@ fn guarded_writes_never_refuse_silently() {
             "merge_related_between",
             "merge_delete",
             "link_related",
+            "retire_concept",
+            "restore_concept",
             "vector_set_embeddings",
         ]
     );

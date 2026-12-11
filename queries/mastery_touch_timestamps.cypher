@@ -2,7 +2,7 @@
 // (never moving a stored timestamp backward) according to the boolean flags.
 // Refuses an unknown concept, null parameters, or non-boolean flags.
 MATCH (c:Concept {id: $concept_id})
-WHERE $at IS NOT NULL
+WHERE c.retired_at IS NULL AND $at IS NOT NULL
   AND $set_last_correct IN [true, false]
   AND $set_mastered IN [true, false]
   AND $set_slipped IN [true, false]

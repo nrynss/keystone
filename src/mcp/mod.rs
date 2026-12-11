@@ -45,7 +45,7 @@ pub use tools::{Clock, Ids, ToolResult, Tools, wall_clock};
 use tools::{
     AddConceptsInput, AddMaterialInput, AddQuestionsInput, ConceptPairInput, GetQuestionInput,
     GradeFreeTextInput, HelpInput, ListInput, NextToStudyInput, ProgressInput, RecallInput,
-    SubmitAnswerInput, WhyInput,
+    RemoveConceptInput, RestoreConceptInput, SubmitAnswerInput, WhyInput,
 };
 
 /// What the server tells the client about itself (`initialize`'s `instructions`).
@@ -252,7 +252,9 @@ impl StudyServer {
     #[tool(
         description = "Add concepts to the student's concept graph, each with the concepts it requires \
         (prerequisites) and the materials it comes from. All or nothing; cycles are refused. \
-        Existing concepts are kept as they are. Similarity candidates are advisory; ask the student \
+        Existing concepts are kept as they are; re-adding a retired concept's id restores it. \
+        A concept added by mistake can be retired with remove_concept and brought back with \
+        restore_concept. Similarity candidates are advisory; ask the student \
         to confirm before merging or linking."
     )]
     async fn add_concepts(
@@ -278,6 +280,46 @@ impl StudyServer {
         Parameters(input): Parameters<ConceptPairInput>,
     ) -> CallToolResult {
         self.call_result(self.tools.link_concepts(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "Retire a concept that was added by mistake or is no longer needed: the topic \
+        and its prerequisite edges stop counting everywhere (it no longer appears in study lists or \
+        progress and no longer holds back topics built on it), but its questions, answers and \
+        history stay in the record, and restore_concept brings it straight back. Pass dry_run=true \
+        to see what would change (dependents, questions, answers) without changing anything; show \
+        that to the student first when other topics rest on it. Retiring an already-retired topic \
+        is a harmless no-op."
+    )]
+    async fn remove_concept(
+        &self,
+        Parameters(input): Parameters<RemoveConceptInput>,
+    ) -> CallToolResult {
+        self.call_result(self.tools.remove_concept(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "Restore a retired concept: it and its prerequisite edges count again. \
+        Restoring a topic that is not retired is a harmless no-op."
+    )]
+    async fn restore_concept(
+        &self,
+        Parameters(input): Parameters<RestoreConceptInput>,
+    ) -> CallToolResult {
+        self.call_result(self.tools.restore_concept(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "Remove one prerequisite link: unlink_concepts(source, target) removes the \
+        link saying source requires target (source is the topic built on target). Ask the student \
+        first when it changes what they need to learn. Related links are not touched; removing a \
+        link that is not there is a harmless no-op."
+    )]
+    async fn unlink_concepts(
+        &self,
+        Parameters(input): Parameters<ConceptPairInput>,
+    ) -> CallToolResult {
+        self.call_result(self.tools.unlink_concepts(&self.student, input).await)
     }
 
     #[tool(

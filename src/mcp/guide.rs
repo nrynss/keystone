@@ -16,7 +16,7 @@
 //! `web/src/lib/format.ts` (#58): topics, Practising / Ready to start / Not ready yet /
 //! Mastered, "needs practice again", and answers that count toward mastery.
 //!
-//! When topic deletion or retiring lands (#53), only [`MISTAKES`] needs to change here.
+//! Retiring topics landed in #53; only [`MISTAKES`] changed for it.
 
 use serde_json::{Value as Json, json};
 
@@ -106,15 +106,17 @@ browser showing today\u{2019}s topics, your progress group by group, and what ea
 still needs. Your assistant shows you its link as a clickable link when it mentions your \
 progress; use the link in a tool result rather than typing an address yourself.";
 
-/// Mistakes. Honest today: there is no way to delete a topic yet (#53 is not built), so the
-/// advice is merge-if-duplicate or leave it. `graph::merge_concepts` consolidates a topic
-/// into another, keeping the surviving topic's progress and moving its questions, history,
-/// materials and edges across.
-pub const MISTAKES: &str = "If a topic was added by mistake, you cannot delete a topic yet. \
-If it is a duplicate of another topic, ask your assistant to merge it into the right one: \
-the right topic keeps its progress, and the questions and answers move across to it. If it \
-is a topic you do not need, just leave it where it is \u{2014} an unused topic does not \
-block anything on its own.";
+/// Mistakes. A topic added by mistake can be retired (#53): it leaves the study lists and
+/// progress and stops holding back topics built on it, its questions and answers stay in the
+/// record, and it can be brought back. A duplicate is merged instead:
+/// `graph::merge_concepts` consolidates a topic into another, keeping the surviving topic's
+/// progress and moving its questions, history, materials and edges across.
+pub const MISTAKES: &str = "If a topic was added by mistake, you can retire it: ask your \
+assistant to retire the topic, and it stops appearing in your study lists and progress and no \
+longer holds back topics built on it. Its questions and answers stay in your record, and you \
+can bring the topic back any time if it turns out to be needed. If it is a duplicate of \
+another topic, ask your assistant to merge it into the right one instead: the right topic \
+keeps its progress, and the questions and answers move across to it.";
 
 /// The `help` topics, in order.
 pub const TOPICS: [&str; 5] = ["start", "daily", "mastery", "dashboard", "mistakes"];

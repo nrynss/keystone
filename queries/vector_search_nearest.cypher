@@ -5,5 +5,6 @@
 MATCH (c:Concept)
 SEARCH c IN (VECTOR INDEX concept_embedding FOR vector($embedding, $dim, FLOAT32) LIMIT $limit)
   SCORE AS score
+WHERE c.retired_at IS NULL
 RETURN c.id AS id, c.name AS name, c.description AS description, c.status AS status, score
 ORDER BY score DESC, id

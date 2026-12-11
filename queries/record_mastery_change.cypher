@@ -8,7 +8,7 @@
 // may be null). The fields beyond reason are the ladder's inputs (T2.2, T2.3): score,
 // distinct_questions, distinct_days, spread_met, cooldown_until.
 MATCH (c:Concept {id: $concept_id}), (meta:Meta {key: 'keystone'})
-WHERE $at IS NOT NULL
+WHERE c.retired_at IS NULL AND $at IS NOT NULL
   AND $to IN ['not_started', 'seen', 'practising', 'mastered', 'slipped', 'due']
   AND $score IS NOT NULL AND $distinct_questions IS NOT NULL
   AND $distinct_days IS NOT NULL AND $spread_met IS NOT NULL
