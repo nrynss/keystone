@@ -373,7 +373,9 @@ deployment, but deployment does not enable or start the timer. The configured pr
 bucket lifecycle deletes objects 14 days after upload. End-to-end hosted restore has not yet
 been demonstrated.
 
-The host needs `age`, `curl` with AWS SigV4 support and `tar`. The service reads the R2
+The host needs `age`, `curl` with AWS SigV4 support, `tar` and util-linux `setpriv` at
+`/usr/bin/setpriv`. The service switches to uid/gid 65532 with `setpriv`, so no matching host
+account or NSS entry is needed. It reads the R2
 credentials and EU endpoint from `/etc/keystone/secrets/r2-backup` and the public recipient
 from `/etc/keystone/backup.conf`:
 

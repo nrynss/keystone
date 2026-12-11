@@ -5,11 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=65532
-Group=65532
 EnvironmentFile=/etc/keystone/secrets/r2-backup
 EnvironmentFile=/etc/keystone/backup.conf
-ExecStart=/srv/keystone/deploy/backup-upload.sh
+ExecStart=/usr/bin/setpriv --reuid=65532 --regid=65532 --clear-groups /srv/keystone/deploy/backup-upload.sh
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
