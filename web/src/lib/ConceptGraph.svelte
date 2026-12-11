@@ -16,6 +16,10 @@
   // would send a signed-out visitor to sign-in. `nodeStyle` picks the compact pill
   // (name inside the node, the default on both surfaces) or the dot with its label
   // beside it; see layoutTopicMap in format.ts for the geometry of both.
+  // `highlightedNodeIds`/`highlightedEdgeKeys` (the /relate page, #75) name one path to
+  // draw at full strength while everything else dims, like the hover dimming below;
+  // edge keys are "from->to" in the input Edge convention. Both default to empty, which
+  // leaves every other surface exactly as it was.
   let {
     concepts,
     edges,
@@ -24,7 +28,9 @@
     selected,
     interactive = true,
     nodeStyle = "pill",
-    instanceId
+    instanceId,
+    highlightedNodeIds = [],
+    highlightedEdgeKeys = []
   }: {
     concepts: ConceptSummary[];
     edges: Edge[];
@@ -34,6 +40,8 @@
     interactive?: boolean;
     nodeStyle?: TopicMapNodeStyle;
     instanceId?: string;
+    highlightedNodeIds?: string[];
+    highlightedEdgeKeys?: string[];
   } = $props();
 
   const layout = $derived(layoutTopicMap(concepts, edges, { nodeStyle }));
@@ -62,10 +70,21 @@
     }
     return out;
   });
+  const highlightedNodes = $derived(new Set(highlightedNodeIds));
+  const highlightedEdges = $derived(new Set(highlightedEdgeKeys));
+  // A laid-out edge runs source (prerequisite) -> target (dependent); its input key is
+  // the reverse, "dependent->prerequisite", matching the Edge[] convention above.
+  const isHighlightedEdge = (source: string, target: string) => highlightedEdges.has(`${target}->${source}`);
   const isDim = (id: string) =>
     activeId !== null && id !== activeId && !(neighbours.get(activeId)?.has(id) ?? false);
+  // The static path highlight pales off-path node shapes only, never their text: a dimmed
+  // label fails colour-contrast checks (axe), while a pale shape still reads as “not on
+  // the path”. Hover dimming above stays whole-node, as on the dashboard.
+  const isPathDim = (id: string) => highlightedNodes.size > 0 && !highlightedNodes.has(id);
   const isEdgeDim = (source: string, target: string) =>
-    activeId !== null && source !== activeId && target !== activeId;
+    !isHighlightedEdge(source, target) &&
+    ((highlightedEdges.size > 0 && !isHighlightedEdge(source, target)) ||
+      (activeId !== null && source !== activeId && target !== activeId));
 
   // Dependents now only thicken the outline a little (and grow a dot from 6px to
   // 10px; see format.ts) instead of ballooning the node's size. The count itself
@@ -177,21 +196,25 @@
           <path
             class="edge"
             class:dim={isEdgeDim(edge.source, edge.target)}
+            class:highlighted={isHighlightedEdge(edge.source, edge.target)}
             d={edge.path}
             marker-end={`url(#${markerId})`}
             data-source={edge.source}
             data-target={edge.target}
+            data-highlighted={isHighlightedEdge(edge.source, edge.target) || undefined}
           />
         {/each}
         {#each group.nodes as node (node.id)}
           {#if interactive}
             <a
               class:dim={isDim(node.id)}
+              class:path-dim={isPathDim(node.id)}
               href={`/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(node.id)}`}
               aria-label={nodeLabel(node)}
               aria-current={selected === node.id ? "true" : undefined}
               data-testid={`graph-node-${node.id}`}
               data-risk={risk.has(node.id)}
+              data-highlighted={highlightedNodes.has(node.id) || undefined}
               onmouseenter={() => (hoverId = node.id)}
               onmouseleave={() => {
                 if (hoverId === node.id) hoverId = null;
@@ -215,7 +238,14 @@
               {@render nodeBody(node, dependentStroke(node, maxDependents))}
             </a>
           {:else}
-            <g data-testid={`graph-node-${node.id}`} data-risk={risk.has(node.id)} aria-label={nodeLabel(node)}>
+            <g
+              class:dim={isDim(node.id)}
+              class:path-dim={isPathDim(node.id)}
+              data-testid={`graph-node-${node.id}`}
+              data-risk={risk.has(node.id)}
+              data-highlighted={highlightedNodes.has(node.id) || undefined}
+              aria-label={nodeLabel(node)}
+            >
               {@render nodeBody(node, dependentStroke(node, maxDependents))}
             </g>
           {/if}
@@ -239,6 +269,8 @@
      (see the contrast gate in theme.test.ts), comfortably past the 3:1 non-text
      target for edges and arrowheads; the old --line edge colour did not. */
   .edge { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+  .edge.highlighted { stroke-width: 3; }
+  [data-highlighted="true"] .node-shape { stroke: var(--accent); }
   .arrow-head { fill: var(--accent); }
   .node-shape { stroke: var(--dim); stroke-width: 1.5; }
   /* Status: fill and border together, a progression from empty to solid green (app.css
@@ -253,6 +285,7 @@
   .legend i.risk { stroke: var(--stop); border-color: var(--stop); background: var(--stop-soft); }
   text { fill: var(--text); font-size: 12.5px; }
   .dim { opacity: .18; }
+  .path-dim .node-shape { fill: var(--surface); stroke: var(--faint); }
   a:hover .node-shape, a[aria-current="true"] .node-shape { stroke: var(--accent); stroke-width: 3.5; }
   a:focus-visible { outline: none; }
   a:focus-visible .node-shape { stroke: var(--accent); stroke-width: 3.5; stroke-dasharray: 3 2; filter: drop-shadow(0 0 3px var(--accent)); }

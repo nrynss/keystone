@@ -1,22 +1,26 @@
 <script lang="ts">
   /**
-   * The store schema (docs/graph-model.md), drawn simply: the five node kinds that hold
-   * your study data, and the edges between them. Three further kinds are not drawn: Meta
-   * and GraphClock hold store bookkeeping, and AnswerKey holds one question's answer key
-   * (reached only through HAS_KEY). Colours are theme tokens only. The same information
-   * is in the list under the diagram for anyone who cannot read the drawing.
+   * The store schema (docs/graph-model.md), drawn simply: the six node kinds that hold
+   * your study data (Subject joined the drawing with #59), and the edges between them.
+   * Three further kinds are not drawn: Meta and GraphClock hold store bookkeeping, and
+   * AnswerKey holds one question's answer key (reached only through HAS_KEY, also not
+   * drawn; the RELATED_TO links between concepts are not drawn either). Colours are theme
+   * tokens only. The same information is in the list under the diagram for anyone who
+   * cannot read the drawing.
    */
   const nodes = [
     { id: "material", label: "Material", x: 12, y: 78 },
     { id: "concept", label: "Concept", x: 196, y: 78 },
     { id: "question", label: "Question", x: 380, y: 78 },
     { id: "answer", label: "Answer", x: 564, y: 78 },
+    { id: "subject", label: "Subject", x: 196, y: 188 },
     { id: "change", label: "MasteryChange", x: 380, y: 188 }
   ] as const;
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const edges = [
     { from: "concept", to: "material", label: "from material" },
     { from: "concept", to: "concept", label: "requires (prerequisite)" },
+    { from: "concept", to: "subject", label: "in subject" },
     { from: "question", to: "concept", label: "tests" },
     { from: "answer", to: "question", label: "answers" },
     { from: "change", to: "concept", label: "of" },
@@ -31,12 +35,12 @@
   <svg viewBox="0 0 740 268" width="740" height="268" role="img" aria-labelledby="schema-title schema-desc">
     <title id="schema-title">One Relate file per student: nodes and edges</title>
     <desc id="schema-desc">
-      Material, Concept, Question, Answer and MasteryChange nodes — the five kinds that
-      hold your study data; three further kinds are not drawn: two bookkeeping nodes (Meta
-      and GraphClock) and AnswerKey, which holds one question's answer key. A concept comes
-      from a material and requires other concepts first. A question tests a concept. An
-      answer answers a question. A mastery change records a status change for a concept,
-      backed by answering evidence.
+      Material, Concept, Question, Answer, Subject and MasteryChange nodes — the six kinds
+      that hold your study data; three further kinds are not drawn: two bookkeeping nodes
+      (Meta and GraphClock) and AnswerKey, which holds one question's answer key. A concept
+      comes from a material, belongs to a subject and requires other concepts first. A
+      question tests a concept. An answer answers a question. A mastery change records a
+      status change for a concept, backed by answering evidence.
     </desc>
     {#each edges as edge (edge.label)}
       {@const a = byId.get(edge.from)!}
@@ -44,6 +48,9 @@
       {#if edge.from === edge.to}
         <path d="M {a.x + 30} {a.y} q 45 -42 90 0" fill="none" />
         <text class="edge-label" x={a.x + 75} y={a.y - 30} text-anchor="middle">{edge.label}</text>
+      {:else if edge.from === "concept" && edge.to === "subject"}
+        <path d="M {a.x + 40} {a.y + boxH} L {b.x + 40} {b.y}" fill="none" />
+        <text class="edge-label" x={a.x + 88} y={162} text-anchor="middle">in subject</text>
       {:else if edge.from === "change" && edge.to === "answer"}
         <path d="M {a.x + boxW} {a.y + 22} L {b.x} {b.y + 22}" fill="none" />
         <text class="edge-label" x={548} y={150} text-anchor="middle">evidence</text>
@@ -65,9 +72,10 @@
   <li><span class="num">Concept</span> — a topic; it <span class="num">requires</span> earlier topics first.</li>
   <li><span class="num">Question</span> — tests one concept; its answer key is held in an <span class="num">AnswerKey</span> node and shown only after an answer.</li>
   <li><span class="num">Answer</span> — answers a question, exactly as given.</li>
+  <li><span class="num">Subject</span> — the one subject a concept belongs to (its <span class="num">IN_SUBJECT</span> edge): a course, a language, a topic area.</li>
   <li><span class="num">MasteryChange</span> — a status change for a concept, backed by the answers that caused it (the <span class="num">EVIDENCE</span> edge).</li>
 </ul>
-<p class="note">Three more node kinds are not drawn: <span class="num">Meta</span> (the store's schema version, embedding contract, time zone and counters) and <span class="num">GraphClock</span> (bumped on every graph change) hold bookkeeping, and <span class="num">AnswerKey</span> holds one question's answer key, reached only through its <span class="num">HAS_KEY</span> edge.</p>
+<p class="note">Three more node kinds are not drawn: <span class="num">Meta</span> (the store's schema version, embedding contract, time zone and counters) and <span class="num">GraphClock</span> (bumped on every graph change) hold bookkeeping, and <span class="num">AnswerKey</span> holds one question's answer key, reached only through its <span class="num">HAS_KEY</span> edge. The <span class="num">RELATED_TO</span> links between concepts are not drawn either.</p>
 
 <style>
   .diagram-scroll {
