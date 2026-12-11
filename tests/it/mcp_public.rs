@@ -3691,7 +3691,9 @@ async fn rmcp_client_signs_in_by_email_and_lands_in_its_own_store() {
         "the consent page: {html}"
     );
     assert!(
-        html.contains("Signed in with email as <strong>Ann@school.edu</strong>"),
+        html.contains(
+            "Signed in with email as <strong><!--email_off-->Ann@school.edu<!--/email_off--></strong>"
+        ),
         "{html}"
     );
     assert!(html.contains(&id), "{html}");
@@ -3758,7 +3760,10 @@ async fn the_dashboard_signs_in_by_email() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("<strong>bea@uni.example</strong>"), "{page}");
+    assert!(
+        page.contains("<strong><!--email_off-->bea@uni.example<!--/email_off--></strong>"),
+        "{page}"
+    );
     p.server.shutdown().await.unwrap();
 }
 
@@ -3964,9 +3969,12 @@ async fn snapshot(
 }
 
 /// The parts of the code page that depend on the request, blanked: the CSRF token and the
-/// address typed.
+/// address typed, in both spellings the page carries it: raw in the text (inside the
+/// `email_off` comments) and with its `@` entity-encoded in the resend field's value.
 fn blank(html: &str, csrf: &str, address: &str) -> String {
-    html.replace(csrf, "CSRF").replace(address, "ADDRESS")
+    html.replace(csrf, "CSRF")
+        .replace(address, "ADDRESS")
+        .replace(&address.replace('@', "&#64;"), "ADDRESS")
 }
 
 /// Done when: responses do not reveal whether an address is registered (or allowed, or at its

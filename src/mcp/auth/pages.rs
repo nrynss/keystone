@@ -87,6 +87,24 @@ fn csp_hash(s: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(s.as_bytes())))
 }
 
+/// Wraps already-escaped text in Cloudflare's email-obfuscation opt-out comments, so
+/// Scrape Shield leaves an address it would otherwise rewrite to `[email protected]`
+/// (these pages' CSP blocks the script that would decode it back, leaving the
+/// confirmation on the delete page unusable and addresses unreadable). The comments
+/// never render. Takes escaped text: callers `esc()` first, as everywhere here.
+fn email_off(escaped: &str) -> String {
+    format!("<!--email_off-->{escaped}<!--/email_off-->")
+}
+
+/// The attribute form of [`email_off`] for an already-escaped address echoed in a
+/// `value="…"`: opt-out comments inside an attribute value would become part of the
+/// value, so the `@` is entity-encoded instead. The HTML parser decodes `&#64;` back
+/// to `@` (the displayed and submitted value is the address), while the raw markup
+/// holds no `local@domain` pattern for the obfuscator to match.
+fn email_off_attr(escaped: &str) -> String {
+    escaped.replace('@', "&#64;")
+}
+
 /// HTML-escapes text and attribute values.
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -223,7 +241,7 @@ pub fn choose(
          code</button></div></form></section></div>\
          <p class=\"hint\">A GitHub account and an email address are separate students here, \
          each with its own study record.</p>",
-        email = esc(email),
+        email = email_off_attr(&esc(email)),
     );
     let action = match github_origin {
         Some(o) if github => format!("'self' {o}"),
@@ -269,9 +287,10 @@ pub fn code_entry(
          </div></form>\
          <form method=\"post\" action=\"{base}/auth/email\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-         <input type=\"hidden\" name=\"email\" value=\"{address}\">\
+         <input type=\"hidden\" name=\"email\" value=\"{address_attr}\">\
          <div class=\"actions\"><button type=\"submit\">Send a new code</button></div></form>",
-        address = esc(address),
+        address = email_off(&esc(address)),
+        address_attr = email_off_attr(&esc(address)),
     );
     page(StatusCode::OK, "Enter your code", &body, "'self'")
 }
@@ -434,7 +453,7 @@ pub fn consent(
             Identity::Github(_) => "GitHub",
             Identity::Email(_) => "email",
         },
-        login = esc(&user.label()),
+        login = email_off(&esc(&user.label())),
         account = esc(&user.store_id()),
         base = esc(&settings.base),
         csrf = esc(csrf),
@@ -450,7 +469,7 @@ pub fn delete_account(settings: &Settings, name: &str, csrf: &str) -> Response {
     let retention = deletion_retention(settings);
     let body = format!(
         "<h1>Delete my account</h1><p>This removes your account and study data. {retention} See the <a href=\"/privacy\">privacy page</a> for details.</p><p>Type <strong>{}</strong> exactly to confirm.</p><form method=\"post\" action=\"{}/auth/account/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label for=\"confirmation\">Name or email</label><input id=\"confirmation\" name=\"confirmation\" required><div class=\"actions\"><button class=\"primary\" type=\"submit\">Delete my account</button></div></form>",
-        esc(name),
+        email_off(&esc(name)),
         esc(&settings.base),
         esc(csrf)
     );
@@ -484,7 +503,7 @@ pub fn logout(settings: &Settings, login: Option<&str>, csrf: &str) -> Response 
     let who = login
         .map(|l| {
             let at = if l.contains('@') { "" } else { "@" };
-            format!(" as <strong>{at}{}</strong>", esc(l))
+            format!(" as <strong>{at}{}</strong>", email_off(&esc(l)))
         })
         .unwrap_or_default();
     page(
@@ -980,7 +999,7 @@ mod tests {
         // The signed-in account, in the shape other pages' readers look for.
         assert!(body.contains("Your account"), "{body}");
         assert!(
-            body.contains("Signed in with GitHub as <strong>@"),
+            body.contains("Signed in with GitHub as <strong><!--email_off-->@"),
             "{body}"
         );
         // The form's fields and semantics are unchanged; the error names its field.
@@ -1058,8 +1077,9 @@ mod tests {
         );
         assert!(body.contains("Continue with GitHub"), "{body}");
         assert!(body.contains("Email me a code"), "{body}");
-        // The address is an attribute value: a quote in it is escaped.
-        assert!(body.contains("value=\"a&quot;b@b.edu\""), "{body}");
+        // The address is an attribute value: a quote in it is escaped, and the `@` is
+        // entity-encoded (see `email_off_attr`), never a raw `local@domain` pattern.
+        assert!(body.contains("value=\"a&quot;b&#64;b.edu\""), "{body}");
         assert!(body.contains("aria-describedby=\"email-error\""), "{body}");
         assert!(body.contains("id=\"email-error\" role=\"alert\""), "{body}");
         assert!(body.contains("&lt;x&gt;nope&lt;/x&gt;"), "{body}");
@@ -1088,7 +1108,7 @@ mod tests {
             "name=\"csrf\" value=\"tok\"",
             "action=\"https://keystone.example/auth/email/verify\"",
             "action=\"https://keystone.example/auth/email\"",
-            "name=\"email\" value=\"&lt;a@b.edu&gt;\"",
+            "name=\"email\" value=\"&lt;a&#64;b.edu&gt;\"",
         ] {
             assert!(body.contains(attr), "{attr}: {body}");
         }
@@ -1121,13 +1141,113 @@ mod tests {
 
         let (_, body) = rendered(logout(&s, Some("<ann>"), "tok")).await;
         assert!(
-            body.contains("You are signed in as <strong>@&lt;ann&gt;</strong>."),
+            body.contains(
+                "You are signed in as <strong>@<!--email_off-->&lt;ann&gt;<!--/email_off--></strong>."
+            ),
             "{body}"
         );
         let (_, body) = rendered(logout(&s, Some("ann@b.edu"), "tok")).await;
         assert!(
-            body.contains("You are signed in as <strong>ann@b.edu</strong>."),
+            body.contains(
+                "You are signed in as <strong><!--email_off-->ann@b.edu<!--/email_off--></strong>."
+            ),
             "{body}"
         );
+    }
+
+    /// Removes every `<!--email_off-->…<!--/email_off-->` span, leaving the rest of the page.
+    fn without_email_off(body: &str) -> String {
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some(start) = rest.find("<!--email_off-->") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + "<!--email_off-->".len()..];
+            let end = after
+                .find("<!--/email_off-->")
+                .expect("a closing email_off comment");
+            rest = &after[end + "<!--/email_off-->".len()..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[tokio::test]
+    async fn every_displayed_address_is_opted_out_of_cloudflare_obfuscation() {
+        let s = settings();
+        let address = "ann@example.com";
+        let wrapped = format!("<!--email_off-->{address}<!--/email_off-->");
+        // Each text-node display of an address: exactly one wrapped occurrence, and the
+        // address nowhere else unwrapped once the wrapped spans are removed.
+        let (_, delete_body) = rendered(delete_account(&s, address, "tok")).await;
+        let (_, code_body) = rendered(code_entry(&s, "tok", address, 10, None)).await;
+        let (_, consent_body) = rendered(consent(
+            &s,
+            &request("Test client", "dcr", "c1", "https://client.example/cb"),
+            &Identity::Email(super::super::EmailUser {
+                address: address.into(),
+            }),
+            "tok",
+            "UTC",
+            None,
+        ))
+        .await;
+        let (_, logout_body) = rendered(logout(&s, Some(address), "tok")).await;
+        for (name, body) in [
+            ("delete_account", delete_body),
+            ("code_entry", code_body),
+            ("consent (email)", consent_body),
+            ("logout (email)", logout_body),
+        ] {
+            assert_eq!(body.matches(&wrapped).count(), 1, "{name}: {body}");
+            assert!(
+                !without_email_off(&body).contains(address),
+                "{name} shows {address} unwrapped: {body}"
+            );
+        }
+        // Login displays that may be a GitHub login are wrapped unconditionally too
+        // (invisible for a non-address): consent's `@login` label and logout's login.
+        let (_, body) = rendered(consent(
+            &s,
+            &request("Test client", "dcr", "c1", "https://client.example/cb"),
+            &github(1, "ann"),
+            "tok",
+            "UTC",
+            None,
+        ))
+        .await;
+        assert!(
+            body.contains("<!--email_off-->@ann<!--/email_off-->"),
+            "{body}"
+        );
+        let (_, body) = rendered(logout(&s, Some("ann"), "tok")).await;
+        assert!(
+            body.contains("<strong>@<!--email_off-->ann<!--/email_off--></strong>"),
+            "{body}"
+        );
+        // Attributes cannot hold comments, so an echoed address there has its `@`
+        // entity-encoded instead: no raw address pattern remains anywhere on the page.
+        let (_, body) = rendered(choose(&s, "tok", false, None, None, address)).await;
+        assert_eq!(body.matches(&wrapped).count(), 0, "choose: {body}");
+        assert!(
+            body.contains("value=\"ann&#64;example.com\""),
+            "choose: {body}"
+        );
+        assert!(!body.contains(address), "choose: {body}");
+        let (_, body) = rendered(code_entry(&s, "tok", address, 10, None)).await;
+        assert!(
+            body.contains("name=\"email\" value=\"ann&#64;example.com\""),
+            "code_entry resend field: {body}"
+        );
+        assert!(
+            !without_email_off(&body).contains(address),
+            "code_entry resend field unwrapped: {body}"
+        );
+        // Hostile markup in the confirmation name stays escaped inside the opt-out span.
+        let (_, body) = rendered(delete_account(&s, "<b>ann@example.com</b>", "tok")).await;
+        assert!(
+            body.contains("<!--email_off-->&lt;b&gt;ann@example.com&lt;/b&gt;<!--/email_off-->"),
+            "{body}"
+        );
+        assert!(!body.contains("<b>ann"), "{body}");
     }
 }
