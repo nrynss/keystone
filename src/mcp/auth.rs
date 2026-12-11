@@ -1063,6 +1063,7 @@ pub struct Auth {
     email_check_ip_limit: Limiter,
     email_check_flow_limit: Limiter<String>,
     email_daily: email::DailyCount,
+    email_send_failures: std::sync::atomic::AtomicU64,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
@@ -1167,6 +1168,7 @@ impl Auth {
             email_check_ip_limit: Limiter::new(cfg.limits.clamped().email_checks),
             email_check_flow_limit: Limiter::new(cfg.limits.clamped().email_checks_per_flow),
             email_daily: email::DailyCount::default(),
+            email_send_failures: std::sync::atomic::AtomicU64::new(0),
             logouts: tokio::sync::broadcast::channel(1024).0,
             session_recheck: cfg.session_recheck,
             closing: CancellationToken::new(),
@@ -1562,11 +1564,12 @@ async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
 }
 
 /// `GET /healthz`: `{"status": "ok", "version", "commit"}`.
-async fn healthz() -> Response {
+async fn healthz(State(auth): State<Arc<Auth>>) -> Response {
     axum::Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "commit": COMMIT,
+        "email_send_failures": auth.email_send_failures.load(std::sync::atomic::Ordering::Relaxed),
     }))
     .into_response()
 }

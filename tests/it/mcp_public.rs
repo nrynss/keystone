@@ -3444,6 +3444,7 @@ struct FakeResend {
     sent: Mutex<Vec<Json>>,
     /// How long each send takes, in milliseconds.
     delay_ms: AtomicU64,
+    fail: std::sync::atomic::AtomicBool,
 }
 
 async fn resend_emails(
@@ -3459,6 +3460,9 @@ async fn resend_emails(
             axum::Json(json!({"statusCode": 401, "name": "missing_api_key", "message": "no"})),
         )
             .into_response();
+    }
+    if r.fail.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let delay = r.delay_ms.load(Ordering::SeqCst);
     if delay > 0 {
@@ -3616,6 +3620,32 @@ async fn email_leg(
 
 fn em(address: &str) -> String {
     keystone::mcp::auth::email::store_id(&keystone::mcp::auth::email::normalize(address).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_email_send_is_visible_on_healthz() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, resend) = start_email(dir.path(), |_| {}).await;
+    resend.fail.store(true, Ordering::SeqCst);
+    let login = format!("{}/auth/login", p.base);
+    let (_, response) = ask_code(&p, &Browser::new(&p), &login, "failure@uni.example").await;
+    assert_eq!(response.status(), 200);
+    for _ in 0..100 {
+        let health: Json = p
+            .http
+            .get(format!("{}/healthz", p.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if health["email_send_failures"] == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("failed email send was not counted");
 }
 
 /// Done when: an email sign-in completes end to end through rmcp's OAuth client and lands in

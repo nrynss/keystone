@@ -574,10 +574,13 @@ pub async fn send(
         let to = address.clone();
         let host = auth.settings.host.clone();
         let account = account.clone();
+        let auth = auth.clone();
         tokio::spawn(async move {
             match resend.send_code(&to, &code, &host, minutes).await {
                 Ok(()) => tracing::info!(account = %account, "email sign-in code sent"),
                 Err(e) => {
+                    auth.email_send_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(account = %account, error = %e, "email sign-in code not sent")
                 }
             }
