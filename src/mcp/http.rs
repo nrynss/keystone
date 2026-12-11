@@ -334,9 +334,9 @@ impl McpHttp {
         assert!(opts.max_sessions > 0, "max_sessions must be at least 1");
         let cancel = CancellationToken::new();
         let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
-        let deletions = match &mode {
-            Mode::Public(auth) => Some(auth.subscribe_account_deletions()),
-            Mode::Loopback { .. } => None,
+        let (deletions, deletion_auth) = match &mode {
+            Mode::Public(auth) => (Some(auth.subscribe_account_deletions()), Some(auth.clone())),
+            Mode::Loopback { .. } => (None, None),
         };
         let service = StreamableHttpService::new(
             move || Ok(StudyServer::per_request(tools.clone())),
@@ -360,18 +360,20 @@ impl McpHttp {
                 init_locks: WriterLocks::default(),
             }),
         };
-        if let Some(mut deletions) = deletions
+        if let (Some(mut deletions), Some(deletion_auth)) = (deletions, deletion_auth)
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let sessions = http.state.sessions.clone();
             runtime.spawn(async move {
                 loop {
                     match deletions.recv().await {
-                        Ok(account) => sessions.close_account(&account).await,
+                        Ok((account, generation)) => {
+                            sessions.close_account_before(&account, generation).await
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // A lagged receiver cannot know which sessions must be invalidated;
-                            // closing every owned session restores a safe empty state.
-                            sessions.close_all().await;
+                            // Reconcile against current per-account generations so a lost event
+                            // never closes a session established after a deletion completed.
+                            sessions.close_stale_generations(&deletion_auth).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -840,6 +842,7 @@ fn too_many_sessions() -> Response {
 mod sessions {
     //! `rmcp`'s in-memory session manager with a hard cap on live sessions.
 
+    use super::Auth;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
@@ -1017,13 +1020,16 @@ mod sessions {
             }
         }
 
-        /// Ends every transport owned by an account after successful account deletion.
-        pub async fn close_account(&self, account: &str) {
+        /// Ends transports older than the deletion generation; fresh sessions can survive if
+        /// they registered before this asynchronous cleanup event is handled.
+        pub async fn close_account_before(&self, account: &str, generation: u64) {
             let ids: Vec<SessionId> = self
                 .owners()
                 .map
                 .iter()
-                .filter(|(_, (owner, _, _, _))| owner == account)
+                .filter(|(_, (owner, session_generation, _, _))| {
+                    owner == account && *session_generation < generation
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
@@ -1031,8 +1037,16 @@ mod sessions {
             }
         }
 
-        pub async fn close_all(&self) {
-            let ids: Vec<SessionId> = self.owners().map.keys().cloned().collect();
+        pub async fn close_stale_generations(&self, auth: &Auth) {
+            let ids: Vec<SessionId> = self
+                .owners()
+                .map
+                .iter()
+                .filter(|(_, (account, generation, _, _))| {
+                    *generation < auth.session_generation(account)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
             for id in ids {
                 let _ = SessionManager::close_session(self, &id).await;
             }
@@ -1198,6 +1212,26 @@ mod sessions {
             tokio::time::sleep(Duration::from_millis(40)).await;
             assert_eq!(sessions.count(), 0);
             assert!(sessions.owner(&id).is_none());
+        }
+
+        #[tokio::test]
+        async fn delayed_deletion_cleanup_keeps_fresh_generation() {
+            let sessions = Arc::new(BoundedSessions::new(3, Duration::from_secs(3600)));
+            let shutdown = CancellationToken::new();
+            for (id, generation) in [("old", 0), ("fresh", 1)] {
+                let id: SessionId = id.into();
+                lock(&sessions.slots).live.insert(id.clone());
+                sessions.set_owner(
+                    &id,
+                    "gh-1".into(),
+                    generation,
+                    Duration::from_secs(3600),
+                    shutdown.clone(),
+                );
+            }
+            sessions.close_account_before("gh-1", 1).await;
+            assert!(sessions.owner("old").is_none());
+            assert_eq!(sessions.generation("fresh"), Some(1));
         }
     }
 }

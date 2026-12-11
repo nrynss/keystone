@@ -4842,15 +4842,17 @@ async fn account_delete_requires_session_csrf_and_exact_name() {
     )
     .await;
     assert_eq!(old_session.status(), StatusCode::NOT_FOUND);
-    let fresh_mcp_session =
-        post_mcp(&p, &[("authorization", &format!("Bearer {fresh_access}"))]).await;
-    assert!(fresh_mcp_session.status().is_success());
+    assert!(!dir.path().join("gh-101.rl").exists());
+    let fresh_mcp = mcp(&p, &fresh_access).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let fresh_progress = call_raw(&fresh_mcp, "progress", json!({})).await;
+    assert_ne!(fresh_progress.is_error, Some(true));
     let fresh = Browser::new(&p);
     dashboard_login(&p, &fresh, (101, "alice")).await;
     assert_eq!(
         fresh.get(&format!("{}/auth/me", p.base)).await.status(),
         200
     );
-    assert!(!dir.path().join("gh-101.rl").exists());
+    assert!(dir.path().join("gh-101.rl").exists());
     p.server.shutdown().await.unwrap();
 }

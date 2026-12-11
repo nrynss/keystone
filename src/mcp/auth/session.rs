@@ -306,10 +306,10 @@ pub async fn delete_account(
     let account_for_status = account.clone();
     let auth_for_flows = auth.clone();
     let session_value = value.clone();
-    let session_now = auth.now();
     let result = tokio::task::spawn_blocking(move || -> crate::Result<Vec<String>> {
         let _publication = publication_manager.snapshot_publication_delete_lease()?;
         let lease = manager.acquire_deletion_lease(&account)?;
+        let session_now = auth_for_flows.now();
         if !store
             .session(&session_value, session_now)?
             .is_some_and(|(owner, _, _)| owner == account)
@@ -323,10 +323,12 @@ pub async fn delete_account(
         auth_for_flows.flows.clear();
         let hashes = store.delete_account(&account)?;
         store.checkpoint()?;
-        auth_for_flows.invalidate_account_sessions(&account);
+        let invalidated_generation = auth_for_flows.invalidate_account_sessions(&account);
         manager.remove_deleted_store_with_lease(&lease)?;
         manager.clear_deletion_with_lease(lease)?;
-        let _ = auth_for_flows.account_deletions.send(account.clone());
+        let _ = auth_for_flows
+            .account_deletions
+            .send((account.clone(), invalidated_generation));
         Ok(hashes)
     })
     .await;
@@ -343,6 +345,9 @@ pub async fn delete_account(
         }
         Ok(Err(e)) => {
             tracing::error!(error = %e, "account deletion pending recovery");
+            if matches!(e, crate::Error::AccountDeleting) {
+                return unauthenticated();
+            }
             if matches!(e, crate::Error::StoreInUse)
                 && manager_for_status
                     .deletion_pending(&account_for_status)

@@ -1074,7 +1074,7 @@ pub struct Auth {
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     /// MCP transports opened under an account must end when that account is deleted.
-    account_deletions: tokio::sync::broadcast::Sender<String>,
+    account_deletions: tokio::sync::broadcast::Sender<(String, u64)>,
     /// In-memory generation bound to each public MCP transport. A deletion makes every old
     /// transport stale even after the same account signs in again.
     session_generations: Mutex<HashMap<String, u64>>,
@@ -1232,7 +1232,9 @@ impl Auth {
         self.flows.len()
     }
 
-    pub(crate) fn subscribe_account_deletions(&self) -> tokio::sync::broadcast::Receiver<String> {
+    pub(crate) fn subscribe_account_deletions(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(String, u64)> {
         self.account_deletions.subscribe()
     }
 
@@ -1245,13 +1247,14 @@ impl Auth {
             .unwrap_or(0)
     }
 
-    pub(crate) fn invalidate_account_sessions(&self, account: &str) {
+    pub(crate) fn invalidate_account_sessions(&self, account: &str) -> u64 {
         let mut generations = self
             .session_generations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let generation = generations.entry(account.to_string()).or_insert(0);
         *generation = generation.wrapping_add(1);
+        *generation
     }
 
     /// Lease an account's identity write against deletion. A flow reaching this point while

@@ -676,9 +676,11 @@ impl StoreManager {
             let entry = entry.map_err(io)?;
             let filename = entry.file_name();
             let Some(n) = filename.to_str() else { continue };
-            if n != name
-                && !n.starts_with(&format!("{name}-"))
-                && !n.starts_with(&format!("{name}."))
+            // Relate reset_uri already removed the primary bundle while holding the exclusive
+            // Relate lease. Never sweep that name again: a legacy process may reopen it after
+            // the lease is released while Keystone removes its own sidecars.
+            if n == name
+                || (!n.starts_with(&format!("{name}-")) && !n.starts_with(&format!("{name}.")))
             {
                 continue;
             }
