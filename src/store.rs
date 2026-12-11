@@ -345,9 +345,34 @@ impl StoreManager {
 
     /// Cross-manager lifecycle lock, separate from the Relate file so it stays held while the
     /// database is closed and unlinked. Lock files are stable and must never be removed.
-    fn lifecycle_lock(&self, student: &str, exclusive: bool) -> Result<std::fs::File> {
+    fn lifecycle_lock(&self, student: &str) -> Result<std::fs::File> {
         validate_student_id(student)?;
         let dir = self.dir.join(".lifecycle");
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        file.try_lock().map_err(|source| match source {
+            std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+            std::fs::TryLockError::Error(source) => io(source),
+        })?;
+        Ok(file)
+    }
+
+    /// Separate fence for filesystem readers such as snapshot copies. Store ownership continues
+    /// to use `.lifecycle`; this fence lets snapshots share access without changing the existing
+    /// one-manager-per-store admission behavior.
+    fn deletion_fence(&self, student: &str, exclusive: bool) -> Result<std::fs::File> {
+        validate_student_id(student)?;
+        let dir = self.dir.join(".deletion-fences");
         let io = |source| Error::Io {
             path: dir.display().to_string(),
             source,
@@ -453,7 +478,8 @@ impl StoreManager {
         // The stable lifecycle lock excludes current StoreManagers. Relate's reset operation
         // takes its own exclusive bundle lease, which also excludes owners that bypassed this
         // manager (for example, an older Keystone binary), through the unlink itself.
-        let _lifecycle = self.lifecycle_lock(student, true)?;
+        let _fence = self.deletion_fence(student, true)?;
+        let _lifecycle = self.lifecycle_lock(student)?;
         relate_storage::reset_uri(path.to_string_lossy().as_ref(), None).map_err(|e| {
             if matches!(e.unlocated(), relate::Error::Locked(_)) {
                 Error::StoreInUse
@@ -530,7 +556,7 @@ impl StoreManager {
     /// Clear a completed marker only when no pre-deletion requests can exist (startup recovery).
     pub fn clear_deletion(&self, student: &str) -> Result<()> {
         validate_student_id(student)?;
-        let _lease = self.lifecycle_lock(student, true)?;
+        let _lease = self.deletion_fence(student, true)?;
         self.clear_deletion_marker(student)
     }
 
@@ -550,7 +576,7 @@ impl StoreManager {
     /// Shared lease for an operation reading/copying an account's filesystem state. Deletion
     /// waits for existing readers, then excludes new readers until the marker is cleared.
     pub fn lifecycle_read_lease(&self, student: &str) -> Result<std::fs::File> {
-        self.lifecycle_lock(student, false)
+        self.deletion_fence(student, false)
     }
 
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
@@ -702,7 +728,14 @@ impl StoreManager {
             self.forget_if_idle(student, &slot);
             return Err(Error::StoreQuota);
         }
-        let lifecycle = self.lifecycle_lock(student, false)?;
+        let lifecycle = match self.lifecycle_lock(student) {
+            Ok(lock) => lock,
+            Err(error) => {
+                drop(guard);
+                self.forget_if_idle(student, &slot);
+                return Err(error);
+            }
+        };
         // A different manager may have created the marker while we waited for admission.
         if self.deletion_pending(student)? {
             return Err(Error::AccountDeleting);
