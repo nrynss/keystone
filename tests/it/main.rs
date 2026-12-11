@@ -20,6 +20,7 @@ mod backup;
 mod bench;
 mod concept_graph;
 mod dashboard;
+mod dashboard_perf;
 mod embed;
 mod export;
 mod grading;

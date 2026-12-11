@@ -22,6 +22,17 @@ export interface LiveOptions {
   answerLimit?: number;
 }
 
+/**
+ * Whether background work may fetch now (#87): only a visible tab polls or refetches on
+ * events. A hidden tab's snapshot would not be seen, and several open tabs polling in
+ * lockstep multiply the server's read load for nothing; the page refetches the moment the
+ * tab becomes visible again (`visibilitychange` in the component), and the event stream's
+ * catch-up covers anything missed meanwhile.
+ */
+export function shouldPollNow(visibilityState: string): boolean {
+  return visibilityState === "visible";
+}
+
 export interface Live {
   /** The Chaaya event stream. Attach it with `attach(stream)` from `@nrynss/chaaya/svelte`. */
   stream: EventStream;
@@ -77,6 +88,8 @@ export function createLive(options: LiveOptions): Live {
 
   function schedule(): void {
     if (disposed || timer !== undefined) return;
+    // A hidden tab does not refetch on events (#87): becoming visible refetches then.
+    if (typeof document !== "undefined" && !shouldPollNow(document.visibilityState)) return;
     timer = setTimeout(() => {
       timer = undefined;
       void refresh();

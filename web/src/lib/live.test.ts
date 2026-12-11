@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { answersFixture, conceptsFixture, detailFixture, json } from "./fixtures";
-import { createLive, type Snapshot } from "./live";
+import { createLive, shouldPollNow, type Snapshot } from "./live";
 
 const enc = new TextEncoder();
 
@@ -149,6 +149,29 @@ describe("createLive", () => {
     s.ready();
     s.change();
     await until(() => snapshots.length === 1);
+    stop();
+  });
+
+  it("polls only while visible (#87), and refetches on events again once visible", async () => {
+    expect(shouldPollNow("visible")).toBe(true);
+    expect(shouldPollNow("hidden")).toBe(false);
+    expect(shouldPollNow("prerender")).toBe(false);
+    const s = server();
+    const { stop } = start();
+    await until(() => snapshots.length === 1);
+    // A hidden tab: change events arrive but refetch nothing.
+    const setVisibility = (v: string) =>
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+    setVisibility("hidden");
+    const before = s.calls.length;
+    s.change();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(snapshots).toHaveLength(1);
+    expect(s.calls.length).toBe(before);
+    // Visible again: the next event refetches as before.
+    setVisibility("visible");
+    s.change();
+    await until(() => snapshots.length === 2);
     stop();
   });
 

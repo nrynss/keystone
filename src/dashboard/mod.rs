@@ -219,6 +219,73 @@ tokio::task_local! {
     static ACCOUNT_ADMISSION: Option<Arc<std::fs::File>>;
 }
 
+/// Per-request stage timings (#87): set by [`guard`] around every request, filled in as the
+/// request passes the sign-in viewer lookup, the account-admission lease and the store
+/// open/connect + query inside [`read`]. When the whole request took longer than
+/// [`SLOW_REQUEST`] the guard logs the stages at `info`, so a slow burst can be attributed
+/// to a stage from the log alone. Recording is a few `Instant::now`s and a mutex store per
+/// stage; nothing is logged (or allocated beyond the timings themselves) on the fast path.
+#[derive(Debug, Default)]
+struct Stages {
+    viewer: Duration,
+    admission: Duration,
+    open: Duration,
+    query: Duration,
+}
+
+#[derive(Debug)]
+struct ReqTimings {
+    start: std::time::Instant,
+    stages: std::sync::Mutex<Stages>,
+}
+
+impl ReqTimings {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            stages: std::sync::Mutex::new(Stages::default()),
+        }
+    }
+
+    fn record(&self, f: impl FnOnce(&mut Stages)) {
+        let mut stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut stages);
+    }
+
+    /// Logs the stages at `info` when the request has taken longer than [`SLOW_REQUEST`].
+    fn log_slow(&self, path: &str, status: StatusCode) {
+        let total = self.start.elapsed();
+        if total <= SLOW_REQUEST {
+            return;
+        }
+        let stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        tracing::info!(
+            path,
+            status = status.as_u16(),
+            total_ms = ms(total),
+            viewer_ms = ms(stages.viewer),
+            admission_ms = ms(stages.admission),
+            open_ms = ms(stages.open),
+            query_ms = ms(stages.query),
+            "slow dashboard request"
+        );
+    }
+}
+
+/// A request slower than this logs its stage timings (#87).
+const SLOW_REQUEST: Duration = Duration::from_millis(500);
+
+tokio::task_local! {
+    static REQ_TIMINGS: Arc<ReqTimings>;
+}
+
 /// Open event streams per student (public mode's cap).
 #[derive(Clone, Default)]
 struct StreamCounts(Arc<std::sync::Mutex<HashMap<String, usize>>>);
@@ -410,13 +477,20 @@ async fn page(method: Method, uri: Uri) -> Response {
 async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let trimmed = req.uri().path().trim_start_matches('/');
     let is_api = trimmed == "api" || trimmed.starts_with("api/");
-    let mut res = match &st.sign_in {
-        None if host_allowed(&req) => next.run(req).await,
-        Some(sign_in) if sign_in.host_allowed(&req) => {
-            signed_in(sign_in.as_ref(), is_api, req, next).await
-        }
-        _ => ApiError::Forbidden.into_response(),
-    };
+    let timings = Arc::new(ReqTimings::new());
+    let log_path = req.uri().path().to_string();
+    let mut res = REQ_TIMINGS
+        .scope(timings.clone(), async move {
+            match &st.sign_in {
+                None if host_allowed(&req) => next.run(req).await,
+                Some(sign_in) if sign_in.host_allowed(&req) => {
+                    signed_in(sign_in.as_ref(), is_api, req, next).await
+                }
+                _ => ApiError::Forbidden.into_response(),
+            }
+        })
+        .await;
+    timings.log_slow(&log_path, res.status());
     if res.status() == StatusCode::METHOD_NOT_ALLOWED
         && !res.headers().contains_key(header::CONTENT_TYPE)
     {
@@ -485,7 +559,13 @@ fn is_page_route(path: &str) -> bool {
 /// files (a path whose last segment has an extension) hold no student data and are served to
 /// anyone; any other path is a 404.
 async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
-    if let Some(viewer) = sign_in.viewer(req.headers()).await {
+    let viewer_started = std::time::Instant::now();
+    let viewer = sign_in.viewer(req.headers()).await;
+    if let Ok(timings) = REQ_TIMINGS.try_with(Clone::clone) {
+        let elapsed = viewer_started.elapsed();
+        timings.record(|s| s.viewer = elapsed);
+    }
+    if let Some(viewer) = viewer {
         // Signed in, `/operator` is indistinguishable at the HTTP layer (#74): like any other
         // unknown path it falls through to the SPA shell, for the operator and for everyone
         // else alike. The operator is told apart client-side (`/auth/me`'s `operator` field,
@@ -498,10 +578,15 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
             if let Err(wait) = sign_in.check_request(&viewer.student) {
                 return crate::mcp::auth::limits::too_many(wait, false);
             }
-            let Some(admission) = sign_in
+            let admission_started = std::time::Instant::now();
+            let admission = sign_in
                 .account_admission(&viewer.student, req.headers())
-                .await
-            else {
+                .await;
+            if let Ok(timings) = REQ_TIMINGS.try_with(Clone::clone) {
+                let elapsed = admission_started.elapsed();
+                timings.record(|s| s.admission = elapsed);
+            }
+            let Some(admission) = admission else {
                 return ApiError::Unauthenticated.into_response();
             };
             return ACCOUNT_ADMISSION
@@ -726,15 +811,31 @@ async fn read<T: Send + 'static>(
     let manager = st.manager.clone();
     let missing = format!("no student `{id}`");
     let admission = ACCOUNT_ADMISSION.try_with(Clone::clone).ok().flatten();
+    let timings = REQ_TIMINGS.try_with(Clone::clone).ok();
     let found = tokio::task::spawn_blocking(move || -> Result<Option<T>> {
         let _admission = admission;
+        let opened = std::time::Instant::now();
         // `existing_store` never creates: a file removed since the check above is a 404, not a
         // fresh empty store.
         let Some(store) = manager.existing_store(&id)? else {
+            if let Some(timings) = &timings {
+                let elapsed = opened.elapsed();
+                timings.record(|s| s.open = elapsed);
+            }
             return Ok(None);
         };
         let mut conn = store.connect()?;
-        f(&mut conn).map(Some)
+        if let Some(timings) = &timings {
+            let elapsed = opened.elapsed();
+            timings.record(|s| s.open = elapsed);
+        }
+        let queried = std::time::Instant::now();
+        let found = f(&mut conn).map(Some);
+        if let Some(timings) = &timings {
+            let elapsed = queried.elapsed();
+            timings.record(|s| s.query = elapsed);
+        }
+        found
     })
     .await
     .map_err(|e| {
@@ -967,12 +1068,15 @@ async fn panels(
             change["day"] = json!(crate::time::local_day(at, &timezone)?);
         }
         // Reports already computed for stored-due concepts below, reused by the checklists
-        // loop so a due concept is evaluated once per panels snapshot, not twice.
+        // loop so a due concept is evaluated once per panels snapshot, not twice. Both loops
+        // share one SubjectStarts cache (#87): each subject's start scan runs once per
+        // snapshot, not once per concept.
+        let mut subject_starts = crate::mastery::SubjectStarts::new();
         let mut due_reports: HashMap<String, crate::mastery::LadderReport> = HashMap::new();
         for c in &concepts {
             let cid = c["id"].as_str().unwrap_or_default();
             if c["status"] == "due" {
-                let r = crate::mastery::evaluate_concept(conn, cid, &now)?;
+                let r = subject_starts.evaluate(conn, cid, &now)?;
                 due_reports.insert(cid.to_string(), r.clone());
                 due.push(json!({"concept_id":cid,
                     "name":c["name"],
@@ -1009,7 +1113,7 @@ async fn panels(
             let cid = c["id"].as_str().unwrap_or_default();
             let r = match due_reports.get(cid) {
                 Some(r) => r.clone(),
-                None => crate::mastery::evaluate_concept(conn, cid, &now)?,
+                None => subject_starts.evaluate(conn, cid, &now)?,
             };
             checklists.push(json!({"concept_id": cid,
                 "distinct_days": {"current": r.distinct_days,

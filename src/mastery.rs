@@ -30,7 +30,7 @@
 //! - `!in_cooldown`: `eval_ts >= cooldown_until` (where effective `cooldown_until` is the max over
 //!   stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use jiff::{SignedDuration, Timestamp};
 use relate::{Connection, QueryResult, Value};
@@ -479,10 +479,22 @@ pub fn decide(
 /// [`time::check_utc`] and fails with [`Error::UnknownConcept`] if the concept does not exist.
 pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Result<LadderReport> {
     let at_ts = parse_utc_str("at", at)?;
+    let subject_start = read_subject_start_for(conn, concept_id)?;
+    evaluate_concept_at(conn, concept_id, at_ts, subject_start)
+}
+
+/// [`evaluate_concept`] with its subject start already read: the shared body, so a caller
+/// evaluating many concepts against one snapshot ([`SubjectStarts`]) pays the subject-start
+/// scan once per subject instead of once per concept.
+fn evaluate_concept_at(
+    conn: &mut Connection,
+    concept_id: &str,
+    at_ts: Timestamp,
+    subject_start: Option<Timestamp>,
+) -> Result<LadderReport> {
     let concept = read_concept(conn, concept_id)?;
     let evidence = read_evidence(conn, concept_id)?;
     let history = read_history(conn, concept_id)?;
-    let subject_start = read_subject_start_for(conn, concept_id)?;
     compute_report(
         concept_id,
         concept.status,
@@ -496,6 +508,50 @@ pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Re
         concept.last_correct_at,
         concept.mastered_at,
     )
+}
+
+/// Subject starts for evaluating many concepts against one snapshot (#87).
+///
+/// The spread gate needs each concept's subject start: the earliest answer on a live concept
+/// of the same subject. That is one scan of the subject's answers, so reading it inside
+/// [`evaluate_concept`] makes a per-concept loop (the dashboard's panels checklists) cost
+/// O(concepts × answers) — measured at ~90% of a panels request on a 133-concept store.
+/// This cache reads each subject's start at most once and hands it to
+/// [`evaluate_concept_at`]; the reports are identical because a subject start depends only
+/// on stored answers and live concepts, neither of which changes while one snapshot is
+/// being read (and a caller writing inside a transaction writes no answers). A fresh cache
+/// per snapshot: never reuse one across requests or across a commit that stores answers.
+#[derive(Debug, Default)]
+pub struct SubjectStarts {
+    starts: HashMap<Option<String>, Option<Timestamp>>,
+}
+
+impl SubjectStarts {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// [`evaluate_concept`] with this cache's subject start for `concept_id`'s subject
+    /// (read once per subject, then reused).
+    pub fn evaluate(
+        &mut self,
+        conn: &mut Connection,
+        concept_id: &str,
+        at: &str,
+    ) -> Result<LadderReport> {
+        let at_ts = parse_utc_str("at", at)?;
+        let subject_id = crate::graph::concept_subject(conn, concept_id)?.map(|s| s.id);
+        let subject_start = match self.starts.get(&subject_id) {
+            Some(start) => *start,
+            None => {
+                let start = read_subject_start_for_subject(conn, subject_id.as_deref())?;
+                self.starts.insert(subject_id, start);
+                start
+            }
+        };
+        evaluate_concept_at(conn, concept_id, at_ts, subject_start)
+    }
 }
 
 /// Lists all `mastered` concepts whose review interval has elapsed as of `now` (UTC RFC 3339
@@ -581,11 +637,14 @@ pub fn apply_due_reviews(
     time::check_utc("now", Some(&s(now)))?;
     in_tx(conn, |conn| {
         let due = list_due_for_review(conn, now)?;
+        // One subject-start scan per subject for the whole transaction (#87): the loop
+        // writes only MasteryChange rows, never answers, so a cached start stays exact.
+        let mut subject_starts = SubjectStarts::new();
         let mut transitions = Vec::with_capacity(due.len());
         for item in due {
             let change_id = change_id_for(&item.id);
             grade::check_id("mastery_change", &change_id)?;
-            let report = evaluate_concept(conn, &item.id, now)?;
+            let report = subject_starts.evaluate(conn, &item.id, now)?;
             let reason = format!("review interval {}d elapsed", item.review_interval_days);
             let r = queries::RECORD_MASTERY_CHANGE.run(
                 conn,
@@ -1110,7 +1169,17 @@ fn read_history(conn: &mut Connection, concept_id: &str) -> Result<HistorySummar
 /// opened read-only) keeps the store-wide start, as before subjects existed.
 fn read_subject_start_for(conn: &mut Connection, concept_id: &str) -> Result<Option<Timestamp>> {
     let subject_id = crate::graph::concept_subject(conn, concept_id)?.map(|s| s.id);
-    let subject_param = match &subject_id {
+    read_subject_start_for_subject(conn, subject_id.as_deref())
+}
+
+/// [`read_subject_start_for`] with the subject already resolved: the `mastery_subject_start`
+/// scan for one subject (`None`: the store-wide start), for callers that resolve many
+/// concepts' subjects themselves ([`SubjectStarts`]).
+fn read_subject_start_for_subject(
+    conn: &mut Connection,
+    subject_id: Option<&str>,
+) -> Result<Option<Timestamp>> {
+    let subject_param = match subject_id {
         Some(id) => s(id),
         None => Value::Null,
     };

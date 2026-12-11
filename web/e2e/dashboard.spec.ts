@@ -124,6 +124,44 @@ test("loads a student's data and updates without a reload after an answer", asyn
   expect(problems).toEqual([]);
 });
 
+test("a hidden tab polls nothing, and becoming visible refetches at once (#87)", async ({ page }) => {
+  await page.goto(`${base}/students/ann`);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  const panelsRequests: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("/panels")) panelsRequests.push(req.url());
+  });
+  const totalBefore = Number(await page.getByTestId("answers-total").innerText());
+  // The app reads document.visibilityState; override it (and fire the event a real tab
+  // switch fires) rather than emulating at the browser level.
+  const setVisibility = (visibilityState: string) =>
+    page.evaluate((state) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, visibilityState);
+  try {
+    await setVisibility("hidden");
+    await expect
+      .poll(() => page.evaluate(() => document.visibilityState))
+      .toBe("hidden");
+    const panelsBefore = panelsRequests.length;
+    submitAnswer();
+    // Long enough for the 100 ms debounce plus a fetch round-trip, had one fired.
+    await page.waitForTimeout(1000);
+    expect(panelsRequests.length).toBe(panelsBefore);
+    await expect(page.getByTestId("answers-total")).toHaveText(String(totalBefore));
+
+    await setVisibility("visible");
+    await expect
+      .poll(() => page.evaluate(() => document.visibilityState))
+      .toBe("visible");
+    await expect(page.getByTestId("answers-total")).toHaveText(String(totalBefore + 1));
+    expect(panelsRequests.length).toBeGreaterThan(panelsBefore);
+  } finally {
+    await setVisibility("visible").catch(() => {});
+  }
+});
+
 test("selecting a concept shows what it needs first, and a client route survives a reload", async ({ page }) => {
   await page.goto(`${base}/students/ann`);
   await page.getByRole("link", { name: "Ratios", exact: true }).first().click();
