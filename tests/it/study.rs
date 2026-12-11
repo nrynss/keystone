@@ -291,8 +291,10 @@ fn next_to_study_ranking_order_and_frontier_unlock() {
     assert_eq!(oh.last_practiced_at, None);
     assert_eq!(oh.days_since_last_practice, None);
 
-    // Check parameter-free raw Cypher matches the exact same order.
-    let raw = st.conn.query(queries::NEXT_TO_STUDY.text).unwrap();
+    // Raw Cypher (with $subject_id null: every subject, #59) matches the exact same order.
+    let raw = queries::NEXT_TO_STUDY
+        .run(&mut st.conn, params([("subject_id", Value::Null)]))
+        .unwrap();
     let raw_ids: Vec<String> = raw
         .rows
         .iter()

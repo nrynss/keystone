@@ -430,6 +430,7 @@ fn recall_never_returns_an_answer_key() {
                     ("depth", Value::Int(4)),
                     ("rrf_k", Value::Float(embed::RRF_K)),
                     ("now", s(NOW)),
+                    ("subject_id", Value::Null),
                 ]),
             )
             .unwrap();

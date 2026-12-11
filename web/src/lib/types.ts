@@ -7,6 +7,18 @@ export interface ConceptSummary {
   name: string;
   status: Status;
   dependents: number;
+  /** The concept's subject (#59); absent/null on older responses and pre-subject stores. */
+  subject_id?: string | null;
+  subject_name?: string | null;
+}
+
+/** One subject (docs/graph-model.md), as the panels API lists them (#59). */
+export interface SubjectSummary {
+  id: string;
+  name: string;
+  created_at?: string | null;
+  concepts?: number;
+  mastered?: number;
 }
 
 export interface Edge {
@@ -108,13 +120,15 @@ export interface Panels {
   queries: Record<string, string>;
   timezone: string;
   checklists?: Checklist[];
-  study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[]; dependents?: number; evidence_count?: number; last_practiced_at?: string | null; days_since_last_practice?: number | null }[];
+  /** Every subject in the record (#59); absent on older responses. */
+  subjects?: SubjectSummary[];
+  study: { concept_id: string; name: string; status: Status; explanation: string; rests_on_path: string[]; dependents?: number; evidence_count?: number; last_practiced_at?: string | null; days_since_last_practice?: number | null; subject_id?: string | null; subject_name?: string | null }[];
   risk: { concept_id: string; name: string; slipped_prerequisites: {name: string; path: string[]}[] }[];
   risk_ids: string[];
   total_risk: number;
   warnings: { concept_id: string; name: string; status: Status; dependents: number; message: string }[];
   total_load_bearing: number;
-  due: { concept_id: string; name: string; due_at: string | null }[]; total_due: number;
+  due: { concept_id: string; name: string; due_at: string | null; subject_id?: string | null; subject_name?: string | null }[]; total_due: number;
   questions: { id: string; prompt: string }[];
   history: { id: string; concept_id: string; name: string; seq: number; from: Status; to: Status; at: string; day: string; score: number; distinct_questions: number; distinct_days: number; spread_met: boolean; cooldown_until: string | null }[];
   why: null | { gates: { distinct_days: Gate; distinct_questions: Gate; spread: {current_secs: number; required_secs: number; met: boolean}; score: {current: number; required_practising: number; required_mastered: number; practising_met: boolean; mastered_met: boolean; slips: number}; cooldown: {in_cooldown: boolean; cooldown_until: string | null; required_hours: number} }; blocking_chains: string[][] };

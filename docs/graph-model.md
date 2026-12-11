@@ -1,8 +1,10 @@
 # Graph model
 
-One Relate single-file store (`.rl`) holds one student's study guide for one subject. There is no
+One Relate single-file store (`.rl`) holds one student's study guide, which may span several
+subjects (see Subjects). There is no
 `student` property: the file is the student. The schema is applied on every open
-(`schema::apply`); every statement is idempotent, so reopening changes nothing.
+(`schema::apply`); every statement is idempotent, so reopening changes nothing (the one
+exception is the #59 subject migration on a pre-subject store, which is itself idempotent).
 
 Every query lives in `queries/<name>.cypher`, one statement per file, and is loaded by name from
 Rust (`keystone::queries::get("<name>")`, or the constant `queries::<NAME>`). The same files run
@@ -20,6 +22,7 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
 | `Answer` | `id`, `verbatim`, `correct`, `grader`, `question_kind`, `answered_at`, `day`, `seq`, `graded_at` | `verbatim` is the student's answer as given. `grader` is set by the query from the question's kind, never passed in: `keystone` (mcq, numeric, short_exact; `correct` is always a boolean) or `model` (free_text; `correct` null until the model grades it, then a boolean, with `graded_at`). `question_kind` is copied from the question. `answered_at` is event time (UTC); `day` is the student's local date, computed by the query (see Time) |
 | `MasteryChange` | `id`, `from`, `to`, `at`, `reason`, `score`, `distinct_questions`, `distinct_days`, `spread_met`, `cooldown_until`, `seq` | One per status change; `from` is read from the concept as the change is written. `score` to `spread_met` record the ladder's inputs at the time of the change; `cooldown_until` is a datetime or null (the end of the post-slip cooldown) |
 | `Material` | `id`, `title`, `source`, `added_at` | A syllabus, chapter or notes the concepts came from |
+| `Subject` | `id`, `name`, `created_at` | A grouping of concepts inside the store (#59): a course, a language, a topic area. One sign-in and one file hold every subject; see Subjects |
 
 ## Time
 
@@ -98,6 +101,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 | `(:MasteryChange)-[:OF]->(:Concept)` | The concept whose status changed |
 | `(:MasteryChange)-[:EVIDENCE]->(:Answer)` | The answers that caused the change (zero or more); only answers to questions that test the same concept are linked |
 | `(:Concept)-[:FROM_MATERIAL]->(:Material)` | The concept was extracted from that material |
+| `(:Concept)-[:IN_SUBJECT]->(:Subject)` | The one subject the concept belongs to (#59; direction mirrors `FROM_MATERIAL`). Every concept has exactly one once a store is migrated/opened writable; a retired concept keeps its edge |
 
 ## Schema
 
@@ -105,7 +109,7 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
 |---|---|
 | `schema_meta_key_unique` | Uniqueness constraint on `Meta.key` |
 | `schema_graph_clock_key_unique` | Uniqueness constraint on `GraphClock.key` |
-| `schema_concept_id_unique`, `schema_question_id_unique`, `schema_answer_id_unique`, `schema_mastery_change_id_unique`, `schema_material_id_unique` | Uniqueness constraints on `id`; each owns the range index used for id lookups |
+| `schema_concept_id_unique`, `schema_question_id_unique`, `schema_answer_id_unique`, `schema_mastery_change_id_unique`, `schema_material_id_unique`, `schema_subject_id_unique` | Uniqueness constraints on `id`; each owns the range index used for id lookups |
 | `schema_concept_status_index` | Range index on `Concept.status` |
 | `schema_answer_answered_at_index` | Range index on `Answer.answered_at` |
 | `schema_concept_fulltext` | Full-text index `concept_text` on `Concept.name`, `Concept.description` (the keyword half of search and of `recall`) |
@@ -291,7 +295,7 @@ key is fixed when it is created; no query changes a key.
   - `score >= 8` (`MASTERED_SCORE`).
   - `distinct_questions >= 2` (`MIN_DISTINCT_QUESTIONS`).
   - `distinct_days >= 3` (`MIN_DISTINCT_DAYS`).
-  - `spread_met`: correct Keystone-graded answers (with `answered_at <= eval_ts`) span `concept_span_secs > 0` seconds and either `concept_span_secs >= 14 * 86_400` (`SPREAD_CAP_DAYS`) or `concept_span_secs * 10 >= subject_span_secs * 3` in exact `i128` rational arithmetic, where `subject_span_secs` is measured from `mastery_subject_start` (the earliest `Answer.answered_at` among answers to questions testing a live, non-retired concept) to `eval_ts` (`at` for `evaluate_concept`, or `max(trigger.answered_at, max(evidence.answered_at))` when evaluating after an answer so backdated answers evaluate consistently against all stored evidence).
+  - `spread_met`: correct Keystone-graded answers (with `answered_at <= eval_ts`) span `concept_span_secs > 0` seconds and either `concept_span_secs >= 14 * 86_400` (`SPREAD_CAP_DAYS`) or `concept_span_secs * 10 >= subject_span_secs * 3` in exact `i128` rational arithmetic, where `subject_span_secs` is measured from `mastery_subject_start` **for the concept's own subject** (the earliest `Answer.answered_at` among answers to questions testing a live, non-retired concept in that subject; a concept with no `IN_SUBJECT` edge yet on a read-only-opened pre-subject store falls back to the earliest live answer store-wide) to `eval_ts` (`at` for `evaluate_concept`, or `max(trigger.answered_at, max(evidence.answered_at))` when evaluating after an answer so backdated answers evaluate consistently against all stored evidence). A subject started later is never penalised for another subject's age (see Subjects).
   - `!in_cooldown`: `eval_ts >= cooldown_until`, where effective `cooldown_until` is `max(max(non-null MasteryChange.cooldown_until), Concept.slipped_at + 48 hours)` (the exact max over all stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`).
 - **Transitions and timestamps.**
   - `not_started`: correct -> `seen`; wrong -> stays `not_started`.
@@ -356,6 +360,78 @@ Review scheduling tracks when a `mastered` concept needs a refresher without run
 |---|---|
 | `at_risk(conn)` | Read-only `AtRiskConcept` list of `mastered` concepts with transitive `slipped` prerequisites and shortest `[mastered_id, ..., slipped_id]` chains |
 | `load_bearing_warnings(conn)` | Read-only `LoadBearingWarning` list for `slipped` or `due` concepts with stored `dependents > 0` |
+
+## Subjects
+
+A store holds one student and, inside that one file, one or more **subjects** (`:Subject`
+nodes: `id`, `name`, `created_at`), so a student can study several subjects through one
+sign-in and keep them apart. Every concept belongs to exactly one subject through
+`(:Concept)-[:IN_SUBJECT]->(:Subject)` (the same direction as `FROM_MATERIAL`); that is the
+invariant once a store has subjects, and a retired concept keeps its edge for history while
+counting in no subject's live counts.
+
+- **Identity.** Subjects are found or created by normalised name: trimmed, runs of
+  whitespace collapsed to one space, matched case-insensitively; the stored name keeps the
+  first-seen case. The id is derived from the name (`graph::subject_slug`): lower-case ASCII
+  letters and digits, every other run collapsed to one `-`, trimmed, at most 64 characters
+  (`"subject"` when nothing survives), with `-2`, `-3`, … appended while a subject of a
+  *different* name holds the slug. `add_subject` (tool) and `graph::add_subject` do this;
+  `add_concepts` with a `subject` name does the same find-or-create inside its transaction,
+  and one call's concepts all share that one subject (a batch spanning subjects is two
+  calls). Re-adding an existing (or retired, hence restored) concept under a different
+  subject is refused (`cross_subject`): a concept keeps the subject it was added to.
+- **Omitted subject.** `add_concepts` without a subject resolves as follows: no subjects in
+  the store yet — a default subject is created, named from the first material (in concept,
+  then material order) the call's concepts link to, else `First subject`; exactly one
+  subject — that one; several — the call is refused (`invalid_input`, `SubjectRequired`
+  naming them) and writes nothing, so topics never land in the wrong subject by accident.
+  The assistant is told to pass the name when starting a new subject.
+- **Edges never cross subjects — except related links.** A prerequisite must be in the same
+  subject as the concept that requires it: `create_requires` checks before writing (a
+  cross-subject edge closes no cycle, so the guarded query alone would create it) and
+  refuses with `cross_subject`. `merge_concepts` across subjects is refused the same way
+  (the target keeps its subject, so the source's concepts must not move), while
+  `link_concepts` (`RELATED_TO`) across subjects is allowed: it is an explicit association
+  with no frontier, mastery or spread effect. Materials are not subject-owned: a concept in
+  any subject may link any material. Merge deletes the source's `IN_SUBJECT` edge explicitly
+  before its plain node delete, so the delete still refuses on any other unmoved edge kind.
+- **Spread is per subject.** `mastery_subject_start` takes `$subject_id` (null: every
+  subject) and the ladder passes the evaluated concept's own subject id, so
+  `subject_span_secs`/`required_span_secs` measure from that subject's first live answer.
+  A subject started two months after another masters on the same 3-day spread as day one
+  instead of waiting out the other subject's 14-day cap. On a pre-subject store opened
+  read-only (no `IN_SUBJECT` edges) the concept has no subject and the start falls back to
+  the earliest live answer store-wide — the pre-#59 behaviour. Retired concepts never
+  anchor their subject's start either, so a retired concept's historical gates (as `why`
+  reports them) are measured against its subject's *live* start — and read span 0, with
+  `spread_met` following from its own span alone, when the subject has no live answers.
+- **Filtering.** The study queries take `$subject_id` (null: all subjects, the default) and
+  return `subject_id`/`subject_name`: `next_to_study`, `next_to_study_projected`,
+  `due_for_review`, plus `subject_id`/`subject_name` columns on `list_concepts`,
+  `list_dependents`, `load_bearing` and `why` (which `study::at_risk` reads to filter in
+  Rust; the bounded `at_risk` CLI query stays unfiltered, since its subject columns slowed
+  its planner noticeably and Rust never uses it).
+  `recall` takes `$subject_id` too: both search halves only return that subject's concepts
+  (the prerequisite walk then cannot leave the subject); omitted, recall searches every
+  subject, so cross-subject recall still works. The MCP tools accept a `subject` filter
+  (exact subject id, else normalised name; unknown is `unknown_subject`, empty is
+  `invalid_input`) on `next_to_study`, `due_for_review`, `at_risk`, `progress` and `recall`;
+  `list_subjects` reports each subject's live `concepts` and `mastered` counts (subjects
+  with only retired concepts still appear, at zero).
+- **Migration.** `schema::apply` (every writable open) runs `graph::migrate_subjects`: when
+  a store has concepts but no `Subject` nodes, it creates one subject named from the
+  material of the earliest-created concept that has one (ties by concept id, then material
+  title and id; else `First subject`) and links *every* concept, live or retired, to it. It
+  is idempotent (a store with any subject is left alone) and additive-only, so the schema
+  version stays 5. Read-only opens (`schema::open_read_only`, the Relate CLI contexts, the
+  committed `samples/algebra.rl`) write nothing and simply see no subjects: every
+  subject-aware read uses `OPTIONAL MATCH` and treats the missing subject as `None`, with
+  the spread fallback above. The sample guide served by the dashboard is a writable copy, so
+  its copy migrates. Caveat: a concept written outside Keystone's write paths (raw Cypher)
+  into a store that already has subjects is not auto-linked — it stays subject-less (out of
+  filtered queues and counts, in All-subjects views only, spread measured store-wide) until
+  it is re-added through `add_concepts`, which links it (unless that call is refused for an
+  omitted subject with several subjects present).
 
 ## Concept-graph writes
 
@@ -891,7 +967,10 @@ stores and fill them through the tools; per-store and global size caps are T7.2 
 `SCHEMA_VERSION` is 5, unchanged by retiring concepts: `Concept.retired_at` is an additive,
 nullable property, absent on stores written before it existed, and every query treats absent as
 null (not retired), so existing `.rl` files open with no migration (a bump would refuse every
-existing store, and there is no migration mechanism). Within version 5: version 4 had no `Concept.embedding`, `Concept.embedding_text` or
+existing store, and there is no migration mechanism). Subjects (#59) are the same kind of
+change — an additive label and edge, absent on older stores and read as `None` — with one
+difference: `schema::apply` backfills them on writable open (see Subjects), so a pre-subject
+store gains its single default subject then, while a read-only open leaves the file untouched. Within version 5: version 4 had no `Concept.embedding`, `Concept.embedding_text` or
 `concept_embedding` vector index; version 3 kept every key as one `AnswerKey.key` string, had no
 `Question.choice_ids` and took `Answer.day` from the caller; version 2 had no `GraphClock`;
 version 1 kept the key on `Question` and had no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,

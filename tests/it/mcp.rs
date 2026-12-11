@@ -257,12 +257,14 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
             "add_concepts",
             "add_material",
             "add_questions",
+            "add_subject",
             "at_risk",
             "due_for_review",
             "get_question",
             "grade_free_text",
             "help",
             "link_concepts",
+            "list_subjects",
             "merge_concepts",
             "next_to_study",
             "progress",
@@ -397,7 +399,7 @@ async fn tool_reference_snapshot_matches_the_server() {
          name/description pairs from list_all_tools (sorted) and keep the authored \
          inputs/example fields"
     );
-    assert_eq!(page.len(), 18, "the snapshot lists every tool");
+    assert_eq!(page.len(), 20, "the snapshot lists every tool");
 }
 
 #[tokio::test]
@@ -2338,9 +2340,7 @@ fn the_mcp_layer_uses_only_the_safe_entry_points() {
     }
     // Every concept write in the tools queues a background sync.
     let tools = code(&files.iter().find(|(n, _)| n == "tools.rs").unwrap().1);
-    let writes = tools
-        .matches("graph::add_concepts(conn, &[], &concepts")
-        .count();
+    let writes = tools.matches("graph::add_concepts_in_subject(").count();
     assert_eq!(writes, 1);
     assert!(tools.contains("self.syncer.request(student)"));
 }
@@ -2907,6 +2907,36 @@ async fn add_concepts_suggests_duplicates_without_merging() {
     assert_eq!(
         conn.query("MATCH (:Concept) RETURN count(*)").unwrap().rows[0][0],
         keystone::relate::Value::Int(2)
+    );
+}
+
+/// Review Finding 5 (#59): duplicate candidates stay inside the new concepts' subject —
+/// a cross-subject "duplicate" could never be merged, so it is not proposed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_candidates_stay_within_the_new_concepts_subject() {
+    let fx = fixture_with(hash_opts()).await;
+    let dup = |id: &str, subject: &str| json!({"subject": subject, "concepts":[{"id":id, "name":"Equivalent fractions", "description":"Parts of a whole"}]});
+    ok(&fx, "add_concepts", dup("a", "Alpha")).await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    // The identical concept in Beta: the Alpha original is not proposed.
+    let in_beta = ok(&fx, "add_concepts", dup("b", "Beta")).await;
+    assert_eq!(in_beta["duplicate_search"], "available");
+    assert_eq!(in_beta["duplicate_candidates"], json!([]), "{in_beta}");
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    // The identical concept in Alpha: the Alpha original still is.
+    let in_alpha = ok(&fx, "add_concepts", dup("c", "Alpha")).await;
+    assert_eq!(in_alpha["duplicate_search"], "available");
+    assert!(
+        in_alpha["duplicate_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["concept_id"] == "c" && c["candidate_id"] == "a"),
+        "{in_alpha}"
     );
 }
 

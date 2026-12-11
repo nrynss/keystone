@@ -203,6 +203,22 @@ pub fn recall(
     depth: u32,
     now: &str,
 ) -> Result<Recall> {
+    recall_subject(conn, embedder, text, limit, depth, now, None)
+}
+
+/// [`recall`] restricted to one subject (#59): both search halves only return that
+/// subject's concepts, so the prerequisite walk stays inside it. `None` searches every
+/// subject (cross-subject recall).
+#[allow(clippy::too_many_arguments)]
+pub fn recall_subject(
+    conn: &mut Connection,
+    embedder: Option<&dyn Embedder>,
+    text: &str,
+    limit: usize,
+    depth: u32,
+    now: &str,
+    subject_id: Option<&str>,
+) -> Result<Recall> {
     let limit = limit.min(MAX_LIMIT);
     let depth = depth.min(MAX_DEPTH);
     let text = embed::clip(text);
@@ -259,6 +275,13 @@ pub fn recall(
             ("depth", Value::Int(i64::from(depth))),
             ("rrf_k", Value::Float(embed::RRF_K)),
             ("now", s(now)),
+            (
+                "subject_id",
+                match subject_id {
+                    Some(id) => s(id),
+                    None => Value::Null,
+                },
+            ),
         ]),
     )?;
     Ok(Recall {

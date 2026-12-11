@@ -329,7 +329,10 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
             }
             "why" => params([("id", s("k"))]),
             "mastery_answer_timestamp" => params([("id", s("a1"))]),
-            "due_for_review" => params([("now", s(NOW))]),
+            "due_for_review" => params([("now", s(NOW)), ("subject_id", Value::Null)]),
+            "concept_subject" | "concept_retire_impact" => params([("id", s("k"))]),
+            "mastery_subject_start" | "next_to_study" => params([("subject_id", Value::Null)]),
+            "count_questions_in_subject" => params([("subject_id", s("first-subject"))]),
             "dependent_layer" => params([("frontier", str_list(["j"]))]),
             "questions_evidence" => params([("concept_id", s("k"))]),
             "meta_check_timezone" => params([("timezone", s("UTC"))]),
@@ -344,7 +347,6 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
             }
             "vector_search_keyword" => params([("text", s("k")), ("limit", Value::Int(5))]),
             "vector_read_embedding" => params([("id", s("k"))]),
-            "concept_retire_impact" => params([("id", s("k"))]),
             "recall" => params([
                 (
                     "embedding",
@@ -361,8 +363,11 @@ fn no_query_but_the_key_queries_returns_an_answer_key() {
                 ("depth", Value::Int(4)),
                 ("rrf_k", Value::Float(60.0)),
                 ("now", s(NOW)),
+                ("subject_id", Value::Null),
             ]),
-            "next_to_study_projected" => params([("due", str_list(["k"]))]),
+            "next_to_study_projected" => {
+                params([("due", str_list(["k"])), ("subject_id", Value::Null)])
+            }
             _ => Params::new(),
         }
     };
@@ -625,7 +630,10 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
         st.conn
             .query_with_params(
                 queries::DUE_FOR_REVIEW.text,
-                params([("now", s("2026-12-10T00:00:00Z"))]),
+                params([
+                    ("now", s("2026-12-10T00:00:00Z")),
+                    ("subject_id", Value::Null),
+                ]),
             )
             .unwrap()
             .rows
@@ -638,13 +646,19 @@ fn null_and_non_utc_times_are_rejected_in_rust_and_in_cypher() {
         s("2026-12-01T09:00:00+05:30"),
     ] {
         let err = queries::DUE_FOR_REVIEW
-            .run(&mut st.conn, params([("now", bad)]))
+            .run(
+                &mut st.conn,
+                params([("now", bad), ("subject_id", Value::Null)]),
+            )
             .unwrap_err();
         assert!(matches!(&err, Error::BadTimestamp { param, .. } if param == "now"));
     }
     assert!(
         st.conn
-            .query_with_params(queries::DUE_FOR_REVIEW.text, params([("now", Value::Null)]))
+            .query_with_params(
+                queries::DUE_FOR_REVIEW.text,
+                params([("now", Value::Null), ("subject_id", Value::Null)]),
+            )
             .unwrap()
             .rows
             .is_empty()
@@ -1448,6 +1462,10 @@ fn guarded_writes_never_refuse_silently() {
             "delete_requires",
             "set_dependents",
             "create_material",
+            "create_subject",
+            "link_concept_subject",
+            "link_all_concepts_to_subject",
+            "delete_concept_subject",
             "link_concept_material",
             "questions_create_mcq",
             "questions_create_numeric",

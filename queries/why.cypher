@@ -8,6 +8,8 @@ WITH c, collect(DISTINCT pre.id) AS prerequisites
 OPTIONAL MATCH (c)<-[:REQUIRES]-(dep:Concept)
   WHERE c.retired_at IS NULL AND dep.retired_at IS NULL
 WITH c, prerequisites, collect(DISTINCT dep.id) AS required_by
+OPTIONAL MATCH (c)-[:IN_SUBJECT]->(s:Subject)
+WITH c, prerequisites, required_by, s
 OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)
   WHERE a.grader = 'keystone'
 RETURN c.id AS id,
@@ -23,4 +25,6 @@ RETURN c.id AS id,
        max(a.answered_at) AS last_practiced_at,
        count(DISTINCT a) AS evidence_count,
        prerequisites,
-       required_by
+       required_by,
+       s.id AS subject_id,
+       s.name AS subject_name

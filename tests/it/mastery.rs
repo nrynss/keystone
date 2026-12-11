@@ -2594,6 +2594,8 @@ fn exact_three_day_boundary_list_due_apply_due_and_idempotency() {
             mastered_at: Some("2026-12-03T09:00:00.5Z".into()),
             due_at: "2026-12-06T09:00:00.5Z".into(),
             dependents: 0,
+            subject_id: Some("first-subject".into()),
+            subject_name: Some("First subject".into()),
         }]
     );
 
@@ -3351,7 +3353,10 @@ fn review_interval_days_one_day_boundary_works_across_decide_evaluate_due_and_se
     );
     assert!(
         queries::DUE_FOR_REVIEW
-            .run(&mut st.conn, params([("now", s(before_1d))]))
+            .run(
+                &mut st.conn,
+                params([("now", s(before_1d)), ("subject_id", Value::Null)])
+            )
             .unwrap()
             .rows
             .is_empty()
@@ -3365,7 +3370,10 @@ fn review_interval_days_one_day_boundary_works_across_decide_evaluate_due_and_se
     assert_eq!(due_rust[0].due_at, exact_1d);
 
     let due_cypher = queries::DUE_FOR_REVIEW
-        .run(&mut st.conn, params([("now", s(exact_1d))]))
+        .run(
+            &mut st.conn,
+            params([("now", s(exact_1d)), ("subject_id", Value::Null)]),
+        )
         .unwrap();
     assert_eq!(due_cypher.rows.len(), 1);
     assert_eq!(col(&due_cypher, 0, "id"), &s("k"));

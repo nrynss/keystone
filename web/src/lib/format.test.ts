@@ -553,6 +553,53 @@ describe("unlocksNext", () => {
   });
 });
 
+describe("subject filtering (#59)", () => {
+  const inSubject = (c: ConceptSummary, subject_id: string): ConceptSummary => ({
+    ...c,
+    subject_id,
+    subject_name: subject_id
+  });
+  const alpha = inSubject(concept("a1", "Alpha base", "not_started"), "alpha");
+  const alphaNext = inSubject(concept("a2", "Alpha next", "not_started"), "alpha");
+  const beta = inSubject(concept("b1", "Beta base", "not_started"), "beta");
+  const betaNext = inSubject(concept("b2", "Beta next", "not_started"), "beta");
+  const all = [alpha, alphaNext, beta, betaNext];
+  const edges: Edge[] = [
+    { from: "a2", to: "a1" },
+    { from: "b2", to: "b1" }
+  ];
+
+  it("groupTopics shows only the selected subject's topics", () => {
+    const groups = groupTopics(all, edges, [], "alpha");
+    const ids = groups.flatMap((g) => g.topics.map((t) => t.concept.id));
+    expect(ids.sort()).toEqual(["a1", "a2"]);
+    // Omitted: every subject, as before.
+    const unfiltered = groupTopics(all, edges);
+    expect(unfiltered.flatMap((g) => g.topics).length).toBe(4);
+  });
+
+  it("buildToday offers only the selected subject's due checks and study items", () => {
+    const plan = buildToday({
+      concepts: all,
+      study: [
+        { concept_id: "a1", name: "Alpha base", status: "not_started", subject_id: "alpha" },
+        { concept_id: "b1", name: "Beta base", status: "not_started", subject_id: "beta" }
+      ],
+      due: [{ concept_id: "b1", name: "Beta base", subject_id: "beta" }],
+      nowIso: "2026-12-01T10:00:00Z",
+      timezone: "UTC",
+      subjectId: "alpha"
+    });
+    expect(plan.items.map((i) => i.id)).toEqual(["a1"]);
+  });
+
+  it("unlocksNext restricts its groups to the selected subject", () => {
+    const groups = unlocksNext(all, edges, [], "beta");
+    expect(groups.map((g) => g.unlockIds)).toEqual([["b2"]]);
+    expect(groups[0].missingNames).toEqual(["Beta base"]);
+  });
+});
+
 describe("unlockSentence", () => {
   it("all-master set reads Master … and you unlock …", () => {
     expect(unlockSentence([], ["Alpha"], ["X topic"])).toBe("Master Alpha and you unlock X topic.");

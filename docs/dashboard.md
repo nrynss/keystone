@@ -42,10 +42,10 @@ retired concept's detail route still answers by id, with its history.
 | route | body |
 |---|---|
 | `/api/students` | `{"students": [id]}` from the regular `.rl` files in the data directory |
-| `/api/students/{id}/concepts` | `{"student", "concepts": [{id, name, status, dependents}], "edges": [{from, to}]}` |
+| `/api/students/{id}/concepts` | `{"student", "concepts": [{id, name, status, dependents, subject_id, subject_name}], "edges": [{from, to}]}` |
 | `/api/students/{id}/concepts/{cid}` | the concept, `history`, and transitive `prerequisites` / `dependents` |
 | `/api/students/{id}/answers?limit=N` | `{"student", "total", "answers"}`, newest first (default 200, at most 1000) |
-| `/api/students/{id}/panels?concept=ID` | read-only study, risk, due, question prompts, mastery history, a per-concept mastery checklist for every concept (`checklists`), and the selected concept's gates (`why`) |
+| `/api/students/{id}/panels?concept=ID` | read-only study, risk, due, question prompts, mastery history, a per-concept mastery checklist for every concept (`checklists`), the selected concept's gates (`why`), and `subjects` (`{id, name, created_at, concepts, mastered}` with live counts, #59); study and due rows carry `subject_id`/`subject_name` |
 | `/api/students/{id}/events` | server-sent events (below) |
 
 Errors: `{"code", "error"}` with 400 `bad_student_id`, 404 `not_found`, 403 `forbidden_host`,
@@ -127,6 +127,18 @@ The page answers three student questions first — what to do today, how close e
 what unlocks next — then shows everything else. All of the derivations are pure functions in
 `web/src/lib/format.ts` (`buildToday`, `groupTopics`, `unlocksNext`, `formatChecklist`,
 `topicNotes`, `progressByDay`), unit-tested without a browser.
+
+**Subjects (#59).** When the record has subjects, a **Subject** switcher sits above Today:
+`All subjects` (the default) plus one option per subject from the panels `subjects` list.
+Choosing one scopes Today, Your topics, What unlocks next, the map and History (answers and
+progress by day) to that subject's topics; All subjects shows everything, as before. The
+choice is remembered in this browser per student (`localStorage` key
+`keystone-dashboard-subject:{student}`, like the developer toggle); a stored choice the
+record no longer has falls back to All subjects, and a record with no subjects (an older
+response, or none added yet) shows no switcher. The builders take the choice as an optional
+`subjectId` (omitted: every subject), filtering by each concept's `subject_id` — from its
+concept row, or from the study/due row's own subject when present. The topic detail panel is
+not scoped: a selected topic shows its own detail whatever the switcher says.
 
 **1. Today.** One sentence and a short list. Due checks (`due`, stored and projected elapsed
 reviews alike) come first, then the ready-to-study frontier (`study`: not mastered, every direct
@@ -225,11 +237,11 @@ report their full totals; `risk_ids` carries every marked topic for the map.
 | panel | when empty, it says |
 |---|---|
 | Today | nothing to answer today (no topics yet / everything mastered / first master a Not ready yet topic), or the next useful day to come back on |
-| Your topics | two branches: with no topics at all, one sentence (no topics yet — topics appear when the assistant adds a chapter) and no group headings; with topics present, each group always renders, and an empty group says what appears there (topics started, topics ready, topics still waiting, topics mastered) |
+| Your topics | three branches: with no topics at all, one sentence (no topics yet — topics appear when the assistant adds a chapter) and no group headings; with a subject selected that has none, "No topics in this subject yet."; otherwise each group always renders, and an empty group says what appears there (topics started, topics ready, topics still waiting, topics mastered) |
 | Topic detail | the panel exists only once a topic is selected; within it, nothing needed first (appears when a prerequisite is added), nothing needs it yet (appears when a dependent is added), no changes yet (appears after answers move the topic between stages) |
 | What unlocks next | nothing is one step away yet; it fills in as soon as mastering a few topics would unlock another |
 | The map | no map yet; it appears once topics and what each needs first are added |
-| History (answers) | no answers yet; answers appear after the first session |
+| History (answers) | no answers yet (or none in the selected subject); answers appear after the first session |
 | History (progress by day) | this fills in after a topic is mastered, or mastered and then needs practice again |
 
 ### Developer details, and the words

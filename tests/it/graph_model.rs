@@ -651,7 +651,7 @@ fn check_reads(r: &mut Runner) {
     // 4 answers and 4 mastery changes share one counter.
     assert_eq!(col(&res, 0, "seq"), &Value::Int(8));
 
-    let res = r.run(MASTERY_SUBJECT_START, Params::new());
+    let res = r.run(MASTERY_SUBJECT_START, params([("subject_id", Value::Null)]));
     assert!(format!("{:?}", col(&res, 0, "first_answered_at")).contains("2026-12-01T10:00:00"));
     let res = r.run(MASTERY_ANSWER_TIMESTAMP, params([("id", s("a1"))]));
     assert!(format!("{:?}", col(&res, 0, "answered_at")).contains("2026-12-01T10:00:00"));
@@ -662,7 +662,7 @@ fn check_reads(r: &mut Runner) {
         assert_eq!(col(&res, 0, f), &Value::Null, "{f}");
     }
 
-    let res = r.run(NEXT_TO_STUDY, Params::new());
+    let res = r.run(NEXT_TO_STUDY, params([("subject_id", Value::Null)]));
     let frontier_ids: Vec<_> = (0..res.rows.len())
         .map(|i| col(&res, i, "id").clone())
         .collect();
@@ -802,7 +802,10 @@ fn check_later_reads(r: &mut Runner) {
     // next_to_study puts the practised fractions first.
     let res = r.run(
         NEXT_TO_STUDY_PROJECTED,
-        params([("due", queries::str_list(["division"]))]),
+        params([
+            ("due", queries::str_list(["division"])),
+            ("subject_id", Value::Null),
+        ]),
     );
     assert_eq!(ids_of(&res), ["division", "fractions"].map(s));
     assert_eq!(col(&res, 0, "status"), &s("due"));
@@ -814,11 +817,14 @@ fn check_later_reads(r: &mut Runner) {
     r.conn.begin().unwrap();
     tmp_mastery_change(r, "m-tmp-proj-1", "fractions", "mastered");
     tmp_mastery_change(r, "m-tmp-proj-2", "division", "mastered");
-    let res = r.run(NEXT_TO_STUDY, Params::new());
+    let res = r.run(NEXT_TO_STUDY, params([("subject_id", Value::Null)]));
     assert_eq!(ids_of(&res), [s("ratios")]);
     let res = r.run(
         NEXT_TO_STUDY_PROJECTED,
-        params([("due", queries::str_list(["division"]))]),
+        params([
+            ("due", queries::str_list(["division"])),
+            ("subject_id", Value::Null),
+        ]),
     );
     assert_eq!(ids_of(&res), [s("division")]);
     assert_eq!(col(&res, 0, "status"), &s("due"));
@@ -944,6 +950,10 @@ fn check_destructive_writes(r: &mut Runner) {
         ]
         .map(|(a, b)| vec![s(a), s(b)])
     );
+    // The source's subject edge (#59, from the reopen migration) is deleted explicitly:
+    // production merge does the same before its plain DELETE.
+    let res = r.run(DELETE_CONCEPT_SUBJECT, params([("concept_id", s("rates"))]));
+    assert_eq!(res.rows.len(), 1);
     let res = r.run(MERGE_DELETE, params([("source", s("rates"))]));
     assert_eq!(ids_of(&res), [s("rates")]);
     assert_eq!(
@@ -994,6 +1004,48 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
             ran: &mut ran,
         };
         check_reads(&mut r);
+        // The reopen migrated the seeded (subject-less) concepts: one subject named from
+        // the earliest concept's material, every concept linked to it (#59). CREATE_SUBJECT
+        // and LINK_ALL_CONCEPTS_TO_SUBJECT ran inside that migration.
+        let subs = r.run(queries::LIST_SUBJECTS, Params::new());
+        assert_eq!(subs.rows.len(), 1);
+        assert_eq!(col(&subs, 0, "id"), &s("chapter-3-ratios"));
+        assert_eq!(col(&subs, 0, "name"), &s("Chapter 3: Ratios"));
+        assert_eq!(col(&subs, 0, "concepts"), &Value::Int(5));
+        let fm = r.run(queries::SUBJECT_FIRST_MATERIAL, Params::new());
+        assert_eq!(col(&fm, 0, "title"), &s("Chapter 3: Ratios"));
+        let mats = r.run(queries::LIST_MATERIALS, Params::new());
+        assert_eq!(mats.rows.len(), 1);
+        assert_eq!(col(&mats, 0, "title"), &s("Chapter 3: Ratios"));
+        let subj = r.run(queries::CONCEPT_SUBJECT, params([("id", s("rates"))]));
+        assert_eq!(col(&subj, 0, "subject_id"), &s("chapter-3-ratios"));
+        let qc = r.run(
+            queries::COUNT_QUESTIONS_IN_SUBJECT,
+            params([("subject_id", s("chapter-3-ratios"))]),
+        );
+        assert_eq!(col(&qc, 0, "questions"), &Value::Int(4));
+        r.ran.insert(queries::CREATE_SUBJECT.name);
+        r.ran.insert(queries::LINK_ALL_CONCEPTS_TO_SUBJECT.name);
+        // LINK_CONCEPT_SUBJECT links a fresh concept, in a rolled-back transaction.
+        r.conn.begin().unwrap();
+        r.run(
+            queries::CREATE_CONCEPT,
+            params([
+                ("id", s("tmp-subject")),
+                ("name", s("Tmp")),
+                ("description", s("tmp")),
+                ("now", s(NOW)),
+            ]),
+        );
+        let linked = r.run(
+            queries::LINK_CONCEPT_SUBJECT,
+            params([
+                ("concept_id", s("tmp-subject")),
+                ("subject_id", s("chapter-3-ratios")),
+            ]),
+        );
+        assert_eq!(linked.rows.len(), 1);
+        r.conn.rollback().unwrap();
         // Concept-graph writes (src/graph.rs) on the reopened store: the dependents recompute,
         // the dependents walk and edge removal. The seed wrote edges with raw queries, so the
         // stored counts are still 0 until the first recompute.
@@ -1083,7 +1135,10 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
                 .rows
                 .is_empty()
         );
-        let res = r.run(queries::NEXT_TO_STUDY, Params::new());
+        let res = r.run(
+            queries::NEXT_TO_STUDY,
+            params([("subject_id", Value::Null)]),
+        );
         assert_eq!(col(&res, 0, "id"), &s("fractions"));
         assert_eq!(col(&res, 0, "dependents"), &Value::Int(3));
         assert_eq!(col(&res, 1, "id"), &s("division"));
@@ -1118,7 +1173,10 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
             ]),
         );
         assert_eq!(col(&res, 0, "review_interval_days"), &Value::Int(3));
-        let res = r.run(queries::DUE_FOR_REVIEW, params([("now", s(NOW))]));
+        let res = r.run(
+            queries::DUE_FOR_REVIEW,
+            params([("now", s(NOW)), ("subject_id", Value::Null)]),
+        );
         assert!(res.rows.is_empty());
         r.conn.begin().unwrap();
         r.run(
@@ -1149,7 +1207,10 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         );
         let res = r.run(
             queries::DUE_FOR_REVIEW,
-            params([("now", s("2026-12-04T09:00:00Z"))]),
+            params([
+                ("now", s("2026-12-04T09:00:00Z")),
+                ("subject_id", Value::Null),
+            ]),
         );
         assert_eq!(res.rows.len(), 1);
         assert_eq!(col(&res, 0, "id"), &s("rates"));

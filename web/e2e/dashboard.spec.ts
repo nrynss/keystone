@@ -537,6 +537,87 @@ test("a due blocker reads check-first in the row, the detail and what unlocks ne
   await expectNoBannedTerms(page);
 });
 
+test("the subject switcher separates two subjects and remembers the choice", async ({ page }) => {
+  const tagged = (id: string, name: string, subject_id: string) => ({
+    id,
+    name,
+    status: "not_started",
+    dependents: 0,
+    subject_id,
+    subject_name: subject_id === "alpha" ? "Alpha" : "Beta"
+  });
+  await mockStudent(page, "two-subjects", {
+    concepts: {
+      student: "two-subjects",
+      concepts: [
+        tagged("a1", "Alpha base", "alpha"),
+        tagged("a2", "Alpha next", "alpha"),
+        tagged("b1", "Beta base", "beta")
+      ],
+      edges: [{ from: "a2", to: "a1" }]
+    },
+    answers: {
+      student: "two-subjects",
+      total: 1,
+      answers: [
+        {
+          id: "ans-b",
+          seq: 1,
+          concept_id: "b1",
+          question_id: "q1",
+          question_kind: "short_exact",
+          verbatim: "x",
+          correct: true,
+          grader: "keystone",
+          answered_at: "2026-12-01T09:00:00Z",
+          day: "2026-12-01"
+        }
+      ]
+    },
+    panels: {
+      student: "two-subjects",
+      ...emptyPanels,
+      subjects: [
+        { id: "alpha", name: "Alpha", concepts: 2, mastered: 0 },
+        { id: "beta", name: "Beta", concepts: 1, mastered: 0 }
+      ],
+      study: [
+        { concept_id: "a1", name: "Alpha base", status: "not_started", explanation: "", rests_on_path: [], subject_id: "alpha", subject_name: "Alpha" },
+        { concept_id: "b1", name: "Beta base", status: "not_started", explanation: "", rests_on_path: [], subject_id: "beta", subject_name: "Beta" }
+      ]
+    }
+  });
+  await page.goto(`${base}/students/two-subjects`);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  const switcher = page.getByTestId("subject-switcher");
+  await expect(switcher).toBeVisible();
+  await expect(switcher.locator("option")).toHaveText(["All subjects", "Alpha", "Beta"]);
+  // All subjects (the default): both subjects' topics, today items and history.
+  await expect(page.getByTestId("concept-a1")).toBeVisible();
+  await expect(page.getByTestId("concept-b1")).toBeVisible();
+  await expect(page.getByTestId("today-a1")).toBeVisible();
+  await expectNoBannedTerms(page);
+
+  // One subject: the other subject's topics, today items and answers are gone.
+  await switcher.selectOption("beta");
+  await expect(page.getByTestId("concept-b1")).toBeVisible();
+  await expect(page.getByTestId("concept-a1")).toHaveCount(0);
+  await expect(page.getByTestId("concept-a2")).toHaveCount(0);
+  await expect(page.getByTestId("today-b1")).toBeVisible();
+  await expect(page.getByTestId("today-a1")).toHaveCount(0);
+  await expect(page.getByTestId("answer-ans-b")).toBeVisible();
+
+  // The choice is remembered in this browser across a reload.
+  await page.reload();
+  await expect(page.getByTestId("subject-switcher")).toHaveValue("beta");
+  await expect(page.getByTestId("concept-a1")).toHaveCount(0);
+
+  // Back to All subjects restores everything.
+  await page.getByTestId("subject-switcher").selectOption("");
+  await expect(page.getByTestId("concept-a1")).toBeVisible();
+  await expect(page.getByTestId("concept-b1")).toBeVisible();
+});
+
 test("the local home is unchanged and the header links to /help from the dashboard (#46)", async ({ page }) => {
   // Local (loopback, no sign-in) mode keeps today's behaviour at /: the student list, not
   // the landing page.

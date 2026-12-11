@@ -17,6 +17,9 @@
 //   $depth       how many REQUIRES hops the walk takes, 0 to 4 (layers past 4 do not exist here)
 //   $rrf_k       the reciprocal-rank constant (embed::RRF_K), for ordering equal relevance
 //   $now         UTC timestamp: slips in the 30 days before it count as recent
+//   $subject_id  one subject's id (#59), or null for every subject: both search halves
+//                only return that subject's concepts (the walk then stays inside it,
+//                because prerequisites never cross subjects)
 //
 // Relevance is absolute, not a rank: a weak match carries little relevance however it ranks.
 //   vector     = clamp((cos - floor_cos) / (full_cos - floor_cos), 0, 1), 0 when not a vector hit
@@ -55,6 +58,7 @@ CALL {
     SCORE AS vs
   WITH v, 2.0 * vs - 1.0 AS cos
   WHERE cos > $floor_cos AND v.retired_at IS NULL
+    AND ($subject_id IS NULL OR EXISTS { (v)-[:IN_SUBJECT]->(:Subject {id: $subject_id}) })
   WITH v, cos ORDER BY cos DESC, v.id
   RETURN collect({id: v.id, name: v.name, cos: cos}) AS vec
 }
@@ -65,6 +69,7 @@ CALL {
   MATCH (k:Concept)
   SEARCH k IN (FULLTEXT INDEX concept_text FOR t LIMIT $candidates) SCORE AS ks
   WHERE k.retired_at IS NULL
+    AND ($subject_id IS NULL OR EXISTS { (k)-[:IN_SUBJECT]->(:Subject {id: $subject_id}) })
   WITH k, ks ORDER BY ks DESC, k.id
   RETURN collect({id: k.id, name: k.name, bm25: ks,
                   text: toLower(k.name + ' ' + coalesce(k.description, ''))}) AS kw
