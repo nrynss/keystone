@@ -76,7 +76,7 @@ export const CLIENTS: ClientGuide[] = [
       "Enter the hosted URL below, choose Next, and sign in.",
       "It can be added only on the web; once added it also works in the mobile app."
     ],
-    check: "Type @, pick the app, ask for `progress`.",
+    check: "Type @, pick the app, ask for `progress`. Gemini asks you to confirm write actions.",
     copyText: HOSTED_URL,
     copyLabel: "Copy the hosted MCP URL",
     media: "connect-gemini-01"
@@ -105,7 +105,7 @@ export const CLIENTS: ClientGuide[] = [
     steps: [
       "Run the command below. It saves the server as local by default; --scope user or project saves it elsewhere."
     ],
-    check: "`claude mcp list` health-checks your servers; inside a session, /mcp lists Keystone with its tools.",
+    check: "`claude mcp list` health-checks configured servers and `claude mcp get keystone` shows one; inside a session, /mcp lists it with its tools.",
     copyText: `claude mcp add keystone -- ${STDIO_COMMAND}`,
     copyLabel: "Copy the Claude Code command",
     media: "connect-claude-code-01"
@@ -119,7 +119,7 @@ export const CLIENTS: ClientGuide[] = [
     steps: [
       "Add the command below to ~/.codex/config.toml, or run: codex mcp add keystone -- " + STDIO_COMMAND + " (which does not set the approval mode)."
     ],
-    check: "`codex mcp list` shows keystone as enabled, and `codex mcp get keystone` shows the command it will run.",
+    check: "`codex mcp list` shows keystone as enabled, and `codex mcp get keystone` shows the command and arguments Codex will run.",
     copyText: `[mcp_servers.keystone]\ncommand = "/path/to/keystone"\nargs = ["serve", "--stdio", "--student", "ann", "--data", "/home/you/keystone"]\ndefault_tools_approval_mode = "approve"`,
     copyLabel: "Copy the Codex config",
     media: "connect-codex-01"
@@ -129,7 +129,7 @@ export const CLIENTS: ClientGuide[] = [
     name: "opencode",
     where: "In a terminal, locally over stdio or against the hosted server",
     status: "verified",
-    note: "Verified with opencode 2.4.6 on 2026-12-10 over stdio, and with 2.5.0 on 2026-12-11 against the hosted server.",
+    note: "Verified with 2.4.6 over stdio (2026-12-10); connected against the hosted server with 2.5.0 (2026-12-11).",
     steps: [
       "Run the command below (add --global to save it in your user config instead of the project).",
       "For the hosted server instead: opencode mcp add keystone --url " + HOSTED_URL + ", then run opencode mcp list and opencode mcp auth keystone together to sign in."
@@ -162,7 +162,7 @@ export const CLIENTS: ClientGuide[] = [
     steps: [
       "Save the config below as .cursor/mcp.json in your project, or ~/.cursor/mcp.json for every project."
     ],
-    check: "The server is enabled under Customize and its tools are listed in chat; the Output panel's MCP Logs show the start-up and every call.",
+    check: "The server is enabled under Customize; its tools are listed under Available Tools in chat; the Output panel's MCP Logs show the start-up and every call.",
     copyText: `{ "mcpServers": { "keystone": {\n    "command": "/path/to/keystone",\n    "args": ["serve", "--stdio", "--student", "ann", "--data", "/home/you/keystone"] } } }`,
     copyLabel: "Copy the Cursor config",
     media: "connect-cursor-01"
@@ -176,7 +176,7 @@ export const CLIENTS: ClientGuide[] = [
     steps: [
       "Save the config below as .vscode/mcp.json, or use Chat: Open Customizations, MCP Servers, Add Server, Command (stdio)."
     ],
-    check: "MCP: List Servers shows the server and its controls. Then ask for progress and expand the tool call in the chat.",
+    check: "MCP: List Servers shows the server and its controls. Adding a config does not prove a session can use it: ask for progress and expand the tool call in the chat.",
     copyText: `{ "servers": { "keystone": {\n    "type": "stdio",\n    "command": "/path/to/keystone",\n    "args": ["serve", "--stdio", "--student", "ann", "--data", "/home/you/keystone"] } } }`,
     copyLabel: "Copy the VS Code config",
     media: "connect-vscode-01"

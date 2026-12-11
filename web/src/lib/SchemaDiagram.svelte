@@ -1,8 +1,9 @@
 <script lang="ts">
   /**
-   * The store schema (docs/graph-model.md), drawn simply: five node kinds and the edges
-   * between them. Colours are theme tokens only. The same information is in the list
-   * under the diagram for anyone who cannot read the drawing.
+   * The store schema (docs/graph-model.md), drawn simply: the five node kinds that hold
+   * your study data, and the edges between them. (The Meta and GraphClock nodes hold
+   * store bookkeeping and are not drawn.) Colours are theme tokens only. The same
+   * information is in the list under the diagram for anyone who cannot read the drawing.
    */
   const nodes = [
     { id: "material", label: "Material", x: 12, y: 78 },
@@ -29,10 +30,11 @@
   <svg viewBox="0 0 740 268" width="740" height="268" role="img" aria-labelledby="schema-title schema-desc">
     <title id="schema-title">One Relate file per student: nodes and edges</title>
     <desc id="schema-desc">
-      Material, Concept, Question, Answer and MasteryChange nodes. A concept comes from a
-      material and requires other concepts first. A question tests a concept. An answer
-      answers a question. A mastery change records a status change for a concept, backed
-      by answering evidence.
+      Material, Concept, Question, Answer and MasteryChange nodes — the five kinds that
+      hold your study data; two further nodes hold store bookkeeping only. A concept comes
+      from a material and requires other concepts first. A question tests a concept. An
+      answer answers a question. A mastery change records a status change for a concept,
+      backed by answering evidence.
     </desc>
     {#each edges as edge (edge.label)}
       {@const a = byId.get(edge.from)!}
@@ -42,6 +44,7 @@
         <text class="edge-label" x={a.x + 75} y={a.y - 30} text-anchor="middle">{edge.label}</text>
       {:else if edge.from === "change" && edge.to === "answer"}
         <path d="M {a.x + boxW} {a.y + 22} L {b.x} {b.y + 22}" fill="none" />
+        <text class="edge-label" x={548} y={150} text-anchor="middle">evidence</text>
       {:else if edge.from === "change"}
         <path d="M {a.x + 40} {a.y} L {b.x + 40} {b.y + boxH}" fill="none" />
       {:else}
@@ -60,8 +63,9 @@
   <li><span class="num">Concept</span> — a topic; it <span class="num">requires</span> earlier topics first.</li>
   <li><span class="num">Question</span> — tests one concept; its answer key is stored with it and shown only after an answer.</li>
   <li><span class="num">Answer</span> — answers a question, exactly as given.</li>
-  <li><span class="num">MasteryChange</span> — a status change for a concept, backed by the answers that caused it.</li>
+  <li><span class="num">MasteryChange</span> — a status change for a concept, backed by the answers that caused it (the <span class="num">EVIDENCE</span> edge).</li>
 </ul>
+<p class="note">Two more node kinds hold store bookkeeping only (counts and the schema version) and are not drawn: <span class="num">Meta</span> and <span class="num">GraphClock</span>.</p>
 
 <style>
   .diagram-scroll {
@@ -102,5 +106,10 @@
   }
   .edge-list .num {
     color: var(--text);
+  }
+  .note {
+    color: var(--dim);
+    font-size: 0.85rem;
+    margin: 0.5rem 0 0;
   }
 </style>

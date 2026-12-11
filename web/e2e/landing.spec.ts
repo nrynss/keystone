@@ -132,6 +132,16 @@ test("the landing page carries the connect guides with honest statuses and a wor
   await context.close();
 });
 
+test("a trailing slash on /help keeps the public chrome (the server allows /help/)", async () => {
+  test.setTimeout(120_000);
+  const page = await themedPage("light", 1280);
+  await page.goto(`${base}/help/`);
+  await expect(page.getByRole("heading", { name: "Help", level: 1 })).toBeVisible();
+  // Public chrome: the footer (present only on public pages) and the centre nav.
+  await expect(page.locator("footer").getByRole("link", { name: "Privacy" })).toBeVisible();
+  await page.context().close();
+});
+
 const TOOL_NAMES = [
   "add_concepts",
   "add_material",
@@ -161,5 +171,11 @@ test("the tool reference on /help lists every tool, and the landing page expands
   await page.goto(`${base}/`);
   await page.getByText(/Show all 15 tools/).click();
   await expect(page.getByRole("cell", { name: "why", exact: true })).toBeVisible();
+  // The query excerpts are verbatim from the named query files (queries/*.cypher):
+  // distinctive lines from next_to_study and questions_evidence must be present as shown.
+  const how = page.locator("#how-it-works");
+  await expect(how).toContainText("OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)");
+  await expect(how).toContainText("WHERE all(p IN prereqs WHERE p.status = 'mastered')");
+  await expect(how).toContainText("a.correct AS correct, a.answered_at AS answered_at, a.day AS day");
   await page.context().close();
 });

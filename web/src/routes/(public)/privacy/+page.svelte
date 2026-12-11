@@ -34,8 +34,10 @@
     account: your normalised address (lower-cased; the email itself is sent to the address as you
     typed it), and your first and last sign-in. The address is kept so that a deletion
     confirmation can be sent to it; it is not used for anything else, and no mailing is ever sent.
-    An address that asks for a code but never completes a sign-in is not stored: only a hash of
-    the code is kept, bound to that sign-in attempt, and it expires.
+    An address that asks for a code but never completes a sign-in is not stored: only a record
+    keyed by a hash of that sign-in attempt is kept, holding a hash of the code and your account
+    id (which is itself a hash of the address) — never the address itself in that record — and it
+    expires.
   </p>
   <p>
     One consequence worth knowing: GitHub and email accounts are not linked. Signing in with
@@ -47,8 +49,8 @@
   <h3>Emailed sign-in codes</h3>
   <p>
     A code is emailed through Resend, the sending service, which as the sender sees the address it
-    is sent to. Only a hash of the code is stored — never the code itself — and each code works
-    once, for ten minutes, with at most five guesses.
+    is sent to. Only a hash of the code is stored, bound to that sign-in attempt — never the code
+    itself — and each code works once, for ten minutes, with at most five guesses.
   </p>
 
   <h3>Logs</h3>
@@ -76,7 +78,7 @@
     Your sign-in record and study file are kept while your account exists. Short-lived things
     clean themselves up: sign-in flows last minutes, expired emailed codes and finished sessions
     are removed automatically, and a client registration that is never used is removed an hour
-    after registering.
+    after registering — or sooner if the cap on unused clients needs the space.
   </p>
   <p>
     <em>
@@ -132,7 +134,12 @@
     margin: 1.5rem 0 0.4rem;
   }
   section {
-    margin-top: 2.5rem;
+    margin-top: 3rem;
+  }
+  @media (min-width: 768px) {
+    section {
+      margin-top: 6rem;
+    }
   }
   p {
     line-height: 1.6;

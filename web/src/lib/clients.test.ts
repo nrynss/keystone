@@ -9,6 +9,8 @@ import { CLIENTS, HOSTED_URL } from "./clients";
  * rounded up on the page.
  */
 const clientsMd = readFileSync(new URL("../../../docs/clients.md", import.meta.url), "utf8");
+// The docs wrap lines mid-sentence; fragments are matched against the unwrapped text.
+const clientsMdFlat = clientsMd.replace(/\s+/g, " ");
 
 function matrixRow(client: string, transport: string): string {
   const line = clientsMd
@@ -40,9 +42,13 @@ describe("connect guide cards against docs/clients.md", () => {
       expect(card, `card ${id}`).toBeDefined();
       expect(card!.status, `${client} card status`).toBe(statusWord);
     }
-    // The opencode remote row is connected too; the card's note says so.
+    // The opencode remote row is connected too; the card's note must say exactly that
+    // (verified is the stdio row only — joining the transports under one "verified"
+    // would round the remote result up).
     expect(matrixRow("opencode", "remote").toLowerCase()).toContain("connected");
-    expect(CLIENTS.find((c) => c.id === "opencode")!.note).toContain("2026-12-11");
+    expect(CLIENTS.find((c) => c.id === "opencode")!.note).toBe(
+      "Verified with 2.4.6 over stdio (2026-12-10); connected against the hosted server with 2.5.0 (2026-12-11)."
+    );
   });
 
   it("keeps Claude Desktop on your own machine honestly untested", () => {
@@ -55,28 +61,34 @@ describe("connect guide cards against docs/clients.md", () => {
   });
 
   it("keeps each card's check sentence in docs/clients.md", () => {
-    // The fragment of the check that must appear verbatim in the docs.
-    const fragments: Record<string, string> = {
-      claude: "ask for `progress`",
-      chatgpt: "pick the plugin, ask for `progress`",
-      gemini: "pick the app, ask for `progress`",
-      grok: "ask for `progress` in a chat",
-      "claude-code": "claude mcp list",
-      codex: "codex mcp list",
-      opencode: "opencode mcp list",
-      "gemini-cli": "gemini mcp list",
-      cursor: "MCP Logs",
-      vscode: "MCP: List Servers",
-      "self-hosted": "serve --stdio --student ann"
+    // The fragment(s) of the check that must appear verbatim in the docs — every clause
+    // of the docs' check, so a card cannot silently drop part of it.
+    const fragments: Record<string, string[]> = {
+      claude: ["ask for `progress`"],
+      chatgpt: ["pick the plugin, ask for `progress`"],
+      gemini: ["pick the app, ask for `progress`", "asks you to confirm write actions"],
+      grok: ["ask for `progress` in a chat"],
+      "claude-code": ["claude mcp list", "claude mcp get keystone` shows one"],
+      codex: [
+        "codex mcp list",
+        "codex mcp get keystone` shows the command and arguments Codex will run"
+      ],
+      opencode: ["opencode mcp list"],
+      "gemini-cli": ["gemini mcp list"],
+      cursor: ["Available Tools", "MCP Logs"],
+      vscode: ["MCP: List Servers", "does not prove a session can use it"],
+      "self-hosted": ["serve --stdio --student ann"]
     };
     for (const card of CLIENTS) {
-      const fragment = fragments[card.id];
-      expect(fragment, `check fragment for ${card.id}`).toBeDefined();
-      expect(clientsMd, `${card.id} check in docs`).toContain(fragment);
-      expect(
-        card.check.replaceAll("`", "").toLowerCase(),
-        `${card.id} check shown on the card`
-      ).toContain(fragment.replaceAll("`", "").toLowerCase());
+      const cardFragments = fragments[card.id];
+      expect(cardFragments, `check fragments for ${card.id}`).toBeDefined();
+      for (const fragment of cardFragments) {
+        expect(clientsMdFlat, `${card.id} check in docs`).toContain(fragment);
+        expect(
+          card.check.replaceAll("`", "").toLowerCase(),
+          `${card.id} check shown on the card`
+        ).toContain(fragment.replaceAll("`", "").toLowerCase());
+      }
     }
   });
 

@@ -4,8 +4,8 @@
  * The student guide text the MCP server hands assistants (the `help` tool and the
  * `getting_started` block) is written once in Rust; this file mirrors it for /help, so the
  * page and the chat say the same thing in the same words. The strings below are copied word
- * for word (guide.test.ts pins the two sentences that must not drift: the shared call to
- * action and the daily-rhythm sentence). If the Rust text changes, change this file too.
+ * for word, and guide.test.ts pins them verbatim against the Rust constants (generated
+ * from src/mcp/guide.rs itself). If the Rust text changes, change this file and re-pin.
  */
 
 export const ASSISTANT_CTA = "Open your assistant and say Keystone review";

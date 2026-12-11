@@ -9,18 +9,20 @@
   import { CLIENTS_DOC_URL, GRAPH_MODEL_URL, MCP_DOC_URL } from "./session";
   import type { ConceptSummary, Edge } from "./types";
 
-  // The hero map: the committed sample guide's shape (fractions, ratios, percentages),
-  // rendered from built-in data with no network request.
+  // The hero map: four topics from the committed sample guide (samples/algebra.rl),
+  // with their real statuses, dependent counts and edges (verified against the file:
+  // percentages is id `percent` and requires both decimals and ratios).
   const heroConcepts: ConceptSummary[] = [
-    { id: "fractions", name: "Fractions", status: "mastered", dependents: 3 },
-    { id: "ratios", name: "Ratios", status: "practising", dependents: 1 },
-    { id: "percentages", name: "Percentages", status: "not_started", dependents: 0 },
-    { id: "decimals", name: "Decimals", status: "due", dependents: 0 }
+    { id: "fractions", name: "Fractions", status: "mastered", dependents: 9 },
+    { id: "ratios", name: "Ratios", status: "mastered", dependents: 5 },
+    { id: "percent", name: "Percentages", status: "mastered", dependents: 1 },
+    { id: "decimals", name: "Decimals", status: "mastered", dependents: 2 }
   ];
   const heroEdges: Edge[] = [
     { from: "ratios", to: "fractions" },
-    { from: "percentages", to: "ratios" },
-    { from: "decimals", to: "fractions" }
+    { from: "decimals", to: "fractions" },
+    { from: "percent", to: "decimals" },
+    { from: "percent", to: "ratios" }
   ];
 
   const pillLabel: Record<ClientStatus, string> = {
@@ -61,7 +63,10 @@
       selected={null}
       interactive={false}
     />
-    <p class="graph-caption">A topic map from the sample guide: topics on the left are needed first.</p>
+    <p class="graph-caption">
+      From the sample guide: 13 topics built up over 56 days of study. Fractions is needed by 9
+      other topics; all four shown here are mastered.
+    </p>
   </div>
 </section>
 
@@ -116,7 +121,7 @@
     </li>
     <li>
       <h3>4. A topic is held back, and the checklist says why</h3>
-      <MediaSlot name="session-gate-why-01" caption="Why Percentages is not ready yet (the why tool): Score 5/8 · Days 2/3 · Questions ✓ — it needs correct answers on 1 more day, and Ratios mastered first." />
+      <MediaSlot name="session-gate-why-01" caption="Why Percentages is not ready yet (the why tool): the gate checklist — score, days and questions — says what is still needed, here correct answers on another day and Ratios mastered first." />
       <p>
         A topic counts as mastered only with a score of at least 8, correct answers to at least 2
         different questions on at least 3 different days, spread over time. The checklist shows
@@ -158,7 +163,9 @@
     Status words below are from the client trials (docs/clients.md, December 2026): <strong>Verified</strong>
     means a full study session ran with no tool errors; <strong>Connected</strong> means the client signed
     in and called tools but the full session has not been run yet; <strong>Untested</strong> means the setup
-    comes from the client's own docs only.
+    comes from the client's own docs only; <strong>Not available yet</strong> means the provider does not
+    currently offer it or the connection is parked (see the card's reason); <strong>Local</strong> means it
+    runs on your own machine.
   </p>
   <div class="cards">
     {#each CLIENTS as card (card.id)}
@@ -224,12 +231,28 @@
     topic need first, what else rests on it, and where is the chain broken?
   </p>
   <SchemaDiagram />
-  <p class="prose small">Two of the named queries, in the form they run:</p>
-  <pre class="num snippet">MATCH (c:Concept {'{'}id: $id{'}'})-[:REQUIRES*1..]->(p:Concept)
-RETURN p.id AS needs_first, p.status AS status</pre>
-  <pre class="num snippet">MATCH (a:Answer)-[:ANSWERS]->(q:Question)-[:TESTS]->(c:Concept {'{'}id: $id{'}'})
-WHERE a.grader = 'keystone' AND a.correct = true
-RETURN count(DISTINCT a.day) AS days, count(DISTINCT q.id) AS questions</pre>
+  <p class="prose small">
+    Excerpts from the named queries Keystone runs — <span class="num">next_to_study</span> (which
+    topics are ready to study) and <span class="num">questions_evidence</span> (the answers that
+    count toward mastery for one topic), verbatim from the query files:
+  </p>
+  <p class="num query-name">queries/next_to_study.cypher</p>
+  <pre class="num snippet">// Frontier concepts ready to study: not mastered, with every direct prerequisite mastered.
+MATCH (c:Concept)
+WHERE c.status &lt;&gt; 'mastered'
+OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)
+WITH c, collect(p) AS prereqs
+WHERE all(p IN prereqs WHERE p.status = 'mastered')
+OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)
+  WHERE a.grader = 'keystone'
+WITH c, max(a.answered_at) AS last_practiced_at, count(DISTINCT a) AS evidence_count
+// … then ordered by urgency, dependents, and longest since practice</pre>
+  <p class="num query-name">queries/questions_evidence.cypher</p>
+  <pre class="num snippet">MATCH (a:Answer)-[:ANSWERS]->(q:Question)-[:TESTS]->(c:Concept {'{'}id: $concept_id{'}'})
+WHERE a.grader = 'keystone'
+RETURN a.id AS id, a.seq AS seq, q.id AS question_id, a.question_kind AS question_kind,
+       a.correct AS correct, a.answered_at AS answered_at, a.day AS day
+ORDER BY seq</pre>
   <p class="prose small">
     The same queries can be run by hand in the database: the dashboard's developer toggle shows
     the query behind each panel. Read more in the <a href={GRAPH_MODEL_URL}>graph model</a>, the
@@ -315,7 +338,7 @@ RETURN count(DISTINCT a.day) AS days, count(DISTINCT q.id) AS questions</pre>
   }
   @media (min-width: 768px) {
     section {
-      margin-top: 4rem;
+      margin-top: 6rem;
     }
   }
   h2 {
@@ -335,7 +358,7 @@ RETURN count(DISTINCT a.day) AS days, count(DISTINCT q.id) AS questions</pre>
     display: grid;
     gap: 2rem;
   }
-  @media (min-width: 900px) {
+  @media (min-width: 1200px) {
     .hero {
       grid-template-columns: 1fr 1.2fr;
       align-items: start;
@@ -486,6 +509,11 @@ RETURN count(DISTINCT a.day) AS days, count(DISTINCT q.id) AS questions</pre>
     font-weight: 600;
     color: var(--accent);
     padding: 0.3rem 0;
+  }
+  .query-name {
+    color: var(--dim);
+    font-size: 0.85rem;
+    margin: 1rem 0 0.3rem;
   }
   .snippet {
     background: var(--sunken);

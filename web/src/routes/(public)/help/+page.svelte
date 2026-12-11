@@ -197,19 +197,22 @@
   <h3>What time zone counts as a “day”?</h3>
   <p>
     Answers are counted on your local day, in the study time zone recorded when your record was
-    created (chosen on the consent page, or with <span class="num">?tz=Asia/Kolkata</span> on the
-    MCP URL). An answer just after midnight in that zone counts for the new day — recomputing days
-    in UTC would disagree, so the stored local day is what mastery uses.
+    created. On the hosted server you choose it on the consent page, and a
+    <span class="num">?tz=Asia/Kolkata</span> on the MCP URL wins over that; with neither, the
+    server's own configured time zone is used. An answer just after midnight in that zone counts
+    for the new day — recomputing days in UTC would disagree, so the stored local day is what
+    mastery uses.
   </p>
 
   <h3>Are there limits on my record?</h3>
   <p>
-    On the hosted server, one account can hold at most 20 live client connections (a new one signs
-    out the oldest), 8 chat sessions and 10 dashboard sessions at once (a new one ends the oldest).
-    Sign-ins are limited to 10 at once, then 1 every 2 minutes, and emailed codes to 5 an hour per
-    address, with 5 guesses per code. One study record holds at most 10,000 topics, 50,000
-    questions and 100,000 answers. These limits stop one account from filling the server; ordinary
-    study never reaches them.
+    On the hosted server, per account: at most 20 live client connections (a new one signs out
+    the oldest), 8 chat sessions and 10 dashboard sessions at once (a new one ends the oldest),
+    and completed sign-ins limited to 10 at once, then 1 every 2 minutes. Per network address,
+    sign-in attempts are limited to 10 sign-in starts in 6 seconds (a further start is refused
+    with a wait). Emailed codes are limited to 5 an hour per address, with 5 guesses per code.
+    One study record holds at most 10,000 topics, 50,000 questions and 100,000 answers. These
+    limits stop one account from filling the server; ordinary study never reaches them.
   </p>
 
   <h3>Can I export my guide without answer keys?</h3>
@@ -238,9 +241,10 @@
 
   <h3>Why is a topic “Not ready yet”?</h3>
   <p>
-    Either an earlier topic still needs mastering (or a quick check) first, or the topic needs
-    correct answers on more days. Ask your assistant “why” for the exact checklist. See
-    <a href="#mastery">How mastery works</a>.
+    Because it is still waiting on an earlier topic: the dashboard says “Check X first” when that
+    earlier topic is due for a quick check, and “Master X first” otherwise. (A topic with nothing
+    left to master first is “Ready to start”, however many days it still needs.) Ask your assistant
+    “why” for the exact checklist. See <a href="#mastery">How mastery works</a>.
   </p>
 </section>
 
@@ -263,7 +267,12 @@
     margin: 1.5rem 0 0.4rem;
   }
   section {
-    margin-top: 2.5rem;
+    margin-top: 3rem;
+  }
+  @media (min-width: 768px) {
+    section {
+      margin-top: 6rem;
+    }
   }
   p,
   li {

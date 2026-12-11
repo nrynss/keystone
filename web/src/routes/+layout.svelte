@@ -7,11 +7,18 @@
 
   let { children } = $props();
 
-  const isPublicPage = $derived(["/", "/help", "/privacy"].includes(page.url.pathname));
+  // A single trailing slash is the same page (the server allows /help/ and /privacy/ too).
+  const pathname = $derived(
+    page.url.pathname.length > 1 && page.url.pathname.endsWith("/")
+      ? page.url.pathname.slice(0, -1)
+      : page.url.pathname
+  );
+  const isPublicPage = $derived(["/", "/help", "/privacy"].includes(pathname));
 
   // Public pages get the full header and footer; every page gets a Help link. The sign-in
-  // button appears only where sign-in exists (public mode, signed out).
-  let session = $state<SessionKind>("local");
+  // button appears only where sign-in exists (public mode, signed out). Until the probe
+  // answers, neither button shows (the same rendering as local mode, so nothing flashes).
+  let session = $state<SessionKind | "pending">("pending");
   onMount(() => {
     const controller = new AbortController();
     void probeSession(controller.signal).then((s) => {
