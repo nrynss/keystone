@@ -309,18 +309,101 @@ then install it.
 **Check it connected:** type `@` in a prompt, pick the plugin, ask for `progress`, and expand the
 tool call to see its input and output.
 
-**Known issue: Dynamic Client Registration fails (2026-12-10).**
+**Known issue: Dynamic Client Registration fails (2026-12-10; investigated 2026-12-11, #78).**
 - **Symptom.** With *Registration method* set to *Dynamic Client Registration (DCR)*, *Create*
   fails with "Some app settings were rejected. Check the server URL or tunnel ID, icon, and
   authentication settings".
 - **Where it fails.** ChatGPT reads Keystone's metadata correctly: the advanced settings show
   every endpoint, including the Registration URL. But it never calls `/oauth/register`; the
   server logs show only metadata reads. So the refusal happens inside ChatGPT, not at Keystone.
-- **Why CIMD is no help.** ChatGPT's own client document (`https://chatgpt.com/oauth/client.json`)
-  asks for `private_key_jwt`, and Keystone accepts public clients only. So turning on
-  `--cimd-origin https://chatgpt.com/oauth/` would not help either.
+- **What was checked (2026-12-11, #78).** Both metadata documents were captured from a local
+  public-mode server (`examples/public_demo.rs`) and from the hosted server (identical shape),
+  then compared field by field with: OpenAI's [custom MCP server guide](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+  and [plugins authentication guide](https://developers.openai.com/plugins/build/auth)
+  (accessed 2026-12-11), the [MCP authorization spec, revision 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+  and its [client registration page](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration)
+  (DCR is deprecated there in favour of CIMD, retained for compatibility), the 2025-11-25
+  revision's registration priority order, and ChatGPT's own client document at
+  `https://chatgpt.com/oauth/client.json` (accessed 2026-12-11: it declares
+  `token_endpoint_auth_method` `private_key_jwt`, `token_endpoint_auth_methods_supported`
+  `["none", "private_key_jwt"]`, `token_endpoint_auth_signing_alg` `RS256`, `jwks_uri` `https://chatgpt.com/oauth/jwks.json`).
 
-**Workaround: register the client yourself.** Run this once. It prints a `client_id`:
+  | Requirement (source) | Keystone | Verdict |
+  |---|---|---|
+  | `registration_endpoint` advertised when DCR is supported (OpenAI auth guide) | `https://HOST/oauth/register`, and DCR works (claude.ai, opencode) | OK |
+  | `token_endpoint_auth_methods_supported` lists the methods the token endpoint accepts (OpenAI auth guide) | `["none"]`, and the token endpoint accepts only public clients | Correct as-is; no doc requires listing `private_key_jwt` — advertising it without verification would be false |
+  | `code_challenge_methods_supported` must include `S256` (OpenAI auth guide; MCP spec refuses to proceed without it) | `["S256"]`, and PKCE S256 is enforced | OK |
+  | `grant_types_supported` / `response_types_supported` match the implemented flows (RFC 8414) | `["authorization_code", "refresh_token"]` / `["code"]`, response mode `query` | OK |
+  | Scopes: PRM `scopes_supported` is the resource's scopes; `offline_access` belongs in AS metadata, not PRM (MCP 2026-07-28) | PRM `["keystone"]`; AS `["keystone", "offline_access"]`; the 401 challenge sends `scope="keystone"` | OK |
+  | Resource identifier consistency: PRM `resource`, `authorization_servers`, AS `issuer`, and the `iss` returned on authorization responses are one value (OpenAI auth guide, RFC 9207) | `resource` `https://HOST/mcp`, issuer and `authorization_servers` `https://HOST`, `iss` returned on success and error redirects, `authorization_response_iss_parameter_supported: true` | OK |
+  | `revocation_endpoint` and its auth methods match the implementation (RFC 7009) | Advertised, methods `["none"]`; revocation takes token + `client_id`, no secret | OK |
+  | PRM fields `resource`, `authorization_servers`, `scopes_supported`, `bearer_methods_supported` (RFC 9728; OpenAI example) | All present (`bearer_methods_supported: ["header"]`), plus `resource_name` | OK |
+  | `GET /mcp` unauthenticated gets the `resource_metadata` challenge (MCP spec discovery) | 401 with `resource_metadata="https://HOST/.well-known/oauth-protected-resource/mcp"`, `scope="keystone"` | OK |
+  | `/.well-known/openid-configuration` must not serve a half-OIDC document (a non-OP answering it with OAuth metadata fails validation; reported live by another MCP server, tend #812, 2026-12-07) | 404 JSON; Keystone is not an OpenID provider | OK |
+  | Pushed authorization requests (PAR) | No current OpenAI or MCP document requires PAR for connector creation; not implemented and not advertised | Not applicable |
+  | `client_id_metadata_document_supported` (MCP client-registration priority: CIMD before DCR) | `false` on the hosted server at the time of investigation, before the ChatGPT origin was configured. Since #78 step 1b the fetch accepts a document when `none` is among its *effective* methods (the plural `token_endpoint_auth_methods_supported` when present, authoritative over the singular preference; else the singular `token_endpoint_auth_method`; else default `none`), so ChatGPT's document — singular `private_key_jwt`, plural `["none", "private_key_jwt"]` — is accepted as a public client and signs in with `none` + PKCE. `private_key_jwt` *verification* is still not implemented (step 3 below) | The production deploy enables CIMD for the ChatGPT OAuth prefix. Live ChatGPT verification is pending |
+
+- **Conclusion.** No metadata field is wrong or missing relative to what Keystone implements,
+  so there is no metadata-only fix to make: every value above already matches the implemented
+  behaviour, and adding `private_key_jwt` (or CIMD) to the metadata without implementing it
+  would advertise a flow that then fails at the token endpoint. The most plausible remaining
+  cause is the CIMD row: OpenAI's docs say ChatGPT prioritises CIMD when the authorization
+  server advertises it, supports `none` and `private_key_jwt` for CIMD clients, and selects
+  the token auth method from the intersection of the server's methods and its document's
+  methods (the SEP-3149 transition). A second MCP server (tend, December 2026) hit the
+  identical symptom — metadata reads only, never `/oauth/register` — and reports fixing it
+  live by implementing CIMD with `private_key_jwt` verification (tend PRs
+  [#812](https://github.com/Open330/tend/pull/812) and [#813](https://github.com/Open330/tend/pull/813));
+  tend bundled several changes, so that attribution is corroboration, not proof. Whether
+  ChatGPT's Create-time validation rejects a DCR-only server, or requires `private_key_jwt`
+  specifically, cannot be settled from the documents alone; it needs the live retest below.
+- **Scoped fix plan (step 1b implemented in #78; the rest is owner/operator action).**
+  1. *Step 1b — done in #78 (plural-`none` acceptance, no JWT verification):* the CIMD
+     fetch parses `token_endpoint_auth_methods_supported` and accepts the document as a
+     public client when `none` is among its *effective* methods — the plural list when
+     present (authoritative over the singular preference; an empty plural, or one without
+     `none`, is rejected even if the singular says `none`), else the singular
+     `token_endpoint_auth_method`, else the default `none`. The client is registered with
+     method `none`, the AS metadata still advertises only `["none"]` (the server selects
+     `none` from the intersection), and PKCE is unchanged. Unit tests pin the method
+     matrix, and an integration test drives a ChatGPT-shaped document (singular
+     `private_key_jwt` + plural `["none", "private_key_jwt"]` + `jwks_uri`) through
+     authorize and token exchange as a public client.
+  2. *Hosted verification:* after the production workflow deploys with
+     `--cimd-origin https://chatgpt.com/oauth/`, retry *Create* choosing CIMD registration. With step 1b, ChatGPT's plain
+     `client.json` URL is fetchable as-is (no `?token_endpoint_auth_method=none`
+     variant needed, though that would also be accepted). If ChatGPT negotiates
+     `none` — as OpenAI's intersection rule predicts when the server advertises only
+     `none` — it should connect with no further work. If *Create* still rejects, or
+     the logs show ChatGPT presenting only a `private_key_jwt` flow, step 3 is required.
+  3. *Implement `private_key_jwt` for CIMD clients (fallback/hardening if step 2
+     fails):* parse the document's singular and plural auth methods, `jwks_uri` and
+     signing alg; fetch the JWKS under the existing CIMD SSRF rules (trusted prefix,
+     https, timeouts, size cap, no off-origin redirect, bounded cache TTL,
+     rate-limited refetch on an unknown `kid`); verify the assertion with an alg
+     allowlist of **`RS256` only** — ChatGPT's document declares the singular field
+     `token_endpoint_auth_signing_alg: "RS256"` (fetched 2026-12-11; it publishes no
+     plural alg-values field), so no other alg is accepted unless the document
+     changes to declare one (the revisit trigger) — never `none`, never HMAC, never an
+     embedded `jwk` header, and the JWKS key selected by `kid` must have `kty`
+     matching the alg (`RS256` → `RSA`): a key of another type never verifies even if
+     the `kid` matches (key-type confusion guard). Also check `iss` = `sub` =
+     `client_id`, `aud` the token endpoint or the issuer, `exp` required and at most
+     an hour ahead, `nbf` with a small clock skew, and a single-use `jti` replay
+     cache kept until `exp` plus skew. Accept the client from the assertion at the
+     token endpoint, keep codes and refresh tokens bound to the signing client (a
+     document that later drops `private_key_jwt` must stop working for grants made
+     to it), and advertise `private_key_jwt` plus
+     `token_endpoint_auth_signing_alg_values_supported` only when CIMD is configured;
+     DCR stays `none`-only unless registration-time `jwks_uri` support is also built.
+     Effort/risk: a medium change — new signature-verification code (dependency choice
+     needs approval: `ring` is already in the tree transitively, a JWT crate is not),
+     with alg-confusion, replay, key-rotation and SSRF edges, all needing negative
+     tests. Benefit: ChatGPT connects automatically, with no manual client to register
+     or expire. Until step 2 is live-verified, the workaround below stays.
+
+**Workaround (still needed until the CIMD work above is implemented and live-verified):
+register the client yourself.** Run this once. It prints a `client_id`:
 
 ```sh
 curl -s -X POST https://keystone.nryn.dev/oauth/register -H 'content-type: application/json' \
@@ -337,9 +420,17 @@ Then, in *OAuth advanced settings*:
 The callback ChatGPT shows, `https://chatgpt.com/connector_platform_oauth_redirect`, must match
 the one registered.
 
-**Known issue: confirmations on reads.** ChatGPT treats every tool without a `readOnlyHint`
-annotation as a write and asks for confirmation by default; Keystone's tools carry no annotations yet, so expect a confirmation
-on reads too (you can remember the choice for the conversation).
+**Confirmations on reads: annotations shipped (#78), live recheck pending.** ChatGPT
+treats every tool without a `readOnlyHint` annotation as a write (OpenAI's guide says it
+"respect[s] the `readOnlyHint` tool annotation" and that tools without it are treated as
+write actions), and Keystone's tools carried no annotations, so ChatGPT asked for
+confirmation on reads too. Every tool now declares explicit annotations (the audited set
+is in [mcp.md](mcp.md#tools)): `progress`, `at_risk`, `why`, `recall`, `get_question`,
+`list_subjects` and `help` are read-only; `next_to_study` and `due_for_review` are not,
+because they can apply due reviews. ChatGPT should therefore run the read-only tools
+without asking and still ask before writes — but that has **not yet been rechecked in
+ChatGPT itself**: the owner check is to run `progress` in a fresh ChatGPT conversation on
+the hosted server and confirm no confirmation is requested (#78).
 
 ### Gemini app
 

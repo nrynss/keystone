@@ -841,6 +841,25 @@ dropped. Types, bounds, patterns, required fields and descriptions are unchanged
 loosened: the strictness above (unknown fields refused) is enforced when the arguments are
 deserialized, not by the published schema.
 
+**Annotations (#78).** Every tool declares explicit MCP annotations, audited against what the
+tool actually writes (a test pins each tool's hints and fails on a new tool without an audit
+row): `readOnlyHint` is true only for `get_question`, `why`, `at_risk`, `progress`, `recall`,
+`list_subjects` and `help`, which write nothing (`help` opens no store at all).
+`next_to_study` and `due_for_review` are **not** read-only: when a review falls due they apply
+it (a `MasteryChange` write), so clients ask before them; a repeat applies nothing further,
+so they are idempotent (only the `newly_due` report differs). Only `merge_concepts` is
+destructive — it deletes the source concept, with no unmerge. `remove_concept` only retires
+(its questions, answers and history stay, and `restore_concept` reverses it) and
+`unlink_concepts` removes one prerequisite edge (re-addable with `add_concepts`), so neither
+is destructive. Idempotent is true everywhere except `submit_answer` (a new answer each
+call), `add_questions` (a repeat is refused, or mints new ids), `grade_free_text` (a repeat
+is refused) and `merge_concepts` (a repeat finds the source gone); the find-or-create and
+merge-on-id writers (`add_material`, `add_subject`, `add_concepts`, `link_concepts`) and the
+retire/restore/unlink tools are no-ops on a repeat. `openWorldHint` is false for every tool:
+they touch only the student's own store. Hints are advisory (the spec says clients must not
+trust them from untrusted servers), but clients that respect `readOnlyHint` — ChatGPT does —
+then run the read-only tools without asking for confirmation.
+
 Text is refused (`invalid_input`, naming the field and the code point) if it holds a control
 character (NUL included) or a bidi control (U+202A-U+202E, U+2066-U+2069), which could hide or
 reorder what the dashboard shows. One-line text (material titles, concept names, choice ids and

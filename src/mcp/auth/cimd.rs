@@ -96,6 +96,36 @@ struct Document {
     client_name: Option<String>,
     redirect_uris: Vec<String>,
     token_endpoint_auth_method: Option<String>,
+    /// The plural method list (SEP-3149 transition): when present it is
+    /// authoritative over the singular preference above (see
+    /// [`Document::accepts_public_client`]).
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
+}
+
+impl Document {
+    /// Whether this document can be used as a public client: our token
+    /// endpoint accepts only `none` (PKCE, no client authentication), so
+    /// `none` must be among the document's *effective* methods — the plural
+    /// `token_endpoint_auth_methods_supported` when the document publishes
+    /// it (even empty, or even when the singular preference differs), else
+    /// the singular `token_endpoint_auth_method`, else the default `none`.
+    ///
+    /// ChatGPT's document (`https://chatgpt.com/oauth/client.json`, fetched
+    /// 2026-12-11) declares singular `private_key_jwt` but plural
+    /// `["none", "private_key_jwt"]`: it is accepted here and registered as
+    /// a `none` client (the server selects `none`, the one method both
+    /// sides share; our AS metadata advertises only `["none"]`). Accepting
+    /// it needs no JWT verification — the client then authenticates with
+    /// `none` and PKCE like any public client (#78).
+    fn accepts_public_client(&self) -> bool {
+        match &self.token_endpoint_auth_methods_supported {
+            Some(methods) => methods.iter().any(|m| m == "none"),
+            None => self
+                .token_endpoint_auth_method
+                .as_deref()
+                .is_none_or(|m| m == "none"),
+        }
+    }
 }
 
 struct Cached {
@@ -308,13 +338,10 @@ impl Cimd {
         if doc.client_id != client_id {
             return Err("the metadata document's client_id does not match its URL".into());
         }
-        if doc
-            .token_endpoint_auth_method
-            .as_deref()
-            .is_some_and(|m| m != "none")
-        {
+        if !doc.accepts_public_client() {
             return Err(
-                "only public clients (token_endpoint_auth_method none) are supported".into(),
+                "only public clients (token_endpoint_auth_method(s) including none) are supported"
+                    .into(),
             );
         }
         let redirect_uris = super::oauth::check_redirect_uris(&doc.redirect_uris)?;
@@ -420,5 +447,80 @@ mod tests {
         assert_eq!(max_age("public, max-age=600"), Some(600));
         assert_eq!(max_age("no-store"), Some(0));
         assert_eq!(max_age("public"), None);
+    }
+
+    /// The effective-method rule (#78 step 1b): the plural list, when a
+    /// document publishes one, is authoritative over the singular
+    /// preference; `none` among the effective methods is what acceptance
+    /// as a public client turns on. Documents are parsed from JSON as
+    /// fetched, so unknown fields (`jwks_uri`, the signing alg) ride along
+    /// exactly as a real document carries them.
+    #[test]
+    fn a_document_is_a_public_client_when_none_is_effective() {
+        let doc = |extra: &str| -> Document {
+            let body = format!(
+                r#"{{"client_id":"https://chatgpt.com/oauth/client.json",
+                    "redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"]{extra}}}"#
+            );
+            serde_json::from_str(&body).expect("a metadata document")
+        };
+        // ChatGPT's live shape (fetched 2026-12-11): singular preference
+        // `private_key_jwt`, plural `["none", "private_key_jwt"]`.
+        let chatgpt = doc(r#","token_endpoint_auth_method":"private_key_jwt",
+               "token_endpoint_auth_methods_supported":["none","private_key_jwt"],
+               "token_endpoint_auth_signing_alg":"RS256",
+               "jwks_uri":"https://chatgpt.com/oauth/jwks.json""#);
+        assert!(chatgpt.accepts_public_client(), "ChatGPT-shaped document");
+        for (extra, accepted, why) in [
+            // (ii) Plural without `none`: rejected.
+            (
+                r#","token_endpoint_auth_method":"private_key_jwt",
+                   "token_endpoint_auth_methods_supported":["private_key_jwt"]"#,
+                false,
+                "plural [private_key_jwt] only",
+            ),
+            // (iii) No plural, singular `none`: the pre-existing acceptance.
+            (
+                r#","token_endpoint_auth_method":"none""#,
+                true,
+                "singular none, no plural",
+            ),
+            // (iv) Plural present but empty: rejected.
+            (
+                r#","token_endpoint_auth_methods_supported":[]"#,
+                false,
+                "plural []",
+            ),
+            // (v) Plural is authoritative over a differing singular.
+            (
+                r#","token_endpoint_auth_method":"private_key_jwt",
+                   "token_endpoint_auth_methods_supported":["none"]"#,
+                true,
+                "plural [none] + singular private_key_jwt",
+            ),
+            // Plural present without `none` beats even a singular `none`.
+            (
+                r#","token_endpoint_auth_method":"none",
+                   "token_endpoint_auth_methods_supported":["private_key_jwt"]"#,
+                false,
+                "plural [private_key_jwt] + singular none",
+            ),
+            // Singular absent, plural offers `none`: accepted.
+            (
+                r#","token_endpoint_auth_methods_supported":["none","private_key_jwt"]"#,
+                true,
+                "no singular + plural with none",
+            ),
+            // Neither field: the default method is `none`, as before.
+            ("", true, "no method fields"),
+            // A shared-secret singular with no plural: rejected, as before.
+            (
+                r#","token_endpoint_auth_method":"client_secret_basic""#,
+                false,
+                "singular client_secret_basic",
+            ),
+        ] {
+            assert_eq!(doc(extra).accepts_public_client(), accepted, "{why}");
+        }
     }
 }

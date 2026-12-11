@@ -267,12 +267,13 @@ gh workflow run deploy.yml -f digest=<digest>
    then any dangling images. It never runs `docker image prune -a`, so other apps' rollback
    images survive.
 
-To deploy by hand on the box, run the same command the workflow does:
+The production workflow sets `CIMD_ORIGINS` to `https://chatgpt.com/oauth/` so ChatGPT can
+connect with its client metadata document. Use the same setting when deploying by hand:
 
 ```sh
-/srv/keystone/deploy/redeploy.sh <digest>
+CIMD_ORIGINS=https://chatgpt.com/oauth/ /srv/keystone/deploy/redeploy.sh <digest>
 # or only start the container, with no health gate:
-IMAGE=ghcr.io/nrynss/keystone@<digest> /srv/keystone/deploy/docker-run.sh
+CIMD_ORIGINS=https://chatgpt.com/oauth/ IMAGE=ghcr.io/nrynss/keystone@<digest> /srv/keystone/deploy/docker-run.sh
 ```
 
 ### Verify
