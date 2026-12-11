@@ -247,6 +247,90 @@ pub async fn logout(
     res
 }
 
+/// Confirmation page for deletion of the currently signed-in account.
+pub async fn delete_page(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    match auth.viewer_of(&headers).await {
+        Some((_, _, Some(name), value)) => {
+            pages::delete_account(&auth.settings, &name, &csrf_token(&value))
+        }
+        _ => unauthenticated(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeleteForm {
+    csrf: String,
+    confirmation: String,
+}
+
+/// Mark first, revoke credentials, then remove the closed store. A marker remains until startup
+/// recovery so a request authenticated before deletion cannot recreate the store.
+pub async fn delete_account(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<DeleteForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    if !auth.settings.origin_allowed(&headers) {
+        return pages::error(StatusCode::FORBIDDEN, "cross-site form submission refused");
+    }
+    let Some((account, _, Some(name), value)) = auth.viewer_of(&headers).await else {
+        return unauthenticated();
+    };
+    let Ok(Form(form)) = form else {
+        return pages::error(StatusCode::BAD_REQUEST, "malformed deletion form");
+    };
+    if !ct_eq(&form.csrf, &csrf_token(&value)) {
+        return pages::error(
+            StatusCode::FORBIDDEN,
+            "the deletion form is stale; reload it",
+        );
+    }
+    if form.confirmation != name {
+        return pages::error(StatusCode::BAD_REQUEST, "the name or email did not match");
+    }
+    let Some(manager) = auth.deletion_manager.get().cloned() else {
+        return pages::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "account deletion is unavailable",
+        );
+    };
+    let store = auth.store.clone();
+    let result = tokio::task::spawn_blocking(move || -> crate::Result<Vec<String>> {
+        manager.begin_deletion(&account)?;
+        let hashes = store.delete_account(&account)?;
+        store.checkpoint()?;
+        manager.remove_deleted_store(&account)?;
+        Ok(hashes)
+    })
+    .await;
+    match result {
+        Ok(Ok(hashes)) => {
+            for h in hashes {
+                let _ = auth.logouts.send(h);
+            }
+            let mut response = pages::account_deleted();
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0));
+            response
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "account deletion pending recovery");
+            pages::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Deletion is pending. Please contact the operator if it does not complete.",
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "account deletion task failed");
+            pages::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Deletion is pending. Please contact the operator if it does not complete.",
+            )
+        }
+    }
+}
+
 impl SignIn for Auth {
     fn host_allowed(&self, req: &Request) -> bool {
         self.settings.host_allowed(req)

@@ -1068,6 +1068,7 @@ pub struct Auth {
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
+    deletion_manager: std::sync::OnceLock<Arc<crate::store::StoreManager>>,
     /// Shutdown has begun: idle connections close and auth bodies still arriving are dropped.
     closing: CancellationToken,
     stop: CancellationToken,
@@ -1173,6 +1174,7 @@ impl Auth {
             backup_status: Default::default(),
             logouts: tokio::sync::broadcast::channel(1024).0,
             session_recheck: cfg.session_recheck,
+            deletion_manager: std::sync::OnceLock::new(),
             closing: CancellationToken::new(),
             stop: CancellationToken::new(),
             cleaner: Mutex::new(None),
@@ -1226,6 +1228,13 @@ impl Auth {
     /// earlier is still allowed: an allowlist changed by a restart applies to tokens and
     /// sessions issued before it.
     fn account_allowed(&self, account: &str, login: Option<&str>) -> bool {
+        if self
+            .deletion_manager
+            .get()
+            .is_some_and(|m| m.deletion_pending(account).unwrap_or(true))
+        {
+            return false;
+        }
         if self.allow.is_empty() {
             return true;
         }
@@ -1236,6 +1245,23 @@ impl Auth {
             .strip_prefix("gh-")
             .and_then(|id| id.parse::<u64>().ok())
             .is_some_and(|id| self.allow.allows(id, login))
+    }
+
+    /// Recover interrupted deletions before the public server accepts requests.
+    pub fn configure_deletions(
+        &self,
+        manager: Arc<crate::store::StoreManager>,
+    ) -> crate::Result<()> {
+        for id in manager.pending_deletions()? {
+            self.store.delete_account(&id)?;
+            self.store.checkpoint()?;
+            manager.remove_deleted_store(&id)?;
+            manager.clear_deletion(&id)?;
+        }
+        self.deletion_manager
+            .set(manager)
+            .map_err(|_| crate::Error::StoreManagerClosed)?;
+        Ok(())
     }
 
     /// Runs one cleanup now (the task runs it every `cleanup_every`).
@@ -1310,6 +1336,10 @@ impl Auth {
             .route(
                 "/auth/logout",
                 get(session::logout_page).post(session::logout),
+            )
+            .route(
+                "/auth/account/delete",
+                get(session::delete_page).post(session::delete_account),
             )
             .route("/auth/me", get(session::me))
             .route("/auth/config", get(session::config))

@@ -39,6 +39,8 @@ pub enum Error {
     BadStudentId { id: String, why: &'static str },
     #[error("the store manager has been shut down")]
     StoreManagerClosed,
+    #[error("account deletion is in progress")]
+    AccountDeleting,
     #[error("the server has reached its store quota")]
     StoreQuota,
     /// Relate refused to open the student's `.rl` file because another `Database` holds its

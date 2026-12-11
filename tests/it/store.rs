@@ -482,3 +482,48 @@ fn a_store_that_cannot_be_created_leaves_nothing_behind() {
     let z = good.store_in_zone("lee", Some("Asia/Kolkata")).unwrap();
     assert_eq!(z.meta().timezone, "Asia/Kolkata");
 }
+
+#[test]
+fn deletion_marker_blocks_reopen_and_keeps_open_store_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 2);
+    let held = m.store("gh-1").unwrap();
+    m.store("gh-2").unwrap();
+    std::fs::write(dir.path().join("gh-1.rl.extra"), b"sidecar").unwrap();
+    m.begin_deletion("gh-1").unwrap();
+    assert!(matches!(
+        m.store("gh-1"),
+        Err(keystone::Error::AccountDeleting)
+    ));
+    assert!(matches!(
+        m.remove_deleted_store("gh-1"),
+        Err(keystone::Error::StoreInUse)
+    ));
+    assert!(dir.path().join("gh-1.rl").exists());
+    drop(held);
+    m.remove_deleted_store("gh-1").unwrap();
+    assert!(!dir.path().join("gh-1.rl").exists());
+    assert!(!dir.path().join("gh-1.rl.extra").exists());
+    assert!(dir.path().join("gh-2.rl").exists());
+    assert_eq!(m.pending_deletions().unwrap(), vec!["gh-1"]);
+    m.clear_deletion("gh-1").unwrap();
+    assert!(m.store("gh-1").is_ok());
+}
+
+#[test]
+fn deletion_refuses_store_open_in_another_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = manager(dir.path(), 2);
+    let held = owner.store("gh-3").unwrap();
+    let deleter = manager(dir.path(), 2);
+    deleter.begin_deletion("gh-3").unwrap();
+    assert!(matches!(
+        deleter.remove_deleted_store("gh-3"),
+        Err(keystone::Error::StoreInUse)
+    ));
+    assert!(dir.path().join("gh-3.rl").exists());
+    drop(held);
+    owner.shutdown().unwrap();
+    deleter.remove_deleted_store("gh-3").unwrap();
+    assert!(!dir.path().join("gh-3.rl").exists());
+}

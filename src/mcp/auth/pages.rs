@@ -425,6 +425,25 @@ pub fn consent(
 }
 
 /// The sign-out page (a form, so signing out is a POST with a CSRF token).
+pub fn delete_account(settings: &Settings, name: &str, csrf: &str) -> Response {
+    let body = format!(
+        "<h1>Delete my account</h1><p>This removes your account and study data. Backups may retain your data until they expire; see the <a href=\"/privacy\">privacy page</a>.</p><p>Type <strong>{}</strong> exactly to confirm.</p><form method=\"post\" action=\"{}/auth/account/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label for=\"confirmation\">Name or email</label><input id=\"confirmation\" name=\"confirmation\" required><div class=\"actions\"><button class=\"primary\" type=\"submit\">Delete my account</button></div></form>",
+        esc(name),
+        esc(&settings.base),
+        esc(csrf)
+    );
+    page(StatusCode::OK, "Delete my account", &body, "'self'")
+}
+
+pub fn account_deleted() -> Response {
+    page(
+        StatusCode::OK,
+        "Account deleted",
+        "<h1>Account deleted</h1><p>Your account and study data have been removed. Backups may retain them until they expire.</p>",
+        "'self'",
+    )
+}
+
 pub fn logout(settings: &Settings, login: Option<&str>, csrf: &str) -> Response {
     // A GitHub login is shown as `@login`, an email account's label (its address) as it is.
     let who = login

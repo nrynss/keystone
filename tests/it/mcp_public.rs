@@ -4741,3 +4741,94 @@ fn delete_account_credentials_are_isolated_and_atomic() {
     assert!(store.session(&session2, 1011).unwrap().is_some());
     assert!(store.access(&token2.access, 1011).unwrap().is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_delete_requires_session_csrf_and_exact_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |_, _| {}).await;
+    let b = Browser::new(&p);
+    let url = format!("{}/auth/account/delete", p.base);
+    assert_eq!(b.post_form(&url, &[], Some(&p.base)).await.status(), 401);
+    let cookie = dashboard_login(&p, &b, (101, "alice")).await;
+    let other = Browser::new(&p);
+    dashboard_login(&p, &other, (102, "bob")).await;
+    p.server.manager().store("gh-101").unwrap();
+    p.server.manager().store("gh-102").unwrap();
+    let me: Json = b
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let csrf = me["csrf"].as_str().unwrap();
+    assert_eq!(b.get(&url).await.status(), 200);
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", "bad"), ("confirmation", "alice")],
+            Some(&p.base)
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", csrf), ("confirmation", "Alice")],
+            Some(&p.base)
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", csrf), ("confirmation", "alice")],
+            Some("https://evil.example")
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", csrf), ("confirmation", "alice")],
+            Some(&p.base)
+        )
+        .await
+        .status(),
+        200
+    );
+    assert!(!dir.path().join("gh-101.rl").exists());
+    assert!(dir.path().join("gh-102.rl").exists());
+    assert_eq!(
+        other.get(&format!("{}/auth/me", p.base)).await.status(),
+        200
+    );
+    let stale = p
+        .http
+        .get(format!("{}/auth/me", p.base))
+        .header("cookie", format!("{}={cookie}", auth::SESSION_COOKIE))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 401);
+    assert!(dir.path().join(".deletions/gh-101").exists());
+    p.server.shutdown().await.unwrap();
+    let recovered = start(dir.path()).await;
+    assert!(!dir.path().join(".deletions/gh-101").exists());
+    let fresh = Browser::new(&recovered);
+    dashboard_login(&recovered, &fresh, (101, "alice")).await;
+    assert_eq!(
+        fresh
+            .get(&format!("{}/auth/me", recovered.base))
+            .await
+            .status(),
+        200
+    );
+    assert!(!dir.path().join("gh-101.rl").exists());
+    recovered.server.shutdown().await.unwrap();
+}

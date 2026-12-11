@@ -341,6 +341,166 @@ impl StoreManager {
         Ok(ids)
     }
 
+    fn deletion_dir(&self) -> PathBuf {
+        self.dir.join(".deletions")
+    }
+
+    /// Whether a durable deletion marker exists. Invalid ids are never used as paths.
+    pub fn deletion_pending(&self, student: &str) -> Result<bool> {
+        validate_student_id(student)?;
+        match std::fs::symlink_metadata(self.deletion_dir().join(student)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(Error::Io {
+                path: self.deletion_dir().display().to_string(),
+                source,
+            }),
+        }
+    }
+
+    /// Durably blocks store admission before credentials are revoked. The slot lock orders this
+    /// marker against an open already in progress. A marker must remain until recovery completes.
+    pub fn begin_deletion(&self, student: &str) -> Result<()> {
+        validate_student_id(student)?;
+        let slot = {
+            let mut inner = lock(&self.inner);
+            inner
+                .slots
+                .entry(student.to_string())
+                .or_insert_with(|| (Arc::default(), 0))
+                .0
+                .clone()
+        };
+        let _guard = lock(&slot.store);
+        let dir = self.deletion_dir();
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        file.sync_all().map_err(io)?;
+        std::fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Close an idle cached store and remove its file and sidecars. Never unlink a store while
+    /// another handle is alive. On any error the marker remains for retry after restart.
+    pub fn remove_deleted_store(&self, student: &str) -> Result<()> {
+        let path = self.path_for(student)?;
+        if !self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
+        let slot = {
+            let mut inner = lock(&self.inner);
+            inner
+                .slots
+                .entry(student.to_string())
+                .or_insert_with(|| (Arc::default(), 0))
+                .0
+                .clone()
+        };
+        let mut guard = lock(&slot.store);
+        if guard.as_ref().is_some_and(|s| Arc::strong_count(s) > 1) {
+            return Err(Error::StoreInUse);
+        }
+        *guard = None;
+        // Probe Relate ownership before removing an uncached store: another process may hold it.
+        if is_regular_file(&path) {
+            let probe = Database::open(path.to_string_lossy().as_ref()).map_err(|e| {
+                if matches!(e.unlocated(), relate::Error::Locked(_)) {
+                    Error::StoreInUse
+                } else {
+                    Error::Relate(e)
+                }
+            })?;
+            drop(probe);
+        }
+        let io = |source| Error::Io {
+            path: self.dir.display().to_string(),
+            source,
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("validated id");
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let filename = entry.file_name();
+            let Some(n) = filename.to_str() else { continue };
+            if n == name || n.starts_with(&format!("{name}-")) || n.starts_with(&format!("{name}."))
+            {
+                let ty = entry.file_type().map_err(io)?;
+                if ty.is_dir() {
+                    std::fs::remove_dir_all(entry.path()).map_err(io)?;
+                } else {
+                    std::fs::remove_file(entry.path()).map_err(io)?;
+                }
+            }
+        }
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Pending ids, for recovery before accepting requests.
+    pub fn pending_deletions(&self) -> Result<Vec<String>> {
+        let dir = self.deletion_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(source) => {
+                return Err(Error::Io {
+                    path: dir.display().to_string(),
+                    source,
+                });
+            }
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| Error::Io {
+                path: dir.display().to_string(),
+                source,
+            })?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::BadStudentId {
+                    id: "<non-utf8>".into(),
+                    why: "invalid deletion marker",
+                })?;
+            validate_student_id(&name)?;
+            ids.push(name);
+        }
+        Ok(ids)
+    }
+
+    /// Clear a completed marker only when no pre-deletion requests can exist (startup recovery).
+    pub fn clear_deletion(&self, student: &str) -> Result<()> {
+        validate_student_id(student)?;
+        let dir = self.deletion_dir();
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::remove_file(dir.join(student)).map_err(io)?;
+        std::fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        Ok(())
+    }
+
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
     /// in-use stores cannot be evicted).
     pub fn cached(&self) -> usize {
@@ -395,6 +555,9 @@ impl StoreManager {
         config: &StoreConfig,
     ) -> Result<Option<Arc<Store>>> {
         let path = self.path_for(student)?;
+        if self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
         // Fast path for non-creating callers: return an already-cached store (bumping LRU), or
         // return None without inserting a slot or evicting anything when no regular file exists.
         if !create {
@@ -415,6 +578,9 @@ impl StoreManager {
             };
             if let Some(slot) = cached_slot {
                 let guard = lock(&slot.store);
+                if self.deletion_pending(student)? {
+                    return Err(Error::AccountDeleting);
+                }
                 if self.closed.load(Ordering::SeqCst) {
                     return Err(Error::StoreManagerClosed);
                 }
@@ -451,6 +617,9 @@ impl StoreManager {
             self.evict(&id, &victim);
         }
         let mut guard = lock(&slot.store);
+        if self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
         // Checked with the slot lock held. `shutdown` sets `closed` first and only then takes
         // each slot's lock to collect its store, so either we see `closed` here, or our open
         // finishes before `shutdown` can lock this slot and it collects (and checkpoints) the
