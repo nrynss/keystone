@@ -258,8 +258,8 @@ test("graph remains usable on a narrow screen in both themes", async ({ page }) 
   await graph.focus();
   await page.keyboard.press("ArrowRight");
   await expect.poll(() => graph.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
-  for (const theme of ["light", "dark"]) {
-    await page.getByRole("button", { name: theme, exact: true }).click();
+  for (const _ of [0, 1]) {
+    await page.getByRole("button", { name: /^Theme:/ }).click();
     // Status words moved off the nodes (#72): they live in the accessible name
     // (and hover title), which keeps the plain wording in both themes.
     await expect(page.getByTestId("graph-node-ratios")).toHaveAccessibleName(
