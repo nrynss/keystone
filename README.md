@@ -10,7 +10,7 @@ Keystone grades multiple-choice, numeric, and short exact answers. The chat mode
 answers, and Keystone records those separately from mastery evidence. When a student slips on a
 prerequisite, Keystone can show which concepts depend on it and explain what to review.
 
-Keystone is being built for the Relate by Neo4j Hackathon. [Organisers’ README template](https://relate.devpost.com/#requirements)
+Keystone is built for the Relate by Neo4j Hackathon. [Organisers’ README template](https://relate.devpost.com/#requirements)
 
 ## How it uses Relate
 
@@ -24,7 +24,84 @@ updates together. Recall uses Relate full-text search, adds vector search when e
 are enabled, and follows prerequisite links to explain results. [Graph model and query details](docs/graph-model.md) ·
 [Built on Relate](https://keystone.nryn.dev/relate)
 
-## Setup and run
+## Try it
+
+There are three ways in. None of them needs an AI API key from Keystone: Keystone calls no
+language model itself. The model is whichever chat client you connect, with that client's own
+account. The demo used Claude, ChatGPT and Grok.
+
+| Way in | Needs | Best for |
+| --- | --- | --- |
+| [Hosted at keystone.nryn.dev](#hosted-sign-in-and-connect-your-ai) | A GitHub account or an email address, and an MCP chat client | Studying in chat with your own AI |
+| [Prebuilt binary](#run-it-locally-prebuilt-binary) | Linux x86_64 or an Apple Silicon Mac | The sample dashboard and the Relate file, in a minute |
+| [From source](#run-it-locally-from-source) | Rust, Node.js 24+ | Building it yourself |
+
+### Hosted: sign in and connect your AI
+
+1. **Sign in.** Open [keystone.nryn.dev](https://keystone.nryn.dev) and choose **Sign in**. Pick
+   **Continue with GitHub**, or type your email address and choose **Email me a code**, then enter
+   the code from the email. A GitHub account and an email address are separate students, each
+   with its own study record. Sign-up is open. You can delete your account from your dashboard.
+2. **Connect your AI.** Every client uses the same MCP server URL:
+
+   ```text
+   https://keystone.nryn.dev/mcp
+   ```
+
+   No client id or secret is needed. The client registers itself and sends you to Keystone's
+   sign-in and consent pages.
+
+   - **Claude (web, Desktop, mobile):** *Customize*, *Connectors*, *+ Add*, *Add custom
+     connector*. Paste the URL, then sign in. In a chat, turn `keystone` on under *+*, *Connectors*.
+     The Free plan allows one custom connector.
+   - **ChatGPT (web):** [Plugins](https://chatgpt.com/plugins), *Add*, *Add custom MCP server*.
+     Paste the URL, choose *OAuth*, and keep the registration method *Client Identifier Metadata
+     Document (CIMD)*. Select *Create as a plugin*, then sign in. In a chat, pick it with `@`.
+   - **Grok:** [grok.com/connectors](https://grok.com/connectors), *New Connector*, *Custom*.
+     Paste the URL and sign in.
+   - **Claude Code:** `claude mcp add --transport http keystone https://keystone.nryn.dev/mcp`,
+     then `claude mcp login keystone`.
+   - **Codex CLI:** `codex mcp add keystone --url https://keystone.nryn.dev/mcp`, then
+     `codex mcp login keystone`.
+
+   To set your study time zone when your record is first created, add it to the URL, for example
+   `https://keystone.nryn.dev/mcp?tz=Europe/London`. Other clients and known issues:
+   [client setup guide](docs/clients.md#remote-clients-the-hosted-server).
+3. **Study.** Paste a chapter and say: "Use Keystone. Add a new subject called Binary, add this
+   chapter to it and build the topics in the order they build on each other. Write three practice
+   questions for each topic, then quiz me." Then ask "What should I study next, and why?" Keep
+   your dashboard open beside the chat: it updates as you answer. Mastery needs correct answers on
+   three separate days, so nothing is mastered in one sitting. To see slips and at-risk topics
+   straight away, use the sample below. More prompts: [your first session](docs/clients.md#your-first-session).
+
+### Run it locally: prebuilt binary
+
+Download the archive for your machine from the
+[latest release](https://github.com/nrynss/keystone/releases/latest), check it, and serve a copy of
+the sample. Each archive holds the `keystone` binary, the README and the licence. The Linux binary
+needs glibc 2.39 or later (Ubuntu 24.04, Debian 13 or newer). The macOS binary is for Apple Silicon,
+macOS 13.4 or later.
+
+```sh
+version=v0.1.0
+target=x86_64-unknown-linux-gnu        # or aarch64-apple-darwin
+base=https://github.com/nrynss/keystone/releases/download/$version
+curl -fsSLO "$base/keystone-$version-$target.tar.gz"
+curl -fsSLO "$base/keystone-$version-$target.tar.gz.sha256"
+# Stop here if the checksum does not match (on Linux, sha256sum -c works too).
+shasum -a 256 -c "keystone-$version-$target.tar.gz.sha256" \
+  && tar -xzf "keystone-$version-$target.tar.gz" \
+  && demo_data=$(mktemp -d) \
+  && curl -fsSL -o "$demo_data/demo.rl" "https://raw.githubusercontent.com/nrynss/keystone/$version/samples/algebra.rl" \
+  && "keystone-$version-$target/keystone" serve --http --data "$demo_data" --embedder none
+```
+
+On macOS, if Gatekeeper refuses the downloaded binary, run
+`xattr -d com.apple.quarantine keystone-$version-$target/keystone` once.
+Then follow the walkthrough under *From source* from "Open the demo student".
+
+
+### Run it locally: from source
 
 Use a current Rust toolchain with a native linker, Node.js 24 or later, and npm. The walkthrough
 was verified with Rust 1.99.1 and Node.js 26.14.0. From the repository root, build the web assets
@@ -42,11 +119,16 @@ target/debug/keystone serve --http --data "$demo_data" --embedder none
 
 Open the demo student. The guide has 13 concepts and 276 recorded answers. Select **Decimals**
 to see **Fractions** among its prerequisites. The same dashboard shows study recommendations,
-mastery history, and the evidence log. Stop the local server with Ctrl-C. [Open the demo dashboard](http://127.0.0.1:7878/students/demo)
+mastery history, and the evidence log. [Open the demo dashboard](http://127.0.0.1:7878/students/demo)
 
 The sample walkthrough runs on loopback with local data and needs no AI account or API key.
-To study in chat, connect an MCP-capable client to `http://127.0.0.1:7878/students/demo/mcp`.
-Configure the AI provider, model, and any credentials in that client. [MCP setup](docs/mcp.md) · [Client setup guide](docs/clients.md)
+To study in chat against the local server, leave it running and connect an MCP-capable client to
+`http://127.0.0.1:7878/students/demo/mcp` (no sign-in on loopback). Or stop it with Ctrl-C and
+let the client start Keystone itself over stdio, with absolute paths, because clients start it
+from a directory you do not choose:
+`/absolute/path/to/keystone serve --stdio --student demo --data /absolute/path/to/demo-data`.
+The AI provider, model and any API key are set in that client, never in Keystone. Stop the
+server with Ctrl-C when you are done. [MCP setup](docs/mcp.md) · [Client setup guide](docs/clients.md)
 
 ## Where the data lives
 
@@ -100,10 +182,16 @@ target/debug/keystone export --without-keys samples/algebra.rl "$export_dir/alge
 - **Optional services and models.** FastEmbed and ONNX Runtime run the local
   `BAAI/bge-small-en-v1.5` embedding model, downloaded from Hugging Face when enabled. Hosted
   sign-in uses a GitHub OAuth app configured by the operator. [Embedding setup](docs/mcp.md#embeddings) · [Hosted configuration](docs/mcp.md#hosted-public-mode) · [Hosting guide](docs/hosting.md)
-- **Significant AI use.** Codex assisted with implementation, review, and tests for the Relate
-  upgrade, synthetic sample, keyless export, dashboard panels, benchmark, and documentation.
-  Claude Code assisted with the reproduction of the upstream optional-walk performance issue.
-  [Relate issue #1424](https://github.com/relatedb/relate/issues/1424)
+- **Models and API keys.** Keystone calls no language model and needs no API key. Chat, question
+  writing and free-text grading are done by the student's own MCP client and its model, set up and
+  paid for in that client. The demo used Claude, ChatGPT and Grok on their own accounts.
+- **Significant AI use.**
+  - *Coding and documentation:* Claude Code, Codex, and OpenCode with Muse Ember 1.1.
+  - *Media:* ElevenLabs text-to-speech for the demo video's narration. Claude Code wrote the
+    scripts that recorded and rendered the demo video.
+
+  Claude Code also reproduced an upstream Relate performance issue:
+  [Relate issue #1424](https://github.com/relatedb/relate/issues/1424).
 
 Work is tracked on the [Keystone project board](https://github.com/users/nrynss/projects/1).
 
