@@ -34,8 +34,6 @@
     /(?=To master a topic|After a topic needs practice again|On your dashboard)/
   ).filter((p) => p.trim().length > 0);
 
-  const chatgptRegister =
-    'curl -s -X POST https://keystone.nryn.dev/oauth/register -H \'content-type: application/json\' -d \'{"client_name":"ChatGPT","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}\'';
 </script>
 
 <svelte:head>
@@ -102,8 +100,7 @@
   <h2 id="connect-h">Connect to your AI</h2>
   <p class="prose">
     Keystone connects to AI chats over MCP (Model Context Protocol, the standard AI apps use to
-    connect to tools). On the hosted server every client uses the same URL; you sign in{' '}{#if config.github && config.email}with GitHub or an emailed code{:else if config.github}with GitHub{:else if config.email}with an emailed code{:else}at the sign-in page{/if}, and the sign-in chooses your study record. There is no client id or secret
-    to copy: clients register themselves and send you to the sign-in page.
+    connect to tools). On the hosted server every client uses the same URL; you sign in{' '}{#if config.github && config.email}with GitHub or an emailed code{:else if config.github}with GitHub{:else if config.email}with an emailed code{:else}at the sign-in page{/if}, and the sign-in chooses your study record. Follow the client-specific setup below; ChatGPT uses its published client metadata (CIMD).
   </p>
   <CopyButton field text={HOSTED_URL} label="Hosted MCP URL" />
   <p class="prose small">
@@ -164,7 +161,7 @@
     {/each}
   </ul>
   <p>
-    To start a review in any assistant: <strong>{ASSISTANT_CTA}</strong>.
+    To start a review: <strong>{ASSISTANT_CTA}</strong>.
   </p>
 </section>
 
@@ -193,7 +190,7 @@
 <section id="connect-help" aria-labelledby="connect-help-h">
   <h2 id="connect-help-h">Connecting</h2>
   <p>
-    Every remote client uses the same hosted URL. Clients register themselves and send you to
+    Every remote client uses the same hosted URL and sends you to
     Keystone's sign-in page{#if config.github && config.email}{' '}(GitHub or an emailed code){/if}{#if config.github && !config.email}{' '}(GitHub){/if}{#if !config.github && config.email}{' '}(an emailed code){/if}, then a consent page naming the client.
   </p>
   <CopyButton field text={HOSTED_URL} label="Hosted MCP URL" />
@@ -215,20 +212,14 @@
     each its own student, or use one <span class="num">keystone serve --http</span> server.
   </p>
 
-  <h3>ChatGPT: creating the plugin fails</h3>
+  <h3>ChatGPT: connecting the plugin</h3>
   <p>
-    With dynamic registration ChatGPT never calls Keystone's registration endpoint, so creating
-    fails inside ChatGPT (checked 2026-12-10). Register the client yourself instead — this prints
-    a <span class="num">client_id</span>:
-  </p>
-  <pre class="num snippet">{chatgptRegister}</pre>
-  <p><CopyButton text={chatgptRegister} label="Copy the ChatGPT registration command" /></p>
-  <p>
-    Then, in ChatGPT's OAuth advanced settings, choose User-Defined OAuth Client, paste the
-    <span class="num">client_id</span>, leave the secret empty, set the token endpoint auth method to
-    <span class="num">none</span>, keep the scope <span class="num">keystone</span>, and create and
-    connect within the hour. The callback must be exactly
-    <span class="num">https://chatgpt.com/connector_platform_oauth_redirect</span>.
+    In Advanced OAuth settings, confirm the registration method is Client Identifier Metadata
+    Document (CIMD), then complete Keystone sign-in and consent. In a fresh chat, select the
+    plugin with @ and ask it to run the read-only progress tool. With Allow low-risk tools,
+    progress ran without a tool confirmation on the hosted server on 2026-12-11. See the
+    <a href="https://github.com/nrynss/keystone/blob/main/docs/clients.md#chatgpt">ChatGPT setup guide</a>
+    and <a href="https://developers.openai.com/api/docs/guides/custom-mcp-server">OpenAI's custom MCP server guide</a>.
   </p>
 
   <h3>Gemini: signs in, lists tools, then says it cannot connect</h3>
