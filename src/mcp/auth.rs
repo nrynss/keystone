@@ -573,6 +573,8 @@ pub struct PublicConfig {
     pub clock: AuthClock,
     /// How often expired codes, tokens, sessions and unused clients are removed.
     pub cleanup_every: Duration,
+    /// Number of UTC dates of complete local snapshots retained when local backups are enabled.
+    pub local_backup_keep: Option<usize>,
     /// How often an open dashboard event stream checks that its session is still live (a
     /// sign-out ends it at once).
     pub session_recheck: Duration,
@@ -594,6 +596,7 @@ impl PublicConfig {
             lifetimes: Lifetimes::default(),
             clock: AuthClock::system(),
             cleanup_every: Duration::from_secs(600),
+            local_backup_keep: None,
             session_recheck: Duration::from_secs(30),
         }
     }
@@ -641,6 +644,8 @@ pub struct Settings {
     /// open `/operator`.
     pub operator: Option<String>,
     pub lifetimes: Lifetimes,
+    /// Local snapshot retention passed by the hosting server, if enabled.
+    pub local_backup_keep: Option<usize>,
 }
 
 impl Settings {
@@ -684,6 +689,7 @@ impl Settings {
             base_url,
             operator,
             lifetimes: cfg.lifetimes,
+            local_backup_keep: cfg.local_backup_keep,
         })
     }
 

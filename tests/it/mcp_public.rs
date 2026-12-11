@@ -4866,15 +4866,20 @@ async fn account_delete_requires_session_csrf_and_exact_name() {
         .status(),
         403
     );
-    assert_eq!(
-        b.post_form(
+    let deleted = b
+        .post_form(
             &url,
             &[("csrf", csrf), ("confirmation", "alice")],
-            Some(&p.base)
+            Some(&p.base),
         )
-        .await
-        .status(),
-        200
+        .await;
+    assert_eq!(deleted.status(), 200);
+    assert!(
+        deleted
+            .text()
+            .await
+            .unwrap()
+            .contains("14 days after upload")
     );
     assert!(!dir.path().join("gh-101.rl").exists());
     assert!(dir.path().join("gh-102.rl").exists());

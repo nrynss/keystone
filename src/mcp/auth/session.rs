@@ -337,7 +337,7 @@ pub async fn delete_account(
             for h in hashes {
                 let _ = auth.logouts.send(h);
             }
-            let mut response = pages::account_deleted();
+            let mut response = pages::account_deleted(&auth.settings);
             response
                 .headers_mut()
                 .append(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0));

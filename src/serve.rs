@@ -137,16 +137,20 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     let manager = Arc::new(StoreManager::new(&cfg.data, cfg.capacity, config)?);
     // Public mode checks its sign-in before anything listens: it never serves unauthenticated.
     let auth = match &cfg.public {
-        Some(public) => match Auth::start(public, &cfg.data, &cfg.timezone) {
-            Ok(auth) => {
-                auth.configure_deletions(manager.clone())?;
-                Some(auth)
+        Some(public) => {
+            let mut public = public.clone();
+            public.local_backup_keep = cfg.backup_dir.as_ref().map(|_| cfg.backup_keep);
+            match Auth::start(&public, &cfg.data, &cfg.timezone) {
+                Ok(auth) => {
+                    auth.configure_deletions(manager.clone())?;
+                    Some(auth)
+                }
+                Err(e) => {
+                    let _ = manager.shutdown();
+                    return Err(e.into());
+                }
             }
-            Err(e) => {
-                let _ = manager.shutdown();
-                return Err(e.into());
-            }
-        },
+        }
         None => None,
     };
     if cfg.embedder == EmbedderChoice::Hash {
