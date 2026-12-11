@@ -1,9 +1,7 @@
 # Media
 
 Demo media for the landing page's "The same lesson in every client" section: one "Binary"
-lesson shown in Claude, ChatGPT and Grok, then the dashboard. Remaining MediaSlot
-placeholders (connect guides, dashboard tour) still name the file that will replace them,
-for example `connect-claude-web-01` or `session-gate-why-01`.
+lesson shown in Claude, ChatGPT and Grok, then the dashboard.
 
 Files follow docs/design/landing-page.md section 8:
 
@@ -19,6 +17,3 @@ Dark only: the shoot captured the dark theme alone, so each screenshot ships as 
 dark variant that both light and dark themes use. No light versions are faked; replace the
 files with light and dark pairs if light captures are made. The PNG originals and raw takes
 stay outside the repo.
-
-The demo video slot on the landing page is a poster placeholder until its link exists; do not
-invent a URL for it.

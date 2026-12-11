@@ -24,8 +24,6 @@ export interface ClientGuide {
   /** The copyable command, config snippet, or URL for this card. */
   copyText: string;
   copyLabel: string;
-  /** Screenshot or clip slot label for this guide. */
-  media: string;
 }
 
 const STDIO_COMMAND =
@@ -46,8 +44,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "In a chat choose +, then Connectors, turn keystone on, and ask for `progress`.",
     copyText: HOSTED_URL,
-    copyLabel: "Copy the hosted MCP URL",
-    media: "connect-claude-web-01"
+    copyLabel: "Copy the hosted MCP URL"
   },
   {
     id: "chatgpt",
@@ -62,8 +59,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "In a fresh chat, select the plugin with `@` and ask it to run the `progress` tool. With the Allow low-risk tools permission, `progress` ran without a tool confirmation on the hosted server on 2026-12-11.",
     copyText: HOSTED_URL,
-    copyLabel: "Copy the hosted MCP URL",
-    media: "connect-chatgpt-01"
+    copyLabel: "Copy the hosted MCP URL"
   },
   {
     id: "gemini",
@@ -78,8 +74,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "Type @, pick the app, ask for `progress`. Gemini asks you to confirm write actions.",
     copyText: HOSTED_URL,
-    copyLabel: "Copy the hosted MCP URL",
-    media: "connect-gemini-01"
+    copyLabel: "Copy the hosted MCP URL"
   },
   {
     id: "grok",
@@ -93,8 +88,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "Ask for `progress` in a chat.",
     copyText: HOSTED_URL,
-    copyLabel: "Copy the hosted MCP URL",
-    media: "connect-grok-01"
+    copyLabel: "Copy the hosted MCP URL"
   },
   {
     id: "claude-code",
@@ -107,8 +101,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "`claude mcp list` health-checks configured servers and `claude mcp get keystone` shows one; inside a session, /mcp lists it with its tools.",
     copyText: `claude mcp add keystone -- ${STDIO_COMMAND}`,
-    copyLabel: "Copy the Claude Code command",
-    media: "connect-claude-code-01"
+    copyLabel: "Copy the Claude Code command"
   },
   {
     id: "codex",
@@ -121,8 +114,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "`codex mcp list` shows keystone as enabled, and `codex mcp get keystone` shows the command and arguments Codex will run.",
     copyText: `[mcp_servers.keystone]\ncommand = "/path/to/keystone"\nargs = ["serve", "--stdio", "--student", "ann", "--data", "/home/you/keystone"]\ndefault_tools_approval_mode = "approve"`,
-    copyLabel: "Copy the Codex config",
-    media: "connect-codex-01"
+    copyLabel: "Copy the Codex config"
   },
   {
     id: "opencode",
@@ -136,8 +128,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "`opencode debug config` shows the keystone entry as opencode read it; `opencode mcp list` lists the server and its status. Then ask for progress.",
     copyText: `opencode mcp add keystone -- ${STDIO_COMMAND}`,
-    copyLabel: "Copy the opencode command",
-    media: "connect-opencode-01"
+    copyLabel: "Copy the opencode command"
   },
   {
     id: "gemini-cli",
@@ -150,8 +141,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "`gemini mcp list`, or /mcp in a session, shows keystone as CONNECTED with its tools.",
     copyText: `gemini mcp add -s user keystone ${STDIO_COMMAND}`,
-    copyLabel: "Copy the Gemini CLI command",
-    media: "connect-gemini-cli-01"
+    copyLabel: "Copy the Gemini CLI command"
   },
   {
     id: "cursor",
@@ -164,8 +154,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "The server is enabled under Customize; its tools are listed under Available Tools in chat; the Output panel's MCP Logs show the start-up and every call.",
     copyText: `{ "mcpServers": { "keystone": {\n    "command": "/path/to/keystone",\n    "args": ["serve", "--stdio", "--student", "ann", "--data", "/home/you/keystone"] } } }`,
-    copyLabel: "Copy the Cursor config",
-    media: "connect-cursor-01"
+    copyLabel: "Copy the Cursor config"
   },
   {
     id: "vscode",
@@ -178,8 +167,7 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "MCP: List Servers shows the server and its controls. Adding a config does not prove a session can use it: ask for progress and expand the tool call in the chat.",
     copyText: `{ "servers": { "keystone": {\n    "type": "stdio",\n    "command": "/path/to/keystone",\n    "args": ["serve", "--stdio", "--student", "ann", "--data", "/home/you/keystone"] } } }`,
-    copyLabel: "Copy the VS Code config",
-    media: "connect-vscode-01"
+    copyLabel: "Copy the VS Code config"
   },
   {
     id: "self-hosted",
@@ -194,7 +182,6 @@ export const CLIENTS: ClientGuide[] = [
     ],
     check: "Ask the chat for progress. The command every stdio client runs is: " + STDIO_COMMAND + ".",
     copyText: STDIO_COMMAND,
-    copyLabel: "Copy the serve command",
-    media: "connect-self-hosted-01"
+    copyLabel: "Copy the serve command"
   }
 ];
