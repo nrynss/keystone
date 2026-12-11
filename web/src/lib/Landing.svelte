@@ -6,8 +6,34 @@
   import { CLIENTS, HOSTED_URL, type ClientStatus } from "./clients";
   import { ASSISTANT_CTA } from "./format";
   import { TOOLS } from "./tools";
-  import { CLIENTS_DOC_URL, GRAPH_MODEL_URL, MCP_DOC_URL } from "./session";
+  import { onMount } from "svelte";
+  import {
+    CLIENTS_DOC_URL,
+    DEFAULT_AUTH_CONFIG,
+    GRAPH_MODEL_URL,
+    MCP_DOC_URL,
+    probeConfig,
+    type AuthConfig
+  } from "./session";
   import type { ConceptSummary, Edge } from "./types";
+
+  // Signed in (#74): `/`'s probe passes who this is, so the dashboard buttons go to their
+  // own page instead of asking them to sign in again. Signed out: unchanged.
+  let { student = null, name = null }: { student?: string | null; name?: string | null } = $props();
+  const dashboardHref = $derived(student ? `/students/${encodeURIComponent(student)}` : "/auth/login");
+  const dashboardLabel = $derived(student ? "My dashboard" : "Sign in to your dashboard");
+
+  // Which sign-in methods this server actually has (`/auth/config`): the words below claim
+  // email sign-in only when it is on (#74). Until the probe answers (or if it fails), email
+  // stays unclaimed.
+  let config = $state<AuthConfig>(DEFAULT_AUTH_CONFIG);
+  onMount(() => {
+    const controller = new AbortController();
+    void probeConfig(controller.signal).then((c) => {
+      if (!controller.signal.aborted) config = c;
+    });
+    return () => controller.abort();
+  });
 
   // The hero map: four topics from the committed sample guide (samples/algebra.rl),
   // with their real statuses, dependent counts and edges (verified against the file:
@@ -44,7 +70,11 @@
     </p>
     <p class="ctas">
       <a class="btn primary" href="#connect">Connect to your AI</a>
-      <a class="btn" href="/auth/login">Sign in to your dashboard</a>
+      <a
+        class="btn"
+        href={dashboardHref}
+        aria-label={student && name ? `${dashboardLabel} for ${name}` : undefined}>{dashboardLabel}</a
+      >
     </p>
     <p class="cta-note">
       {ASSISTANT_CTA} is all you need to say in your assistant to start a review.
@@ -154,8 +184,7 @@
   <h2 id="connect-h">Connect to your AI</h2>
   <p class="prose">
     Keystone connects to AI chats over MCP (Model Context Protocol, the standard AI apps use to
-    connect to tools). On the hosted server every client uses the same URL; you sign in with GitHub
-    or an emailed code, and the sign-in chooses your study record. There is no client id or secret
+    connect to tools). On the hosted server every client uses the same URL; you sign in{' '}{#if config.github && config.email}with GitHub or an emailed code{:else if config.github}with GitHub{:else if config.email}with an emailed code{:else}at the sign-in page{/if}, and the sign-in chooses your study record. There is no client id or secret
     to copy: clients register themselves and send you to the sign-in page.
   </p>
   <CopyButton field text={HOSTED_URL} label="Hosted MCP URL" />
@@ -217,7 +246,11 @@
     <MediaSlot name="dashboard-map-01" caption="The topic map, history, and the developer toggle that reveals the queries behind the page." />
   </div>
   <p>
-    <a class="btn primary" href="/auth/login">Sign in to your dashboard</a>
+    <a
+      class="btn primary"
+      href={dashboardHref}
+      aria-label={student && name ? `${dashboardLabel} for ${name}` : undefined}>{dashboardLabel}</a
+    >
   </p>
 </section>
 
@@ -306,7 +339,7 @@ ORDER BY seq</pre>
   <p class="prose">
     Your study record is one file per student on the server you use; on the hosted server it is
     never shared with another student, and no other student can open it. Sign-in stores only what
-    it needs: for GitHub, your numeric id and login; for email sign-in, your address. Answer keys
+    it needs:{#if config.github}{' '}for GitHub, your numeric id, login and profile name{/if}{#if config.github && config.email};{/if}{#if config.email}{' '}for email sign-in, your address{/if}{#if !config.github && !config.email}{' '}your sign-in details{/if}. Answer keys
     are never shown before you answer. Read the <a href="/privacy">privacy page</a> for where everything
     lives and how to get your data deleted.
   </p>
@@ -329,7 +362,11 @@ ORDER BY seq</pre>
   </p>
   <p class="ctas">
     <a class="btn primary" href="#connect">Connect to your AI</a>
-    <a class="btn" href="/auth/login">Sign in to your dashboard</a>
+    <a
+      class="btn"
+      href={dashboardHref}
+      aria-label={student && name ? `${dashboardLabel} for ${name}` : undefined}>{dashboardLabel}</a
+    >
   </p>
 </section>
 

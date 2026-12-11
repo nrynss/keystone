@@ -476,6 +476,7 @@ mod tests {
             base: "https://keystone.example".into(),
             base_url: Url::parse("https://keystone.example").unwrap(),
             resource: "https://keystone.example/mcp".into(),
+            operator: None,
             lifetimes: Lifetimes::default(),
         }
     }
@@ -499,6 +500,7 @@ mod tests {
         Identity::Github(GithubUser {
             id,
             login: login.into(),
+            name: None,
         })
     }
 
@@ -545,6 +547,7 @@ mod tests {
                 not_allowed(&GithubUser {
                     id: 3,
                     login: "bob".into(),
+                    name: None,
                 }),
             ),
             (
@@ -809,6 +812,7 @@ mod tests {
             not_allowed(&GithubUser {
                 id: 1,
                 login: "bob".into(),
+                name: None,
             }),
             signed_out(&s),
         ];
@@ -1037,6 +1041,7 @@ mod tests {
         let (_, body) = rendered(not_allowed(&GithubUser {
             id: 9,
             login: "<bob>".into(),
+            name: None,
         }))
         .await;
         assert!(body.contains("invitation-only"), "{body}");

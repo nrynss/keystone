@@ -3,7 +3,7 @@
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import ThemeSwitch from "#lib/ThemeSwitch.svelte";
-  import { probeSession, type SessionKind, REPO_URL, RELATE_URL, HACKATHON_URL, LICENSE_URL } from "#lib/session.ts";
+  import { probeSessionFull, type SessionProbe, REPO_URL, RELATE_URL, HACKATHON_URL, LICENSE_URL } from "#lib/session.ts";
 
   let { children } = $props();
 
@@ -15,14 +15,16 @@
   );
   const isPublicPage = $derived(["/", "/help", "/privacy"].includes(pathname));
 
-  // Public pages get the full header and footer; every page gets a Help link. The sign-in
-  // button appears only where sign-in exists (public mode, signed out). Until the probe
-  // answers, neither button shows (the same rendering as local mode, so nothing flashes).
-  let session = $state<SessionKind | "pending">("pending");
+  // Public pages get the full header and footer; every page gets a Help link. Signed out
+  // (public mode), the header offers Sign in; signed in, it shows the person's name and a
+  // "My dashboard" link to their own page (#74) — the internal id appears in the link's
+  // href only, never as text. Until the probe answers, neither shows (the same rendering
+  // as local mode, so nothing flashes).
+  let probe = $state<SessionProbe | null>(null);
   onMount(() => {
     const controller = new AbortController();
-    void probeSession(controller.signal).then((s) => {
-      if (!controller.signal.aborted) session = s;
+    void probeSessionFull(controller.signal).then((s) => {
+      if (!controller.signal.aborted) probe = s;
     });
     return () => controller.abort();
   });
@@ -79,10 +81,13 @@
     <a class="help-link" href="/help">Help</a>
   {/if}
   <ThemeSwitch />
-  {#if session === "out"}
+  {#if probe?.kind === "out"}
     <a class="sign-in" href="/auth/login">Sign in</a>
-  {:else if session === "in"}
-    <a class="sign-in" href="/">Dashboard</a>
+  {:else if probe?.kind === "in" && probe.student}
+    {#if probe.name}
+      <span class="who">{probe.name}</span>
+    {/if}
+    <a class="sign-in" href={`/students/${encodeURIComponent(probe.student)}`}>My dashboard</a>
   {/if}
 </header>
 
@@ -199,6 +204,11 @@
   }
   .spacer {
     flex: 1;
+  }
+  .who {
+    font-weight: 600;
+    color: var(--text);
+    overflow-wrap: anywhere;
   }
   .sign-in {
     padding: 0.45rem 1rem;

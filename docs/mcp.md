@@ -365,10 +365,12 @@ crate over `reqwest`.
 | `POST /oauth/token` | `authorization_code` (with `code_verifier`, `redirect_uri`, `resource`) and `refresh_token`. Form body only |
 | `POST /oauth/revoke` | Token revocation (RFC 7009): revokes the whole grant. Always 200 |
 | `GET /auth/login?next=/path` | Dashboard sign-in (same flow, GitHub or email, no consent page). Other methods are 405 |
-| `GET /auth/me` | `{student, login, csrf}` for the dashboard session, else 401 |
+| `GET /auth/me` | `{student, name, login, csrf}` for the dashboard session, else 401, plus `"operator": true` only when the viewer is the configured operator (absent for everyone else, so a non-operator's answer is exactly the pre-feature shape). `name` is the person's name to show them (#74): the sanitised GitHub profile name (refreshed at each sign-in; the login when none is stored), the address for an email account |
+| `GET /auth/config` | `{github, email}`: which sign-in methods this server has configured (from the same settings the sign-in choice uses), so the public pages claim only methods that are on (#74). Signed-out, no-store, behind the public `Host` check like `/auth/me`; absent in loopback mode |
 | `GET`/`POST /auth/logout` | Sign out (the POST needs the CSRF token and our `Origin`) |
 | `GET /healthz` | `{"status":"ok","commit":"<git sha>"}`; the commit is `KEYSTONE_COMMIT` at build time, else `git rev-parse HEAD`, else `unknown` |
-| `/`, `/students/{id}`, `/api/…` | The dashboard, for the signed-in student's own data only (`docs/dashboard.md`). Only a GET of a real page (`/` or `/students/{id}`) without a session is redirected to sign in; any other unknown path, `/.well-known/…` included, is a plain 404 |
+| `/`, `/students/{id}`, `/api/…` | The dashboard, for the signed-in student's own data only (`docs/dashboard.md`). `/` is the landing page for everyone, signed in or out (#74); a GET of `/students/{id}` without a session is redirected to sign in; any other unknown path, `/.well-known/…` included, is a plain 404 |
+| `/operator` | The all-students list, for the configured operator alone (#74, only in public mode); nothing links here. Indistinguishable from an unknown path at the HTTP layer for anyone else: signed-out it is the same JSON 404 as a signed-out unknown path; signed-in it is the same SPA shell fallthrough as a signed-in unknown path (the page then renders the generic 404 view, told apart client-side by `/auth/me`'s operator-only field, and `/api/students` still lists only their own id). With no operator configured, signed-in is likewise just the shell. In loopback mode it serves the same list as `/` (loopback trust, no sign-in) |
 
 A request to `/mcp` without a token gets 401 with
 `WWW-Authenticate: Bearer resource_metadata="https://HOST/.well-known/oauth-protected-resource/mcp", scope="keystone"`;
@@ -520,8 +522,12 @@ email another time is **two separate students** with two study records, even if 
 account uses that same address: Keystone never reads the GitHub account's email, and has no way
 to merge records.
 
-**What is stored, and why.** For a GitHub account: the numeric id, the latest login, first and
-last sign-in. For an email account: the **normalised address** (on the account, also shown as
+**What is stored, and why.** For a GitHub account: the numeric id, the latest login, the
+sanitised profile `name` GitHub reports (control, bidi and zero-width characters stripped,
+capped in length; refused never, since it is the person's own name — when nothing usable
+remains, the login stands in), and first and last sign-in. Login and name are labels only,
+refreshed at every sign-in and never used to find a store; the name is shown to the person
+themselves (`/auth/me`'s `name`, the dashboard heading). For an email account: the **normalised address** (on the account, also shown as
 its label on pages and in `/auth/me`), and first and last sign-in. The address is kept so that a
 deletion confirmation can be sent to it (T7.4); it is not used for anything else, and no
 mailing is ever sent. An address that asks for a code but never completes a sign-in is **not
@@ -643,6 +649,7 @@ first and last sign-in) are kept.
 | Resend API key (email sign-in) | `KEYSTONE_RESEND_API_KEY`, or a file: `KEYSTONE_RESEND_API_KEY_FILE` |
 | Email sender | `--email-from 'Keystone <sign-in@send.nryn.dev>'` (a domain verified in Resend). Email sign-in is on only with both this and the key |
 | Auth store | `--auth-store PATH` (default `<data>/.auth/auth.rl`) |
+| Operator | `--operator gh-9533376` or `KEYSTONE_OPERATOR` (the flag wins; empty is unset). The one signed-in account whose `/auth/me` carries `operator: true`, who alone sees the list at `/operator` and every student from `/api/students` (#74); validated as a student id at start-up. Unset: nobody may, and `/operator` is indistinguishable from an unknown path at every level |
 | CIMD prefixes | `--cimd-origin https://claude.ai/oauth/` (repeatable; a URL prefix ending in `/`, or a bare origin; default none) |
 | Allowlist | `--allow-github-id ID`, `--allow-github-login LOGIN` (both repeatable), `--allow-github-file PATH` (one entry per line, `#` comments), or `KEYSTONE_ALLOW_GITHUB` (comma separated) and `KEYSTONE_ALLOW_GITHUB_FILE`. A number is an id; anything else a login. Email entries: `--allow-email ADDRESS` or `--allow-email @DOMAIN` (repeatable), or `KEYSTONE_ALLOW_EMAIL` (comma separated). Default: none, which means **open sign-up** |
 | Client address source | **Required.** `--client-ip-header CF-Connecting-IP` behind Cloudflare, or `--client-ip-header none` (the TCP peer) when exposed directly; also `KEYSTONE_CLIENT_IP_HEADER` |
@@ -651,7 +658,8 @@ first and last sign-in) are kept.
 
 Public mode **refuses to start** unless at least one sign-in method is configured (both GitHub
 values, or the Resend key and `--email-from`) and the client address source is chosen; half a
-GitHub or email configuration is an error too, and so is any public-mode flag without
+GitHub or email configuration is an error too, and so is an operator that is not a student id,
+and any public-mode flag without
 `--public-host`. Secrets are never logged. Nothing about the app or the key is in the repository.
 
 The GitHub OAuth app (created by the operator, not by Keystone) needs the callback URL

@@ -1,87 +1,39 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { students } from "#lib/client.ts";
   import Landing from "#lib/Landing.svelte";
-  import { probeSession } from "#lib/session.ts";
+  import StudentList from "#lib/StudentList.svelte";
+  import { probeSessionFull, type SessionProbe } from "#lib/session.ts";
 
-  // `/` signed out on the hosted server is the landing page (#46); signed in, and in local
-  // mode, it is exactly the student list it was before. probeSession tells the three apart
-  // from /auth/me (401 = public and signed out; anything else keeps today's behaviour).
-  let mode = $state<"loading" | "landing" | "list">("loading");
-  let list = $state<string[] | null>(null);
-  let failure = $state<string | null>(null);
+  // `/` is the landing page for everyone on the hosted server, signed in or out (#74);
+  // in local mode it stays exactly the student chooser it was. Until the probe answers,
+  // neither shows, so a signed-in visitor never sees a flash of the list.
+  let probe = $state<SessionProbe | null>(null);
 
   onMount(() => {
     const controller = new AbortController();
-    void (async () => {
-      const session = await probeSession(controller.signal);
-      if (controller.signal.aborted) return;
-      if (session === "out") {
-        mode = "landing";
-        return;
-      }
-      mode = "list";
-      try {
-        const r = await students(controller.signal);
-        if (!controller.signal.aborted) list = r.students;
-      } catch (e: unknown) {
-        if (!controller.signal.aborted) failure = e instanceof Error ? e.message : String(e);
-      }
-    })();
+    void probeSessionFull(controller.signal).then((s) => {
+      if (!controller.signal.aborted) probe = s;
+    });
     return () => controller.abort();
   });
+
+  const landing = $derived(probe?.kind === "out" || probe?.kind === "in");
 </script>
 
 <svelte:head>
-  <title>{mode === "landing" ? "Keystone — your study guide, inside the AI you already use" : "Keystone"}</title>
+  <title>{landing ? "Keystone — your study guide, inside the AI you already use" : "Keystone"}</title>
 </svelte:head>
 
-{#if mode === "loading"}
+{#if probe === null}
   <p class="muted">Loading…</p>
-{:else if mode === "landing"}
-  <Landing />
+{:else if landing}
+  <Landing student={probe.student} name={probe.name} />
 {:else}
-  <h1>Students</h1>
-
-  {#if failure}
-    <p class="problem" role="alert">Could not load students: {failure}</p>
-  {:else if list === null}
-    <p class="muted">Loading…</p>
-  {:else if list.length === 0}
-    <p class="muted">No students yet. A student appears here once they have a store in the data directory.</p>
-  {:else}
-    <ul class="students">
-      {#each list as id (id)}
-        <li><a href={`/students/${encodeURIComponent(id)}`}>{id}</a></li>
-      {/each}
-    </ul>
-  {/if}
+  <StudentList />
 {/if}
 
 <style>
-  h1 {
-    margin-bottom: 1rem;
-  }
-  .students {
-    list-style: none;
-    padding: 0;
-    margin: 0;
-    display: grid;
-    gap: 0.5rem;
-  }
-  .students a {
-    display: block;
-    padding: 0.7rem 1rem;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-panel);
-    text-decoration: none;
-    font-weight: 550;
-  }
   .muted {
     color: var(--dim);
-  }
-  .problem {
-    color: var(--stop);
   }
 </style>

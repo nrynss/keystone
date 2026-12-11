@@ -37,7 +37,10 @@ file on the box (below). It belongs nowhere else.
 ### Resend (email sign-in)
 
 Email sign-in is optional. It is on only when both the key file and `--email-from` are set, and
-`docker-run.sh` sets the flag only when the key file exists.
+`docker-run.sh` sets the flag only when the key file exists. Turning it on for the hosted server
+is exactly steps 1–3 below plus a redeploy with the key file in place; until then the public
+pages say GitHub sign-in only — they read `/auth/config` and claim email sign-in only when this
+server has it configured (#74), so there is nothing to fix in the words when it is switched on.
 
 1. The sending domain is `send.nryn.dev`, already verified in Resend and shared with another of
    the owner's apps (its DKIM record is `resend._domainkey.send.nryn.dev`, SPF and MX on
@@ -166,10 +169,16 @@ RUST_LOG=info
 # claude.ai users share register and calls budgets:
 #KEYSTONE_LIMITS=register=60/1s,calls=600/100ms,email_sends_per_day=100
 
-# Sign-up is OPEN (owner's decision, #31): any GitHub account or email address can sign in.
+# Sign-up is OPEN (owner's decision, #31): any GitHub account can sign in, and any email
+# address too when email sign-in is on (the Resend key file above).
 # To restrict it, uncomment one or both. GitHub ids or logins, and addresses or @domains:
 #KEYSTONE_ALLOW_GITHUB=<github-login-or-id>,<github-login-or-id>
 #KEYSTONE_ALLOW_EMAIL=<address-or-@domain>
+
+# The operator's student id (gh-<id> or em-<hash>): the one signed-in account that may open
+# /operator, the all-students list (#74). Not a secret, but it names the operator, so it lives
+# in this 0600 file rather than in docker-run.sh. Unset (or empty): nobody may open /operator.
+#KEYSTONE_OPERATOR=gh-<github-user-id>
 ```
 
 Secret values never go in this file. They go in files under `/etc/keystone/secrets`, each mounted

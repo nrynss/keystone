@@ -824,6 +824,9 @@ test("the local home is unchanged and the header links to /help from the dashboa
   // the landing page.
   await page.goto(`${base}/`);
   await expect(page.getByRole("heading", { name: "Students" })).toBeVisible();
+  // Local mode has no operator concept (#74): /operator serves the same chooser.
+  await page.goto(`${base}/operator`);
+  await expect(page.getByRole("heading", { name: "Students" })).toBeVisible();
   await page.goto(`${base}/students/ann`);
   await expect(page.getByRole("heading", { name: "ann", level: 1 })).toBeVisible();
   await page.getByRole("link", { name: "Help" }).click();

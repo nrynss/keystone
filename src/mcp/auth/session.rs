@@ -4,7 +4,14 @@
 //!
 //! * `GET /auth/login?next=/path`: signs in, then redirects to `next` (a path on
 //!   this server only).
-//! * `GET /auth/me`: `{"student", "login", "csrf"}` for the signed-in browser, else 401.
+//! * `GET /auth/me`: `{"student", "name", "login", "csrf"}` for the signed-in browser, else
+//!   401, plus `"operator": true` only when the viewer is the configured operator (#74) —
+//!   the field is absent for everyone else, so their answer is exactly the pre-feature
+//!   shape. `name` is the person's name to show them (#74): the sanitised GitHub profile name,
+//!   falling back to the login when none is stored, and the address itself for an email
+//!   account (whose login is its address).
+//! * `GET /auth/config`: `{"github", "email"}` — which sign-in methods this server actually
+//!   has configured, so the public pages never claim a method that is off (#74).
 //! * `GET /auth/logout`: a page with a sign-out form; `POST /auth/logout` (form field `csrf`,
 //!   and this server's `Origin` when the browser sends one) ends the session.
 //!
@@ -111,9 +118,25 @@ pub(super) async fn start_session(auth: &Auth, account: &str, next: &str) -> Res
     res
 }
 
+/// The name to show a signed-in person: their stored profile name (sanitised again here, so a
+/// name stored by any path is shown stripped), else their login — which for an email account
+/// is the address itself. `None` only for an account with neither, which a completed sign-in
+/// never produces; the internal student id is never used as a name.
+fn display_name(login: &Option<String>, stored_name: &Option<String>) -> Option<String> {
+    super::github::sanitise_name(stored_name.as_deref()).or_else(|| login.clone())
+}
+
 impl Auth {
-    /// The account and login of the browser's session, if it has a live one.
-    pub async fn viewer_of(&self, headers: &HeaderMap) -> Option<(String, Option<String>, String)> {
+    /// Whether this account is the configured operator (`/operator`, #74).
+    pub fn is_operator(&self, account: &str) -> bool {
+        self.settings.operator.as_deref() == Some(account)
+    }
+
+    /// The account, login and display name of the browser's session, if it has a live one.
+    pub async fn viewer_of(
+        &self,
+        headers: &HeaderMap,
+    ) -> Option<(String, Option<String>, Option<String>, String)> {
         let value = cookie(headers, SESSION_COOKIE)?;
         if value.is_empty() || value.len() > 128 {
             return None;
@@ -126,24 +149,45 @@ impl Auth {
             .ok()?
             .map_err(|e| tracing::error!(error = %e, "session lookup failed"))
             .ok()??;
-        if !self.account_allowed(&found.0, found.1.as_deref()) {
+        let (account, login, stored_name) = found;
+        if !self.account_allowed(&account, login.as_deref()) {
             return None;
         }
-        Some((found.0, found.1, value))
+        let name = display_name(&login, &stored_name);
+        Some((account, login, name, value))
     }
 }
 
-/// `GET /auth/me`.
+/// `GET /auth/me`. The `operator` field is present (and `true`) only for the configured
+/// operator (#74), so the `/operator` page can tell them apart client-side while a
+/// non-operator's answer reveals nothing.
 pub async fn me(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
     match auth.viewer_of(&headers).await {
-        Some((student, login, value)) => axum::Json(json!({
-            "student": student,
-            "login": login,
-            "csrf": csrf_token(&value),
-        }))
-        .into_response(),
+        Some((student, login, name, value)) => {
+            let mut body = json!({
+                "student": student,
+                "name": name,
+                "login": login,
+                "csrf": csrf_token(&value),
+            });
+            if auth.is_operator(&student) {
+                body["operator"] = json!(true);
+            }
+            axum::Json(body).into_response()
+        }
         None => unauthenticated(),
     }
+}
+
+/// `GET /auth/config`: which sign-in methods are configured on this server, from the same
+/// settings the sign-in choice (`begin`) uses. No account data; the auth router's `Host`
+/// check and `no-store` apply, as for `/auth/me`.
+pub async fn config(State(auth): State<Arc<Auth>>) -> Response {
+    axum::Json(json!({
+        "github": auth.github.is_some(),
+        "email": auth.resend.is_some(),
+    }))
+    .into_response()
 }
 
 fn unauthenticated() -> Response {
@@ -157,7 +201,7 @@ fn unauthenticated() -> Response {
 /// `GET /auth/logout`: the sign-out form.
 pub async fn logout_page(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
     match auth.viewer_of(&headers).await {
-        Some((_, login, value)) => {
+        Some((_, login, _, value)) => {
             pages::logout(&auth.settings, login.as_deref(), &csrf_token(&value))
         }
         None => pages::signed_out(&auth.settings),
@@ -215,9 +259,10 @@ impl SignIn for Auth {
         Box::pin(async move {
             self.viewer_of(headers)
                 .await
-                .map(|(student, login, value)| Viewer {
+                .map(|(student, login, name, value)| Viewer {
                     student,
                     login,
+                    name,
                     session: Some(hash(&value)),
                 })
         })
@@ -255,6 +300,10 @@ impl SignIn for Auth {
         })
     }
 
+    fn is_operator(&self, account: &str) -> bool {
+        Auth::is_operator(self, account)
+    }
+
     fn check_request(&self, account: &str) -> Result<(), u64> {
         self.check_account_request(account)
     }
@@ -290,6 +339,25 @@ mod tests {
             assert_eq!(safe_next(Some(bad)), "/", "{bad}");
         }
         assert_eq!(safe_next(None), "/");
+    }
+
+    #[test]
+    fn display_names_prefer_the_profile_name() {
+        let named = Some("Ann Lee".into());
+        let login = Some("ann".into());
+        assert_eq!(display_name(&login, &named), Some("Ann Lee".into()));
+        // No stored name (including an account from before names were stored): the login.
+        assert_eq!(display_name(&login, &None), Some("ann".into()));
+        assert_eq!(
+            display_name(&Some("ann@x.edu".into()), &None),
+            Some("ann@x.edu".into())
+        );
+        // A stored name that sanitises to nothing also falls back, never to an internal id.
+        assert_eq!(
+            display_name(&login, &Some("\u{200b}".into())),
+            Some("ann".into())
+        );
+        assert_eq!(display_name(&None, &None), None);
     }
 
     #[test]

@@ -10,8 +10,21 @@
     START_WAYS,
     WHAT
   } from "#lib/guide.ts";
+  import { onMount } from "svelte";
   import { HOSTED_URL } from "#lib/clients.ts";
   import { TOOLS } from "#lib/tools.ts";
+  import { DEFAULT_AUTH_CONFIG, probeConfig, type AuthConfig } from "#lib/session.ts";
+
+  // Email sign-in is claimed below only when this server has it configured (#74; local mode
+  // has no config endpoint, so it stays unclaimed there).
+  let config = $state<AuthConfig>(DEFAULT_AUTH_CONFIG);
+  onMount(() => {
+    const controller = new AbortController();
+    void probeConfig(controller.signal).then((c) => {
+      if (!controller.signal.aborted) config = c;
+    });
+    return () => controller.abort();
+  });
 
   // The mastery text, broken into paragraphs at its sentence-group boundaries.
   const masteryParagraphs = MASTERY.split(
@@ -77,7 +90,7 @@
   <h2 id="connect-help-h">Connecting</h2>
   <p>
     Every remote client uses the same hosted URL. Clients register themselves and send you to
-    Keystone's sign-in page (GitHub or an emailed code), then a consent page naming the client.
+    Keystone's sign-in page{#if config.github && config.email}{' '}(GitHub or an emailed code){/if}{#if config.github && !config.email}{' '}(GitHub){/if}{#if !config.github && config.email}{' '}(an emailed code){/if}, then a consent page naming the client.
   </p>
   <CopyButton field text={HOSTED_URL} label="Hosted MCP URL" />
   <p>
@@ -181,18 +194,26 @@
 
   <h3>How do I sign in?</h3>
   <p>
-    With GitHub, or with a one-time code emailed to you — the sign-in page offers both. Either way
-    Keystone issues its own session; you stay signed in to the dashboard for a week, and your AI
+    {#if config.github && config.email}
+      With GitHub, or with a one-time code emailed to you — the sign-in page offers both.
+    {:else if config.github}
+      With GitHub, on the sign-in page.
+    {:else if config.email}
+      With a one-time code emailed to you, on the sign-in page.
+    {/if}
+    Either way Keystone issues its own session; you stay signed in to the dashboard for a week, and your AI
     clients renew their own access.
   </p>
 
-  <h3>Are my GitHub and email records the same?</h3>
-  <p>
-    No. GitHub and email accounts are not linked: signing in with GitHub once and by email another
-    time is two separate students with two study records, even if the GitHub account uses that same
-    address. Keystone never reads a GitHub account's email address, and has no way to merge the
-    two records. Pick one sign-in method and keep using it.
-  </p>
+  {#if config.email}
+    <h3>Are my GitHub and email records the same?</h3>
+    <p>
+      No. GitHub and email accounts are not linked: signing in with GitHub once and by email another
+      time is two separate students with two study records, even if the GitHub account uses that same
+      address. Keystone never reads a GitHub account's email address, and has no way to merge the
+      two records. Pick one sign-in method and keep using it.
+    </p>
+  {/if}
 
   <h3>What time zone counts as a “day”?</h3>
   <p>
@@ -210,7 +231,7 @@
     the oldest), 8 chat sessions and 10 dashboard sessions at once (a new one ends the oldest),
     and completed sign-ins limited to 10 at once, then 1 every 2 minutes. Per network address,
     sign-in attempts are limited to 10 sign-in starts in 6 seconds (a further start is refused
-    with a wait). Emailed codes are limited to 5 an hour per address, with 5 guesses per code.
+    with a wait).{#if config.email}{' '}Emailed codes are limited to 5 an hour per address, with 5 guesses per code.{/if}
     One study record holds at most 10,000 topics, 50,000 questions and 100,000 answers. These
     limits stop one account from filling the server; ordinary study never reaches them.
   </p>

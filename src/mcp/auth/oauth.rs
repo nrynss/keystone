@@ -808,7 +808,9 @@ pub(super) async fn signed_in(
         let store = auth.store.clone();
         let (acc, who) = (account.clone(), user.clone());
         let saved = blocking(move || match &who {
-            Identity::Github(u) => store.upsert_account(&acc, u.id, &u.login, now),
+            Identity::Github(u) => {
+                store.upsert_account(&acc, u.id, &u.login, u.name.as_deref(), now)
+            }
             Identity::Email(u) => store.upsert_email_account(&acc, &u.address, now),
         })
         .await;

@@ -560,6 +560,10 @@ pub struct PublicConfig {
     pub cimd_origins: Vec<String>,
     /// Who may sign in (empty: anyone with a GitHub account).
     pub allow: Allowlist,
+    /// The operator's student id (`gh-<id>` or `em-<hash>`; `--operator` or
+    /// [`ENV_OPERATOR`]): the one signed-in account that may open `/operator`, the all-students
+    /// list (#74). `None`: nobody may, and `/operator` is a 404 like any unknown path.
+    pub operator: Option<String>,
     /// The header a trusted proxy puts the client's address in (`CF-Connecting-IP`), or
     /// [`CLIENT_IP_NONE`] for the TCP peer (direct exposure only). Required: `None` refuses to
     /// start ([`limits`]).
@@ -584,6 +588,7 @@ impl PublicConfig {
             auth_store: None,
             cimd_origins: Vec::new(),
             allow: Allowlist::default(),
+            operator: None,
             client_ip_header: None,
             limits: Limits::default(),
             lifetimes: Lifetimes::default(),
@@ -593,6 +598,9 @@ impl PublicConfig {
         }
     }
 }
+
+/// Environment variable naming the operator's student id (`--operator` wins over it).
+pub const ENV_OPERATOR: &str = "KEYSTONE_OPERATOR";
 
 /// Checks a public host name: a lowercase DNS name (letters, digits, `-`, dots), no port.
 pub fn check_public_host(host: &str) -> Result<String, String> {
@@ -629,6 +637,9 @@ pub struct Settings {
     /// The MCP endpoint's canonical URL (`https://keystone.nryn.dev/mcp`): the audience of every
     /// token.
     pub resource: String,
+    /// The operator's student id, if one is configured (#74): only that signed-in account may
+    /// open `/operator`.
+    pub operator: Option<String>,
     pub lifetimes: Lifetimes,
 }
 
@@ -652,11 +663,26 @@ impl Settings {
             ));
         }
         let base = base_url.as_str().trim_end_matches('/').to_string();
+        // An empty operator is no operator; anything else must be a student id of the shape a
+        // sign-in produces (`gh-<id>` or `em-<hash>`), checked exactly as store creation is.
+        let operator = cfg
+            .operator
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(|o| {
+                crate::store::validate_student_id(o).map_err(|e| {
+                    format!("--operator `{o}` is not a student id such as gh-9533376: {e}")
+                })?;
+                Ok::<_, String>(o.to_string())
+            })
+            .transpose()?;
         Ok(Self {
             resource: format!("{base}{MCP_PATH}"),
             host,
             base,
             base_url,
+            operator,
             lifetimes: cfg.lifetimes,
         })
     }
@@ -1278,6 +1304,7 @@ impl Auth {
                 get(session::logout_page).post(session::logout),
             )
             .route("/auth/me", get(session::me))
+            .route("/auth/config", get(session::config))
             .route_layer(middleware::from_fn_with_state(self.clone(), guard))
             .with_state(self.clone())
     }
@@ -1576,6 +1603,26 @@ mod tests {
         let mut c = PublicConfig::new("keystone.example");
         c.base_url = base.map(str::to_string);
         Settings::new(&c).unwrap()
+    }
+
+    #[test]
+    fn operator_ids_are_validated() {
+        let mut c = PublicConfig::new("keystone.example");
+        assert_eq!(Settings::new(&c).unwrap().operator, None);
+        c.operator = Some("gh-9533376".into());
+        assert_eq!(
+            Settings::new(&c).unwrap().operator,
+            Some("gh-9533376".into())
+        );
+        c.operator = Some(format!("em-{}", "a".repeat(32)));
+        assert!(Settings::new(&c).unwrap().operator.is_some());
+        // Empty is unset; anything that is not a student id refuses to start.
+        c.operator = Some("  ".into());
+        assert_eq!(Settings::new(&c).unwrap().operator, None);
+        for bad in ["../etc", "GH-1", "-ann", "a b", "ann!"] {
+            c.operator = Some(bad.into());
+            assert!(Settings::new(&c).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -516,6 +516,41 @@ async fn the_page_is_served_with_a_spa_fallback() {
     assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
 }
 
+/// Local mode has no operator or sign-in concept (#74): `/operator` serves the same student
+/// chooser as `/` under loopback trust, and `/auth/config` does not exist (the SPA shell
+/// answers, which the web probe reads as the safe-side default).
+#[tokio::test]
+async fn local_operator_page_serves_the_list_and_the_config_endpoint_is_absent() {
+    let f = fixture();
+    for path in ["/operator", "/operator/"] {
+        let (status, headers, _) = get(&f.app, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"),
+            "{path}"
+        );
+    }
+    let (status, body) = get_json(&f.app, "/api/students").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["students"], serde_json::json!(["ann"]));
+    let (status, headers, _) = get(&f.app, "/auth/config").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the SPA fallback, not a config endpoint"
+    );
+    assert!(
+        !headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("application/json"),
+        "/auth/config is absent locally"
+    );
+}
+
 #[tokio::test]
 async fn non_get_methods_are_rejected_with_json_on_api_and_page() {
     let f = fixture();

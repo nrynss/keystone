@@ -13,9 +13,10 @@ Two ways in:
   `/path/to/keystone` for it and `/home/you/keystone` for the data directory. Use absolute paths:
   clients start the server from a working directory you do not choose.
 * **Remote, the hosted server.** A connector pointed at `https://keystone.nryn.dev/mcp` (the
-  public route, [mcp.md, *Hosted*](mcp.md#hosted-public-mode)). You sign in with GitHub or an
-  emailed code, and the token chooses your student. The hosted server has open sign-up; a
-  self-hosted one may restrict sign-in with an allowlist. The per-student URL
+  public route, [mcp.md, *Hosted*](mcp.md#hosted-public-mode)). You sign in with GitHub (or an
+  emailed code, on a server with email sign-in turned on), and the token chooses your student.
+  The hosted server has open sign-up; a self-hosted one may restrict sign-in with an allowlist.
+  The per-student URL
   `/students/{id}/mcp` is loopback only and is 404 on the public host.
 
 ## Status
@@ -277,7 +278,8 @@ to review them as they appear.
 Every remote client uses the same URL, `https://keystone.nryn.dev/mcp`, optionally with
 `?tz=Asia/Kolkata` (or another IANA zone) to set the zone of a student created on first contact.
 No client id or secret: clients register themselves (Dynamic Client Registration) and sign you in
-through Keystone's page (GitHub or an emailed code), then its consent page. Where a client asks how
+through Keystone's page (GitHub, or an emailed code on a server with email sign-in turned
+on), then its consent page. Where a client asks how
 to register, pick automatic registration (DCR): Keystone's Client ID Metadata Document support is
 off unless the operator lists trusted origins. The dashboard for your account is
 `https://keystone.nryn.dev/`.
