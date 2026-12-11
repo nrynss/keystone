@@ -162,10 +162,11 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
         }
     );
     let csp = format!(
-        "default-src 'none'; style-src {}; script-src {}; form-action {form_action}; \
+        "default-src 'none'; style-src {}; script-src {} {}; form-action {form_action}; \
          frame-ancestors 'none'; base-uri 'none'",
         csp_hash(STYLE),
-        format!("{} {}", csp_hash(THEME_HEAD), csp_hash(SCRIPT))
+        csp_hash(THEME_HEAD),
+        csp_hash(SCRIPT)
     );
     let mut res = (status, html).into_response();
     let h = res.headers_mut();
