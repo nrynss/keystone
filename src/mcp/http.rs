@@ -599,6 +599,20 @@ async fn handle_public(
             );
         }
     };
+    // The first bearer check happens before waiting for account admission. A deletion may have
+    // completed in that gap, so recheck the same header under the lease before initialize can
+    // register a transport or an existing session can dispatch.
+    let token = match auth.authenticate(req.headers()).await {
+        Ok(current) if current.account == token.account => current,
+        Ok(_) => {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "the access token is no longer valid",
+            );
+        }
+        Err(response) => return response,
+    };
     if let Some(id) = req
         .headers()
         .get(SESSION_HEADER)
