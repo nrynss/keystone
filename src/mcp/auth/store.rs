@@ -359,6 +359,21 @@ impl AuthStore {
         Ok(self.db.checkpoint_if_pending()?)
     }
 
+    /// Checkpoint and copy while authentication writes are excluded.
+    pub(crate) fn snapshot_copy(&self, out: &mut std::fs::File) -> Result<()> {
+        let _guard = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.db.checkpoint()?;
+        let mut source = std::fs::File::open(&self.path).map_err(|source| Error::Io {
+            path: self.path.display().to_string(),
+            source,
+        })?;
+        std::io::copy(&mut source, out).map_err(|source| Error::Io {
+            path: self.path.display().to_string(),
+            source,
+        })?;
+        Ok(())
+    }
+
     fn read<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = self.db.connect()?;
         f(&mut conn)

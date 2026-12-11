@@ -6,6 +6,7 @@
 //! the dashboard ([`dashboard`]) and the MCP server ([`mcp`]); [`serve`] runs MCP over streamable
 //! HTTP with the dashboard.
 
+pub mod backup;
 pub mod bench;
 pub mod dashboard;
 pub mod embed;

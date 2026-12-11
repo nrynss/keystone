@@ -51,6 +51,9 @@ pub struct HttpConfig {
     pub http: HttpOptions,
     /// Public mode (off by default): see the module docs.
     pub public: Option<PublicConfig>,
+    pub backup_dir: Option<PathBuf>,
+    pub backup_every: std::time::Duration,
+    pub backup_keep: usize,
 }
 
 impl HttpConfig {
@@ -64,6 +67,9 @@ impl HttpConfig {
             timezone: "UTC".into(),
             http: HttpOptions::default(),
             public: None,
+            backup_dir: None,
+            backup_every: std::time::Duration::from_secs(86400),
+            backup_keep: 14,
         }
     }
 }
@@ -79,6 +85,7 @@ pub struct HttpServer {
     stop_http: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
     auth: Option<Arc<Auth>>,
+    backup: Option<crate::backup::Scheduler>,
 }
 
 /// Runs until SIGTERM or Ctrl-C, then shuts down cleanly (module docs).
@@ -93,6 +100,9 @@ pub async fn run(cfg: HttpConfig) -> Result<(), BoxError> {
 pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     if cfg.public.is_none() {
         dashboard::check_listen_addr(cfg.addr)?;
+    }
+    if cfg.backup_dir.is_some() && (cfg.backup_every.is_zero() || cfg.backup_keep == 0) {
+        return Err("backup interval and retention must be positive".into());
     }
     if cfg.http.max_sessions == 0 {
         return Err("--max-sessions must be at least 1".into());
@@ -234,7 +244,21 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
             auth.store().path().display()
         ),
     }
+    let backup = cfg.backup_dir.map(|root| {
+        let status = auth
+            .as_ref()
+            .map_or_else(Default::default, |auth| auth.backup_status());
+        crate::backup::Scheduler::start(
+            manager.clone(),
+            auth.clone(),
+            root,
+            cfg.backup_every,
+            cfg.backup_keep,
+            status,
+        )
+    });
     Ok(HttpServer {
+        backup,
         addr: local,
         manager,
         tools,
@@ -297,6 +321,9 @@ impl HttpServer {
             Ok(Ok(Err(e))) => tracing::warn!(error = %e, "HTTP server stopped with an error"),
             Ok(Err(e)) => tracing::warn!(error = %e, "HTTP server task failed"),
             Err(_) => tracing::warn!("HTTP server did not stop within {STAGE_TIMEOUT:?}"),
+        }
+        if let Some(backup) = self.backup {
+            backup.stop().await;
         }
         self.syncer.stop(STAGE_TIMEOUT).await;
         if let Some(auth) = &self.auth {

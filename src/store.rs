@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use relate::{Connection, Database};
 
@@ -117,11 +117,66 @@ fn discard_new_store(path: &Path) {
     }
 }
 
+#[derive(Default)]
+struct ConnectionGate {
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+struct ConnectionPermit(Arc<ConnectionGate>);
+struct ExclusivePermit<'a>(&'a ConnectionGate);
+impl ConnectionGate {
+    fn enter(self: &Arc<Self>) -> ConnectionPermit {
+        let mut state = lock(&self.state);
+        while state.1 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.0 += 1;
+        ConnectionPermit(self.clone())
+    }
+    fn exclusive(&self) -> ExclusivePermit<'_> {
+        let mut state = lock(&self.state);
+        while state.1 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.1 = true;
+        while state.0 != 0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        ExclusivePermit(self)
+    }
+}
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.0 -= 1;
+        if state.0 == 0 {
+            self.0.changed.notify_all();
+        }
+    }
+}
+impl Drop for ExclusivePermit<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).1 = false;
+        self.0.changed.notify_all();
+    }
+}
+
 /// One open student store, shared by `Arc`. Dropping the last handle closes the database.
 pub struct Store {
     id: String,
+    path: PathBuf,
     db: Database,
     meta: Meta,
+    gate: Arc<ConnectionGate>,
 }
 
 impl Store {
@@ -134,13 +189,35 @@ impl Store {
         &self.meta
     }
 
+    /// Checkpoint and copy while no connection can read or write this database.
+    pub(crate) fn snapshot_copy(&self, out: &mut std::fs::File) -> Result<()> {
+        let _exclusive = self.gate.exclusive();
+        self.db.checkpoint()?;
+        let path = self.db_path();
+        let mut input = std::fs::File::open(path).map_err(|source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        std::io::copy(&mut input, out).map_err(|source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    fn db_path(&self) -> &Path {
+        &self.path
+    }
+
     /// A new connection. A `Connection` must not be shared across threads: call this once per
     /// thread (or per request). The returned guard keeps the store alive, so the cache will not
     /// evict (and release the file lock of) a store while a connection to it exists.
     pub fn connect(self: &Arc<Self>) -> Result<StoreConn> {
+        let permit = self.gate.enter();
         let conn = self.db.connect()?;
         Ok(StoreConn {
             conn,
+            _permit: permit,
             _store: self.clone(),
         })
     }
@@ -150,6 +227,7 @@ impl Store {
 pub struct StoreConn {
     // Declared first so it drops first: the connection goes before the store handle.
     conn: Connection,
+    _permit: ConnectionPermit,
     _store: Arc<Store>,
 }
 
@@ -429,8 +507,10 @@ impl StoreManager {
         };
         let store = Arc::new(Store {
             id: student.to_string(),
+            path,
             db,
             meta,
+            gate: Arc::default(),
         });
         *guard = Some(store.clone());
         Ok(Some(store))

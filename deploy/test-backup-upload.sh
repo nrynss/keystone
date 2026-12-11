@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-repo=$(cd "$(dirname "$0")/../.." && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/backups/20261211T010203Z" "$tmp/backups/20261211T020304Z"
-printf '{}' > "$tmp/backups/20261211T010203Z/manifest.json"
-printf 'student data' > "$tmp/backups/20261211T010203Z/student.rl"
-printf 'incomplete' > "$tmp/backups/20261211T020304Z/student.rl"
+name=$(date -u +%Y%m%dT%H%M%SZ)
+incomplete=$(date -u -d "1 second ago" +%Y%m%dT%H%M%SZ)
+mkdir -p "$tmp/bin" "$tmp/backups/$name" "$tmp/backups/$incomplete"
+printf '{}' > "$tmp/backups/$name/manifest.json"
+printf 'student data' > "$tmp/backups/$name/student.rl"
+printf 'incomplete' > "$tmp/backups/$incomplete/student.rl"
 cat > "$tmp/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -32,7 +34,9 @@ export R2_ENDPOINT=https://abc.eu.r2.cloudflarestorage.com R2_BUCKET=keystone-ba
 export CALLS="$tmp/calls" UPLOAD="$tmp/upload" HEAD_STATUS=404
 "$repo/deploy/backup-upload.sh"
 [[ $(wc -l < "$CALLS") == 1 ]]
-tar -tf "$UPLOAD" | grep -q '20261211T010203Z/student.rl'
+tar -tf "$UPLOAD" | grep -q "$name/student.rl"
+mkdir -p "$tmp/backups/20000101T000000Z"
+printf '{}' > "$tmp/backups/20000101T000000Z/manifest.json"
 export HEAD_STATUS=200
 "$repo/deploy/backup-upload.sh"
 [[ $(wc -l < "$CALLS") == 1 ]]

@@ -16,6 +16,13 @@ for snapshot in "$BACKUP_DIR"/*; do
   [[ -d $snapshot && ! -L $snapshot && -f $snapshot/manifest.json && ! -L $snapshot/manifest.json ]] || continue
   name=${snapshot##*/}
   [[ $name =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || continue
+  # Never resurrect an expired object after a long outage: its lifecycle starts at upload.
+  taken=$(date -u -d "${name:0:8} ${name:9:2}:${name:11:2}:${name:13:2} UTC" +%s)
+  now=$(date -u +%s)
+  if (( taken > now || now - taken >= 14 * 86400 )); then
+    echo "skipping snapshot outside 14-day window: $name" >&2
+    continue
+  fi
   found=1
   url="$R2_ENDPOINT/$R2_BUCKET/$name.tar.age"
   # Never overwrite an existing object: doing so would reset lifecycle retention.

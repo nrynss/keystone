@@ -20,7 +20,7 @@ use keystone::serve::{self as http_serve, HttpConfig};
 use keystone::simulate;
 use keystone::store::StoreManager;
 
-const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] [--email-from 'Name <address>'] [--allow-email ADDRESS|@DOMAIN]... [--operator STUDENT-ID] --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; email sign-in from KEYSTONE_RESEND_API_KEY or _FILE with --email-from; allowlist also from KEYSTONE_ALLOW_GITHUB, KEYSTONE_ALLOW_GITHUB_FILE and KEYSTONE_ALLOW_EMAIL; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated; operator also from KEYSTONE_OPERATOR)\n       keystone bench --data DIR --students N\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]\n       keystone export --without-keys <guide.rl> <out.rl>";
+const USAGE: &str = "usage: keystone serve [--data DIR] [--addr 127.0.0.1:7878] [--capacity N]\n       keystone serve --stdio --student ID [--data DIR] [--addr 127.0.0.1:7878 | --no-dashboard] [--embedder none|hash|bge] [--capacity N]\n       keystone serve --http [--data DIR] [--addr 127.0.0.1:7878] [--embedder none|hash|bge] [--capacity N] [--timezone TZ] [--max-sessions N] [--backup-dir DIR] [--backup-every 1d] [--backup-keep 14]\n       keystone serve --http --public-host HOST [--addr 0.0.0.0:7878] [--auth-store PATH] [--github-client-secret-file PATH] [--cimd-origin URL-PREFIX]... [--allow-github-id ID]... [--allow-github-login LOGIN]... [--allow-github-file PATH] [--email-from 'Name <address>'] [--allow-email ADDRESS|@DOMAIN]... [--operator STUDENT-ID] --client-ip-header NAME|none [--limit NAME=VALUE]... (and the --http options; GitHub app from KEYSTONE_GITHUB_CLIENT_ID and KEYSTONE_GITHUB_CLIENT_SECRET or _FILE; email sign-in from KEYSTONE_RESEND_API_KEY or _FILE with --email-from; allowlist also from KEYSTONE_ALLOW_GITHUB, KEYSTONE_ALLOW_GITHUB_FILE and KEYSTONE_ALLOW_EMAIL; client address header also from KEYSTONE_CLIENT_IP_HEADER; limits also from KEYSTONE_LIMITS, comma separated; operator also from KEYSTONE_OPERATOR)\n       keystone restore <snapshot-directory> <new-data-directory>\n       keystone bench --data DIR --students N\n       keystone simulate --out PATH [--seed N] [--days D] [--timezone TZ]\n       keystone export --without-keys <guide.rl> <out.rl>";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -71,6 +71,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("restore") => match restore(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("keystone restore: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("export") => match export(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -83,6 +90,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn restore(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if args.len() != 2 {
+        return Err("usage: keystone restore <snapshot-directory> <new-data-directory>".into());
+    }
+    keystone::backup::restore(
+        std::path::Path::new(&args[0]),
+        std::path::Path::new(&args[1]),
+    )
 }
 
 fn export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -132,6 +149,23 @@ fn simulate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn parse_backup_interval(s: &str) -> Result<Duration, Box<dyn std::error::Error + Send + Sync>> {
+    let (n, unit) = s.split_at(s.len().checked_sub(1).ok_or("empty backup interval")?);
+    let n: u64 = n.parse()?;
+    let factor = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return Err("backup interval must use s, m, h or d".into()),
+    };
+    let seconds = n
+        .checked_mul(factor)
+        .filter(|n| *n > 0)
+        .ok_or("invalid backup interval")?;
+    Ok(Duration::from_secs(seconds))
+}
+
 async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut data = "data".to_string();
     let mut addr: SocketAddr = "127.0.0.1:7878".parse()?;
@@ -155,6 +189,9 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     let mut limits = Vec::new();
     let mut email_from = None;
     let mut operator = None;
+    let mut backup_dir = None;
+    let mut backup_every = None;
+    let mut backup_keep = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value\n{USAGE}"));
@@ -165,6 +202,9 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
                 addr_given = true;
             }
             "--capacity" => capacity = value()?.parse()?,
+            "--backup-dir" => backup_dir = Some(value()?.clone()),
+            "--backup-every" => backup_every = Some(parse_backup_interval(value()?)?),
+            "--backup-keep" => backup_keep = Some(value()?.parse::<usize>()?),
             "--stdio" => stdio_mode = true,
             "--http" => http_mode = true,
             "--student" => student = Some(value()?.clone()),
@@ -198,6 +238,9 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
     }
     if stdio_mode && http_mode {
         return Err(format!("--stdio and --http conflict: pick one\n{USAGE}").into());
+    }
+    if !http_mode && (backup_dir.is_some() || backup_every.is_some() || backup_keep.is_some()) {
+        return Err("backup options require --http".into());
     }
     if !http_mode && (timezone.is_some() || max_sessions.is_some()) {
         return Err(format!("--timezone and --max-sessions are for --http only\n{USAGE}").into());
@@ -234,6 +277,13 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
         let mut cfg = HttpConfig::new(data);
         cfg.addr = addr;
         cfg.capacity = capacity;
+        cfg.backup_dir = backup_dir.map(Into::into);
+        if let Some(every) = backup_every {
+            cfg.backup_every = every;
+        }
+        if let Some(keep) = backup_keep {
+            cfg.backup_keep = keep;
+        }
         cfg.embedder = embedder.unwrap_or(EmbedderChoice::None);
         if let Some(tz) = timezone {
             cfg.timezone = tz;

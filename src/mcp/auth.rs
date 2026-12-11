@@ -1064,6 +1064,7 @@ pub struct Auth {
     email_check_flow_limit: Limiter<String>,
     email_daily: email::DailyCount,
     email_send_failures: std::sync::atomic::AtomicU64,
+    backup_status: crate::backup::SharedStatus,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
@@ -1169,6 +1170,7 @@ impl Auth {
             email_check_flow_limit: Limiter::new(cfg.limits.clamped().email_checks_per_flow),
             email_daily: email::DailyCount::default(),
             email_send_failures: std::sync::atomic::AtomicU64::new(0),
+            backup_status: Default::default(),
             logouts: tokio::sync::broadcast::channel(1024).0,
             session_recheck: cfg.session_recheck,
             closing: CancellationToken::new(),
@@ -1182,6 +1184,10 @@ impl Auth {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub(crate) fn backup_status(&self) -> crate::backup::SharedStatus {
+        self.backup_status.clone()
     }
 
     pub fn store(&self) -> &Arc<AuthStore> {
@@ -1565,11 +1571,17 @@ async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
 
 /// `GET /healthz`: `{"status": "ok", "version", "commit"}`.
 async fn healthz(State(auth): State<Arc<Auth>>) -> Response {
+    let status = auth
+        .backup_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     axum::Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "commit": COMMIT,
         "email_send_failures": auth.email_send_failures.load(std::sync::atomic::Ordering::Relaxed),
+        "backup": { "last_success": status.last_success, "failures": status.failures, "last_error": status.last_error.as_ref().map(|_| "snapshot failed; see server logs") },
     }))
     .into_response()
 }

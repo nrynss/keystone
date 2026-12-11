@@ -4624,3 +4624,30 @@ async fn auth_config_reports_the_configured_methods() {
     assert_eq!(cfg, json!({"github": true, "email": true}));
     p.server.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_restores_auth_store_and_live_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let auth = p.server.auth().unwrap();
+    auth.store()
+        .upsert_account("gh-42", 42, "test-user", None, 10)
+        .unwrap();
+    let (token, _) = auth.store().create_session("gh-42", 1000, 10, 0).unwrap();
+    let snapshot = keystone::backup::snapshot(
+        p.server.manager(),
+        Some(auth),
+        &dir.path().join("backups"),
+        14,
+    )
+    .unwrap();
+    let restored = dir.path().join("restored");
+    keystone::backup::restore(&snapshot, &restored).unwrap();
+    let restored_auth =
+        keystone::mcp::auth::store::AuthStore::open(restored.join(".auth/auth.rl"), 10).unwrap();
+    assert_eq!(
+        restored_auth.session(&token, 11).unwrap().unwrap().0,
+        "gh-42"
+    );
+    p.server.shutdown().await.unwrap();
+}

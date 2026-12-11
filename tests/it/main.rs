@@ -16,6 +16,7 @@
 
 mod common;
 
+mod backup;
 mod bench;
 mod concept_graph;
 mod dashboard;
