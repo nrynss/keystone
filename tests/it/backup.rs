@@ -1,4 +1,6 @@
 use keystone::{backup, relate::Value, schema::StoreConfig, store::StoreManager};
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -82,6 +84,29 @@ fn retention_prunes_complete_and_cleans_incomplete_staging() {
     assert!(newest.join("manifest.json").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn retention_failure_does_not_retract_a_published_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap();
+    let root = tmp.path().join("backups");
+    let old = root.join("20000101T000000Z");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("manifest.json"), b"{}\n").unwrap();
+    std::fs::write(old.join("old.rl"), b"old plaintext").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+    let latest = backup::snapshot(&manager, None, &root, 1).unwrap();
+    assert!(latest.join("manifest.json").is_file());
+    assert!(
+        old.exists(),
+        "failed pruning should be reported without retracting the newest snapshot"
+    );
+
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn failed_snapshot_removes_plaintext_staging_when_deletion_is_pending() {
     let tmp = tempfile::tempdir().unwrap();
@@ -97,6 +122,23 @@ fn failed_snapshot_removes_plaintext_staging_when_deletion_is_pending() {
             .filter(|entry| entry.file_name() != ".snapshot.lock")
             .count(),
         0
+    );
+}
+
+#[tokio::test]
+async fn backups_reject_directory_auth_store_before_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let auth_dir = tmp.path().join("auth.rl");
+    std::fs::create_dir(&auth_dir).unwrap();
+    let mut cfg = keystone::serve::HttpConfig::new(tmp.path().join("data"));
+    cfg.backup_dir = Some(tmp.path().join("backups"));
+    let mut public = keystone::mcp::auth::PublicConfig::new("backup.test");
+    public.auth_store = Some(auth_dir);
+    cfg.public = Some(public);
+    let error = keystone::serve::start(cfg).await.err().unwrap().to_string();
+    assert!(
+        error.contains("regular file") && error.contains("directory"),
+        "{error}"
     );
 }
 
@@ -195,7 +237,7 @@ fn second_writer_cannot_clean_an_active_snapshot_stage() {
 }
 
 #[test]
-fn deletion_publication_lease_waits_for_complete_snapshot_publish() {
+fn deletion_publication_lease_refuses_during_snapshot_then_succeeds() {
     let tmp = tempfile::tempdir().unwrap();
     let manager =
         Arc::new(StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap());
@@ -231,18 +273,12 @@ fn deletion_publication_lease_waits_for_complete_snapshot_publish() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let deletion_manager = manager.clone();
-    let (deletion_tx, deletion_rx) = mpsc::channel();
-    let deletion = std::thread::spawn(move || {
-        let lease = deletion_manager
-            .snapshot_publication_delete_lease()
-            .unwrap();
-        deletion_tx.send(lease).unwrap();
-    });
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
-        deletion_rx.try_recv().is_err(),
-        "deletion must wait for snapshot publication"
+        matches!(
+            manager.snapshot_publication_delete_lease(),
+            Err(keystone::Error::StoreInUse)
+        ),
+        "deletion must return a retryable busy result while a snapshot owns the publication lease"
     );
     drop(connection);
     let snapshot_path = snapshot_rx
@@ -250,10 +286,53 @@ fn deletion_publication_lease_waits_for_complete_snapshot_publish() {
         .unwrap()
         .unwrap();
     assert!(snapshot_path.join("manifest.json").is_file());
-    let deletion_lease = deletion_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deletion_lease = manager.snapshot_publication_delete_lease().unwrap();
     drop(deletion_lease);
     snapshot.join().unwrap();
-    deletion.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bash_flock_shared_lease_blocks_rust_snapshot_root_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("backups");
+    std::fs::create_dir(&root).unwrap();
+    let lock = root.join(".snapshot.lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    let ready = tmp.path().join("flock-ready");
+    let mut flock = Command::new("flock")
+        .arg("--shared")
+        .arg(&lock)
+        .arg("sh")
+        .arg("-c")
+        .arg("touch \"$LOCK_READY\"; sleep 0.5")
+        .env("LOCK_READY", &ready)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flock helper did not acquire its lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let manager = StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap();
+    let snapshot_root = root.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tx.send(backup::snapshot(&manager, None, &snapshot_root, 14))
+            .unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(flock.wait().unwrap().success());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    worker.join().unwrap();
 }
 
 #[cfg(unix)]

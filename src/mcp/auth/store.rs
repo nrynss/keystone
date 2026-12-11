@@ -70,6 +70,7 @@ auth_queries! {
     AUTH_SCHEMA_EMAIL_CODE_FLOW_UNIQUE => "auth_schema_email_code_flow_unique",
     AUTH_META_INIT => "auth_meta_init",
     AUTH_ACCOUNT_UPSERT => "auth_account_upsert",
+    AUTH_ACCOUNT_EXISTS => "auth_account_exists",
     AUTH_ACCOUNT_DELETE => "auth_account_delete",
     AUTH_ACCOUNT_DELETE_CODES => "auth_account_delete_codes",
     AUTH_ACCOUNT_DELETE_EMAIL_CODES => "auth_account_delete_email_codes",
@@ -506,6 +507,15 @@ impl AuthStore {
                 ]),
             )?;
             Ok(())
+        })
+    }
+
+    /// Whether an authenticated account record remains in the store. Account deletion removes
+    /// credentials and the Account node in one transaction, so `false` confirms revocation.
+    pub(crate) fn account_exists(&self, account: &str) -> Result<bool> {
+        self.read(|conn| {
+            let result = AUTH_ACCOUNT_EXISTS.run(conn, p([("account", s(account))]))?;
+            Ok(first(&result).is_some_and(|row| num(&row, "count") != 0))
         })
     }
 

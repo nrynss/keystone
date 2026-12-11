@@ -33,11 +33,11 @@
   <p>
     One graph file (<span class="num">.rl</span>) per student, holding your topics, questions, your
     answers exactly as you gave them, and the mastery changes they caused. Questions carry their
-    answer keys in the same file, fixed when the question is made: a key is shown to you only
-    after that question has an answer, and the raw file itself is readable by whoever operates the
-    server (and by anyone who can open a shared copy of the file — use the keyless export to share
-    a guide safely). Your record is never shared with another student: a signed-in student can
-    only ever open their own.
+    answer keys in the same file, fixed when the question is made. Keystone returns a key through
+    MCP to you and the connected AI only after that question has an answer. The raw file itself is
+    readable by whoever operates the server (and by anyone who can open a shared copy of the file —
+    use the keyless export to share a guide safely). Your record is never shared with another
+    student: a signed-in student can only ever open their own.
   </p>
 
   <h3>Your sign-in record</h3>
@@ -98,12 +98,17 @@
     after registering — or sooner if the cap on unused clients needs the space.
   </p>
   <p>
-    The server can take daily snapshots and keeps the newest complete snapshot for each of 14 UTC
-    dates locally. Encrypted copies are uploaded to a private Cloudflare R2 bucket in the EU; its
-    lifecycle rule deletes objects 14 days after upload. Upload runs hourly and skips snapshots
-    older than 24 hours, so an uploaded copy can remain up to about 15 days after capture. The
-    hosted restore process must still be verified before this protection can be relied on. Backups
-    include personal data and answer keys.
+    Local backups require the operator's root-owned <span class="num">BACKUP_ENABLED=1</span>
+    configuration. Off-box uploads also require the encrypted upload configuration and the systemd
+    timer to be enabled; deployment installs that timer but does not activate it. When enabled, the
+    server takes daily snapshots and retains the newest complete snapshot for each of
+    14 UTC dates locally. This is a date-count limit rather than a strict age limit, so a missed
+    snapshot can leave an older complete copy on disk. Encrypted copies are uploaded to a private Cloudflare R2 bucket in the EU;
+    the bucket lifecycle deletes objects 14 days after upload. The uploader runs hourly and skips
+    snapshots at least 24 hours old, so an uploaded copy can remain up to about 15 days after
+    capture. These limits come from local date-based pruning, the upload age limit, and the bucket's
+    upload-based lifecycle. The hosted restore process has not yet been verified, so backups should
+    not be relied on as a complete recovery guarantee. Backups include personal data and answer keys.
   </p>
 </section>
 
@@ -113,11 +118,10 @@
     On the hosted server, choose “Delete my account” at the bottom of your dashboard and confirm
     your identity as shown. This removes your study file and account, sessions, grants, tokens and
     pending email codes from the live data, and signs you out. A later sign-in starts a fresh record.
-    Some internal usage-budget and lease records may remain after deletion. Older backups may retain
-    deleted data until they expire; restoring one may bring that data back.
-    Local snapshots retain up to 14 UTC dates. Uploaded off-box copies are scheduled for deletion
-    14 days after upload; the operator cannot verify deletion before an object is uploaded. Restoring
-    an older copy can bring deleted data back.
+    Some internal usage-budget and lease records may remain after deletion. A retained backup may
+    still contain deleted data; restoring it can bring that data back. When backups are enabled,
+    local snapshots retain the newest complete copy for up to 14 UTC dates, while uploaded copies
+    are scheduled for deletion 14 days after upload.
     On a server you run yourself, stop Keystone and delete the files in its data directory.
   </p>
   <p>

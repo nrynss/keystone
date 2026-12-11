@@ -344,6 +344,10 @@ snapshots have no manifest and are removed at the next snapshot start; failed ru
 their private plaintext staging directory. Public `/healthz` reports the
 last successful snapshot time and a failure counter; details are in server logs. These
 snapshots are per-file consistent, not a single simultaneous transaction across stores.
+On shutdown, the server requests snapshot cancellation before draining requests. Connection-gate
+waits and file copies stop cooperatively; a Relate checkpoint or filesystem sync already underway
+cannot be interrupted. Keystone joins that capture before closing stores, so an unusually slow
+checkpoint or sync can delay shutdown.
 
 Restore into a new, non-existing directory with `scripts/restore.sh SNAPSHOT DIR`, with
 `KEYSTONE_BIN` set to the binary if it is not on PATH. To restore an encrypted archive,
@@ -351,8 +355,11 @@ set `AGE_IDENTITY` to the private identity file on the recovery machine and give
 `.tar.age` file as SNAPSHOT. The restore verifies the manifest before writing the new data
 directory atomically after validation. Restore refuses an existing target. Treat both scratch
 data and temporary decrypted archives as sensitive. The off-box restore path has not yet been
-verified on the hosted server. When backups are enabled in public mode, the auth store must be
-the default `--data/.auth/auth.rl` path so it is included in the snapshot.
+verified on the hosted server. When backups are enabled in public mode, the default
+`--data/.auth/auth.rl` auth store is included as `.auth/auth.rl` in the snapshot. A custom auth
+store is supported when it is a regular single-file path ending in `.rl`; backup restore places
+that file at the default `.auth/auth.rl` location. Directory-based auth stores are refused when
+backups are enabled.
 
 ### Staged off-box uploader
 
@@ -387,7 +394,10 @@ on the recovery machine with a compatible `age-keygen` (with age 1.4, use
 `age-keygen -pq=false`). Keep the age private identity off the server. The service runs as uid/gid 65532, which must
 be able to read both configuration files and snapshots. It uploads only timestamp-named
 snapshot directories containing `manifest.json`; it does not overwrite existing R2 objects,
-so retries do not extend their lifecycle. The timer runs hourly and uploads only snapshots younger
+so retries do not extend their lifecycle. It uses R2's conditional `If-None-Match: *` create; a
+concurrent uploader that loses the race treats HTTP 412 as already uploaded. A shared `.snapshot.lock`
+lease protects the local tar read from retention pruning, then releases before network upload. The
+timer runs hourly and uploads only snapshots younger
 than 24 hours, preventing a long outage from backfilling older personal data. R2 expiry runs from
 upload, so an uploaded object expires after 14 days and may remain about 15 days after capture. It
 streams the archive into age and uploads the

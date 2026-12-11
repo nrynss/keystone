@@ -18,14 +18,18 @@ cat > "$tmp/bin/curl" <<'MOCK'
 set -euo pipefail
 if [[ " $* " == *' --head '* ]]; then printf '%s' "$HEAD_STATUS"; exit; fi
 printf '%s\n' "$*" >> "$CALLS"
+if flock --nonblock --exclusive "$BACKUP_DIR/.snapshot.lock" -c true; then touch "$UPLOAD_LOCK_FREE"; fi
+[[ " $* " == *' If-None-Match: * '* ]] || { echo 'conditional create header missing' >&2; exit 1; }
+if [[ ${PUT_STATUS:-200} == 412 ]]; then printf '412'; exit 22; fi
 while (($#)); do
-  if [[ $1 == --upload-file ]]; then cp "$2" "$UPLOAD"; break; fi
+  if [[ $1 == --upload-file ]]; then cp "$2" "$UPLOAD"; printf '200'; break; fi
   shift
 done
 MOCK
 cat > "$tmp/bin/age" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+if flock --nonblock --exclusive "$BACKUP_DIR/.snapshot.lock" -c true; then touch "$AGE_LOCK_FREE"; fi
 while (($#)); do
   if [[ $1 == -o ]]; then cat > "$2"; exit; fi
   shift
@@ -36,7 +40,8 @@ chmod +x "$tmp/bin/"*
 export BACKUP_ENABLED=1
 export PATH="$tmp/bin:$PATH" BACKUP_DIR="$tmp/backups" R2_ACCESS_KEY_ID=access R2_SECRET_ACCESS_KEY=secret
 export R2_ENDPOINT=https://abc.eu.r2.cloudflarestorage.com R2_BUCKET=keystone-backups AGE_RECIPIENT=age1test
-export CALLS="$tmp/calls" UPLOAD="$tmp/upload" HEAD_STATUS=404
+export CALLS="$tmp/calls" UPLOAD="$tmp/upload" HEAD_STATUS=404 PUT_STATUS=200
+export AGE_LOCK_FREE="$tmp/age-lock-free" UPLOAD_LOCK_FREE="$tmp/upload-lock-free"
 export BACKUP_ENABLED=0
 if "$repo/deploy/backup-upload.sh"; then echo 'disabled upload was accepted' >&2; exit 1; fi
 export BACKUP_ENABLED=1
@@ -44,9 +49,15 @@ export BACKUP_ENABLED=1
 [[ $(wc -l < "$CALLS") == 2 ]]
 tar -tf "$UPLOAD" | grep -q "$name/student.rl"
 ! grep -q "$stale" "$CALLS"
+[[ ! -e $AGE_LOCK_FREE ]]
+[[ -e $UPLOAD_LOCK_FREE ]]
+export PUT_STATUS=412
+"$repo/deploy/backup-upload.sh"
+[[ $(wc -l < "$CALLS") == 4 ]]
+export PUT_STATUS=200
 export HEAD_STATUS=200
 "$repo/deploy/backup-upload.sh"
-[[ $(wc -l < "$CALLS") == 2 ]]
+[[ $(wc -l < "$CALLS") == 4 ]]
 export HEAD_STATUS=403
 if "$repo/deploy/backup-upload.sh"; then echo 'expected HEAD failure' >&2; exit 1; fi
 export R2_ENDPOINT=https://abc.r2.cloudflarestorage.com

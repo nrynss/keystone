@@ -9,8 +9,10 @@
 //! refused (`shutting_down`) and running ones finish their store work ([`Tools::drain`]), their
 //! responses are written ([`McpHttp::wait_responses`]), the MCP sessions end, the dashboard ends
 //! its SSE streams, the HTTP server stops, the background embedding sync stops, and
-//! [`StoreManager::shutdown`] checkpoints every open store and releases its lock. Each stage
-//! waits at most 10 s.
+//! [`StoreManager::shutdown`] checkpoints every open store and releases its lock. Snapshot work
+//! is cancelled before request draining; copy and connection-gate waits cooperate. A Relate
+//! checkpoint or filesystem sync already in progress cannot be interrupted, so shutdown joins
+//! that worker before closing stores rather than detaching a blocking capture.
 //!
 //! **Public mode** ([`HttpConfig::public`], `--public-host`): any listen address, the public
 //! host only, OAuth sign-in ([`crate::mcp::auth`]), MCP at `/mcp` with the student from the
@@ -104,16 +106,18 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     if cfg.backup_dir.is_some() && (cfg.backup_every.is_zero() || cfg.backup_keep == 0) {
         return Err("backup interval and retention must be positive".into());
     }
-    if cfg.backup_dir.is_some()
-        && cfg
-            .public
-            .as_ref()
-            .and_then(|p| p.auth_store.as_ref())
-            .is_some_and(|p| p != &cfg.data.join(".auth").join("auth.rl"))
-    {
-        return Err(
-            "backups support only the default auth store under --data/.auth/auth.rl".into(),
-        );
+    if cfg.backup_dir.is_some() {
+        if let Some(path) = cfg.public.as_ref().and_then(|p| p.auth_store.as_ref()) {
+            if path.extension().is_none_or(|ext| ext != "rl") {
+                return Err("backups require a single-file .rl auth store; directory auth stores cannot be backed up".into());
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => {}
+                Ok(_) => return Err("backups require the configured .rl auth store to be a regular file, not a directory or symlink".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("cannot inspect configured auth store {}: {error}", path.display()).into()),
+            }
+        }
     }
     if cfg.http.max_sessions == 0 {
         return Err("--max-sessions must be at least 1".into());

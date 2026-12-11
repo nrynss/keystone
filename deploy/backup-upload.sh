@@ -8,6 +8,12 @@ BACKUP_DIR=${BACKUP_DIR:-/srv/keystone/backups}
 [[ $R2_ENDPOINT =~ ^https://[a-z0-9]+\.eu\.r2\.cloudflarestorage\.com$ ]] || { echo 'invalid EU R2 endpoint' >&2; exit 1; }
 [[ $R2_BUCKET =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]$ ]] || { echo 'invalid bucket' >&2; exit 1; }
 [[ $R2_ACCESS_KEY_ID =~ ^[A-Za-z0-9]+$ && $R2_SECRET_ACCESS_KEY =~ ^[A-Za-z0-9]+$ ]] || { echo 'invalid credentials' >&2; exit 1; }
+[[ -d $BACKUP_DIR ]] || { echo "backup directory does not exist: $BACKUP_DIR" >&2; exit 1; }
+# This is the same stable advisory lock Rust holds exclusively for staging cleanup, snapshot
+# publication and pruning. Keep a shared lease only while tar reads local files, then upload the
+# private encrypted spool without blocking retention.
+[[ ! -L $BACKUP_DIR/.snapshot.lock ]] || { echo 'snapshot lock must not be a symlink' >&2; exit 1; }
+exec {snapshot_lock_fd}>>"$BACKUP_DIR/.snapshot.lock"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Keep the secret out of curl's argument list; the directory and config are private.
@@ -30,9 +36,30 @@ for snapshot in "$BACKUP_DIR"/*; do
   status=$(curl --connect-timeout 10 --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' --head --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" "$url")
   if [[ $status == 200 ]]; then continue; fi
   [[ $status == 404 ]] || { echo "R2 HEAD failed: HTTP $status" >&2; exit 1; }
+  flock --shared "$snapshot_lock_fd"
+  if [[ ! -d $snapshot || -L $snapshot || ! -f $snapshot/manifest.json || -L $snapshot/manifest.json ]]; then
+    flock --unlock "$snapshot_lock_fd"
+    continue
+  fi
+  found=1
   tar -C "$BACKUP_DIR" -cf - -- "$name" | age -r "$AGE_RECIPIENT" -o "$work/snapshot.tar.age"
-  curl --connect-timeout 10 --max-time 120 --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" --upload-file "$work/snapshot.tar.age" "$url" > /dev/null
+  flock --unlock "$snapshot_lock_fd"
+  if response=$(curl --connect-timeout 10 --max-time 120 --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' --config "$work/curl.conf" --header 'If-None-Match: *' --upload-file "$work/snapshot.tar.age" --output /dev/null --write-out '%{http_code}' "$url"); then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+  if [[ $response == 412 && $curl_status == 22 ]]; then
+    echo "already uploaded by another writer: $name"
+  elif [[ $curl_status != 0 ]]; then
+    echo "R2 upload failed: curl exit $curl_status (HTTP ${response:-unknown})" >&2
+    exit 1
+  elif [[ $response =~ ^2[0-9][0-9]$ ]]; then
+    echo "uploaded $name"
+  else
+    echo "R2 upload failed: HTTP ${response:-unknown}" >&2
+    exit 1
+  fi
   rm -f "$work/snapshot.tar.age"
-  echo "uploaded $name"
 done
 [[ $found == 1 ]] || { echo 'no complete snapshots found' >&2; exit 1; }

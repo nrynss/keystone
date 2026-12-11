@@ -309,7 +309,17 @@ fn snapshot_into(
         // marker without the lease, but cannot unlink or clear it until this copy is finished.
         let _lifecycle = manager.lifecycle_read_lease(&student)?;
         if manager.deletion_pending(&student)? {
-            return Err("student deletion pending during snapshot".into());
+            // A previous deletion may have revoked credentials and then failed while cleaning
+            // the .rl file. Once the global publication lease is held, its state cannot be
+            // changing underneath this check. Include the account's pending-deletion data only
+            // when auth still has state for it; if auth is absent, fail closed.
+            let Some(auth) = auth else {
+                return Err("pending deletion cannot be verified without the auth store".into());
+            };
+            if auth.store().account_exists(&student)? {
+                return Err("pending deletion still has live authentication state".into());
+            }
+            continue;
         }
         let Some(store) = manager.existing_store(&student)? else {
             return Err("student disappeared during snapshot".into());
@@ -347,7 +357,11 @@ fn snapshot_into(
     fs::rename(dir.join("manifest.json.tmp"), dir.join("manifest.json"))?;
     sync_dir(dir)?;
     sync_dir(root)?;
-    prune(root, keep)?;
+    // A completed manifest is durable and must never be retracted because best-effort old
+    // snapshot removal failed. Surface the retention problem separately from capture success.
+    if let Err(error) = prune(root, keep) {
+        tracing::warn!(error = %error, root = %root.display(), "snapshot published; retention pruning failed");
+    }
     Ok(dir.to_path_buf())
 }
 fn prune(root: &Path, keep: usize) -> Result<()> {

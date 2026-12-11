@@ -4628,7 +4628,13 @@ async fn auth_config_reports_the_configured_methods() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_restores_auth_store_and_live_session() {
     let dir = tempfile::tempdir().unwrap();
-    let p = start(dir.path()).await;
+    let custom_auth = dir.path().join(".private-auth").join("shared-auth.rl");
+    let backup_dir = dir.path().join("backups");
+    let p = start_with(dir.path(), HOST, move |cfg, _| {
+        cfg.backup_dir = Some(backup_dir);
+        cfg.public.as_mut().unwrap().auth_store = Some(custom_auth);
+    })
+    .await;
     let auth = p.server.auth().unwrap();
     auth.store()
         .upsert_account("gh-42", 42, "test-user", None, 10)
@@ -4637,10 +4643,20 @@ async fn backup_restores_auth_store_and_live_session() {
     let snapshot = keystone::backup::snapshot(
         p.server.manager(),
         Some(auth),
-        &dir.path().join("backups"),
+        &dir.path().join("manual-backups"),
         14,
     )
     .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(snapshot.join("manifest.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == ".auth/auth.rl")
+    );
     let restored = dir.path().join("restored");
     keystone::backup::restore(&snapshot, &restored).unwrap();
     let restored_auth =
@@ -4649,6 +4665,53 @@ async fn backup_restores_auth_store_and_live_session() {
         restored_auth.session(&token, 11).unwrap().unwrap().0,
         "gh-42"
     );
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_skips_pending_store_only_after_auth_revocation_is_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let auth = p.server.auth().unwrap();
+    auth.store()
+        .upsert_account("gh-42", 42, "test-user", None, 10)
+        .unwrap();
+    let (token, _) = auth.store().create_session("gh-42", 1000, 10, 0).unwrap();
+    p.server.manager().store("ann").unwrap();
+    p.server.manager().store("gh-42").unwrap();
+
+    // A durable marker by itself is not proof that credentials were revoked. Keep failing
+    // closed until account deletion's auth transaction has completed.
+    let deletion_lease = p.server.manager().begin_deletion("gh-42").unwrap();
+    drop(deletion_lease);
+    let root = dir.path().join("backups");
+    assert!(keystone::backup::snapshot(p.server.manager(), Some(auth), &root, 14).is_err());
+
+    auth.store().delete_account("gh-42").unwrap();
+    auth.store().checkpoint().unwrap();
+    let snapshot = keystone::backup::snapshot(p.server.manager(), Some(auth), &root, 14).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(snapshot.join("manifest.json")).unwrap())
+            .unwrap();
+    let paths: Vec<_> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"ann.rl"));
+    assert!(!paths.contains(&"gh-42.rl"));
+    assert!(paths.contains(&".auth/auth.rl"));
+
+    let restored = dir.path().join("restored");
+    keystone::backup::restore(&snapshot, &restored).unwrap();
+    let restored_manager =
+        keystone::store::StoreManager::new(&restored, 1, keystone::schema::StoreConfig::default())
+            .unwrap();
+    assert_eq!(restored_manager.students().unwrap(), vec!["ann"]);
+    let restored_auth =
+        keystone::mcp::auth::store::AuthStore::open(restored.join(".auth/auth.rl"), 10).unwrap();
+    assert!(restored_auth.session(&token, 11).unwrap().is_none());
     p.server.shutdown().await.unwrap();
 }
 
