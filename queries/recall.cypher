@@ -54,7 +54,7 @@ CALL {
   SEARCH v IN (VECTOR INDEX concept_embedding FOR vector($embedding, $dim, FLOAT32) LIMIT $candidates)
     SCORE AS vs
   WITH v, 2.0 * vs - 1.0 AS cos
-  WHERE cos > $floor_cos
+  WHERE cos > $floor_cos AND v.retired_at IS NULL
   WITH v, cos ORDER BY cos DESC, v.id
   RETURN collect({id: v.id, name: v.name, cos: cos}) AS vec
 }
@@ -64,6 +64,7 @@ CALL {
   WITH t WHERE t <> ''
   MATCH (k:Concept)
   SEARCH k IN (FULLTEXT INDEX concept_text FOR t LIMIT $candidates) SCORE AS ks
+  WHERE k.retired_at IS NULL
   WITH k, ks ORDER BY ks DESC, k.id
   RETURN collect({id: k.id, name: k.name, bm25: ks,
                   text: toLower(k.name + ' ' + coalesce(k.description, ''))}) AS kw
@@ -99,7 +100,7 @@ CALL (f0, visited0) {
   UNWIND f0 AS f
   WITH f WHERE $depth >= 1
   MATCH (a:Concept {id: f.id})-[:REQUIRES]->(b:Concept)
-  WHERE NOT b.id IN visited0
+  WHERE NOT b.id IN visited0 AND b.retired_at IS NULL
   WITH b, f ORDER BY b.id, f.rank, f.id
   WITH b, collect(f) AS fs
   RETURN collect({id: b.id, name: b.name, rank: fs[0].rank, via: fs[0].id, via_name: fs[0].name,
@@ -112,7 +113,7 @@ CALL (f1, visited1) {
   UNWIND f1 AS f
   WITH f WHERE $depth >= 2
   MATCH (a:Concept {id: f.id})-[:REQUIRES]->(b:Concept)
-  WHERE NOT b.id IN visited1
+  WHERE NOT b.id IN visited1 AND b.retired_at IS NULL
   WITH b, f ORDER BY b.id, f.rank, f.id
   WITH b, collect(f) AS fs
   RETURN collect({id: b.id, name: b.name, rank: fs[0].rank, via: fs[0].id, via_name: fs[0].name,
@@ -125,7 +126,7 @@ CALL (f2, visited2) {
   UNWIND f2 AS f
   WITH f WHERE $depth >= 3
   MATCH (a:Concept {id: f.id})-[:REQUIRES]->(b:Concept)
-  WHERE NOT b.id IN visited2
+  WHERE NOT b.id IN visited2 AND b.retired_at IS NULL
   WITH b, f ORDER BY b.id, f.rank, f.id
   WITH b, collect(f) AS fs
   RETURN collect({id: b.id, name: b.name, rank: fs[0].rank, via: fs[0].id, via_name: fs[0].name,
@@ -138,7 +139,7 @@ CALL (f3, visited3) {
   UNWIND f3 AS f
   WITH f WHERE $depth >= 4
   MATCH (a:Concept {id: f.id})-[:REQUIRES]->(b:Concept)
-  WHERE NOT b.id IN visited3
+  WHERE NOT b.id IN visited3 AND b.retired_at IS NULL
   WITH b, f ORDER BY b.id, f.rank, f.id
   WITH b, collect(f) AS fs
   RETURN collect({id: b.id, name: b.name, rank: fs[0].rank, via: fs[0].id, via_name: fs[0].name,
@@ -148,6 +149,7 @@ CALL (f3, visited3) {
 // The largest dependents count in the store (one property read per concept).
 CALL {
   MATCH (x:Concept)
+  WHERE x.retired_at IS NULL
   RETURN max(x.dependents) AS max_dependents
 }
 WITH max_dependents,
@@ -162,6 +164,7 @@ WITH max_dependents,
          via: w.via, via_name: w.via_name}] AS candidates
 UNWIND candidates AS r
 MATCH (c:Concept {id: r.id})
+WHERE c.retired_at IS NULL
 WITH r, c,
      CASE c.status
        WHEN 'slipped' THEN 1.0

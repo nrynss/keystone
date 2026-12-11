@@ -3,8 +3,9 @@
 // Keystone practice (never-practiced after practiced), and id ascending.
 // Parameter-free read query; safe to paste directly into the relate CLI.
 MATCH (c:Concept)
-WHERE c.status <> 'mastered'
+WHERE c.status <> 'mastered' AND c.retired_at IS NULL
 OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)
+  WHERE p.retired_at IS NULL
 WITH c, collect(p) AS prereqs
 WHERE all(p IN prereqs WHERE p.status = 'mastered')
 OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)

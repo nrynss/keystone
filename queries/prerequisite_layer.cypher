@@ -8,5 +8,6 @@
 // store and filtered, so a layer cost O(edges) instead of O(frontier).
 UNWIND $frontier AS fid
 MATCH (c:Concept {id: fid})-[:REQUIRES]->(p:Concept)
+WHERE c.retired_at IS NULL AND p.retired_at IS NULL
 RETURN p.id AS id, p.name AS name, p.status AS status, c.id AS via
 ORDER BY id, via

@@ -3,8 +3,10 @@
 // inflate evidence_count. Never touches AnswerKey.
 MATCH (c:Concept {id: $id})
 OPTIONAL MATCH (c)-[:REQUIRES]->(pre:Concept)
+  WHERE c.retired_at IS NULL AND pre.retired_at IS NULL
 WITH c, collect(DISTINCT pre.id) AS prerequisites
 OPTIONAL MATCH (c)<-[:REQUIRES]-(dep:Concept)
+  WHERE c.retired_at IS NULL AND dep.retired_at IS NULL
 WITH c, prerequisites, collect(DISTINCT dep.id) AS required_by
 OPTIONAL MATCH (a:Answer)-[:ANSWERS]->(:Question)-[:TESTS]->(c)
   WHERE a.grader = 'keystone'
@@ -17,6 +19,7 @@ RETURN c.id AS id,
        c.last_correct_at AS last_correct_at,
        c.mastered_at AS mastered_at,
        c.slipped_at AS slipped_at,
+       c.retired_at AS retired_at,
        max(a.answered_at) AS last_practiced_at,
        count(DISTINCT a) AS evidence_count,
        prerequisites,

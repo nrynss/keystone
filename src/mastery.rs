@@ -637,6 +637,12 @@ fn evaluate_after_answer_in_tx(
     change_id: &str,
 ) -> Result<Evaluation> {
     let concept = read_concept(conn, concept_id)?;
+    if concept.retired_at.is_some() {
+        // A retired concept earns no mastery and moves no rung; answers to it are refused in
+        // `grade::submit_answer` before evaluation. (Read-only `evaluate_concept`, used by
+        // `why`, still reports its historical gates.)
+        return Err(Error::ConceptRetired(concept_id.to_string()));
+    }
     let evidence = read_evidence(conn, concept_id)?;
     let Some(trigger) = evidence.iter().find(|e| e.id == answer_id) else {
         let history = read_history(conn, concept_id)?;
@@ -829,6 +835,7 @@ struct ConceptState {
     last_correct_at: Option<Timestamp>,
     mastered_at: Option<Timestamp>,
     slipped_at: Option<Timestamp>,
+    retired_at: Option<Timestamp>,
 }
 
 struct StoredEvidence {
@@ -1037,6 +1044,7 @@ fn read_concept(conn: &mut Connection, concept_id: &str) -> Result<ConceptState>
         last_correct_at: opt_ts_at(&r, 0, "last_correct_at")?,
         mastered_at: opt_ts_at(&r, 0, "mastered_at")?,
         slipped_at: opt_ts_at(&r, 0, "slipped_at")?,
+        retired_at: opt_ts_at(&r, 0, "retired_at")?,
     })
 }
 

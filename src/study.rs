@@ -103,6 +103,11 @@ pub struct WhyReport {
     pub last_correct_at: Option<String>,
     pub mastered_at: Option<String>,
     pub slipped_at: Option<String>,
+    /// Whether the concept is retired (`retired_at` set). A retired concept holds back nothing
+    /// and is held back by nothing: its prerequisites, blocking lists and chains are empty,
+    /// whatever its stored status and historical gates say.
+    pub retired: bool,
+    pub retired_at: Option<String>,
     pub due_at: Option<String>,
     pub last_practiced_at: Option<String>,
     pub evidence_count: i64,
@@ -250,6 +255,7 @@ pub fn why(conn: &mut Connection, concept_id: &str, now: &str) -> Result<WhyRepo
     let last_correct_at = opt_ts_at(&r, 0, "last_correct_at")?.map(|ts| ts.to_string());
     let mastered_at = opt_ts_at(&r, 0, "mastered_at")?.map(|ts| ts.to_string());
     let slipped_at = opt_ts_at(&r, 0, "slipped_at")?.map(|ts| ts.to_string());
+    let retired_at = opt_ts_at(&r, 0, "retired_at")?.map(|ts| ts.to_string());
     let last_practiced_at = opt_ts_at(&r, 0, "last_practiced_at")?.map(|ts| ts.to_string());
     let evidence_count = int_at(&r, 0, "evidence_count")?;
     let mut direct_prerequisites = str_list_at(&r, 0, "prerequisites")?;
@@ -324,6 +330,8 @@ pub fn why(conn: &mut Connection, concept_id: &str, now: &str) -> Result<WhyRepo
         last_correct_at,
         mastered_at,
         slipped_at,
+        retired: retired_at.is_some(),
+        retired_at,
         due_at: report.due_at,
         last_practiced_at,
         evidence_count,

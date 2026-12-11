@@ -36,6 +36,8 @@ expires or is deleted. An account taken off the allowlist (a restart) cannot ope
 All `GET` / `HEAD`, JSON, built from the named read queries (other methods receive JSON
 `405 method_not_allowed` with an `Allow` header on both `/api/*` and page routes). Never any
 `AnswerKey` data (`read_question_key` and `reveal_key` are not reachable from the dashboard).
+Retired concepts are excluded from every panel above (the named queries filter them, #53); a
+retired concept's detail route still answers by id, with its history.
 
 | route | body |
 |---|---|

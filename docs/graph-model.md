@@ -14,7 +14,7 @@ unchanged in the `relate` CLI (pass the `$parameters` they name).
 |---|---|---|
 | `Meta` | `key` (`'keystone'`), `schema_version`, `embedding_model`, `embedding_dim`, `embedding_metric`, `embedding_normalized`, `timezone`, `seq`, `created_at` | One per store. The embedding contract (model, dimension, metric `'cosine'`, normalised `true`) and the student's IANA `timezone` (default `'UTC'`) are written when the store is created and never changed; `Meta::check_embedding` refuses a different contract. `seq` is the counter behind `Answer.seq` and `MasteryChange.seq` |
 | `GraphClock` | `key` (`'keystone'`), `version` | One per store, created by `schema::apply`. Every concept-graph change increments `version` first, in its own transaction, so two overlapping changes always write the same node and Relate makes the second one conflict (see Concept-graph writes). Separate from Meta because every answer bumps `Meta.seq`, and answers must not conflict with graph changes |
-| `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3). `embedding` (a `VECTOR<FLOAT32>(dim)`) and `embedding_text` (the text it was made from) are written by `embed` (see Embeddings and search); null until then |
+| `Concept` | `id`, `name`, `description`, `status`, `dependents`, `review_interval_days`, `last_correct_at`, `mastered_at`, `slipped_at`, `created_at`, `retired_at` | `status` is one of `not_started`, `seen`, `practising`, `mastered`, `slipped`, `due`; new concepts start `not_started` with `dependents` 0 and `review_interval_days` 3. `dependents` is the number of distinct concepts that transitively require this one, kept up to date by `graph` (see Dependents). The three timestamps are null until the ladder sets them (T2.2, T2.3). `embedding` (a `VECTOR<FLOAT32>(dim)`) and `embedding_text` (the text it was made from) are written by `embed` (see Embeddings and search); null until then. `retired_at` is a datetime while the concept is retired and null (or absent on stores written before retiring existed) otherwise; a retired concept's node, questions, answers and history are kept, and read queries exclude it (see Retiring concepts) |
 | `Question` | `id`, `kind`, `prompt`, `choice_ids`, `choices`, `created_at` | `kind` is `mcq`, `numeric`, `short_exact` (graded by Keystone) or `free_text` (model-graded). `choice_ids` and `choices` are an mcq's option ids and texts, in order (absent for other kinds). It holds no key |
 | `AnswerKey` | `kind`, then per kind `choice` (mcq), `value`, `tolerance` (numeric), `accepted`, `normalized`, `case_sensitive` (short_exact) or `rubric` (free_text); `created_at` | The answer key of one question, fixed at creation and never changed. Reached only through `HAS_KEY` (see Questions and grading) |
 | `Answer` | `id`, `verbatim`, `correct`, `grader`, `question_kind`, `answered_at`, `day`, `seq`, `graded_at` | `verbatim` is the student's answer as given. `grader` is set by the query from the question's kind, never passed in: `keystone` (mcq, numeric, short_exact; `correct` is always a boolean) or `model` (free_text; `correct` null until the model grades it, then a boolean, with `graded_at`). `question_kind` is copied from the question. `answered_at` is event time (UTC); `day` is the student's local date, computed by the query (see Time) |
@@ -163,6 +163,23 @@ timestamps tie. History queries (`list_answers`, `concept_history`) order by `se
   how many concepts it updated and `graph` refuses (and rolls back) unless that is all of them;
   all writes that take a time refuse null.
 - Answer keys never leave through a read: see `AnswerKey` above.
+- **Retired concepts and the effective graph.** A concept with `retired_at` set, and every
+  `REQUIRES` edge touching it, does not count. Read queries filter `retired_at IS NULL` on the
+  concept (and on prerequisite/dependent endpoints where edges are followed): `list_concepts`,
+  `list_requires`, `list_questions`, `list_answers`, `mastery_timeline`, `next_to_study`,
+  `next_to_study_projected`, `due_for_review`, `load_bearing`, `at_risk`, `prerequisite_layer`,
+  `dependent_layer`, `why`, `read_concept` (its prerequisite/dependent lists), `recall` (hits,
+  walk layers and the max-dependents normaliser), `vector_search_nearest`, `vector_search_keyword`
+  and `duplicate_vector_state`. So the dashboard panels and graph view, which are built from the
+  list queries and the study functions, never list a retired concept. Held back deliberately, for
+  audit and history, not filtered: `read_concept` and `why` for the concept itself (a retired
+  concept can still be inspected by id), `concept_history`, `questions_evidence` (the ladder's
+  evidence for one concept, so `why` on a retired concept still reports its historical gates) and
+  `get_question` (a retired topic's question stays readable by id and says so). Mutation queries
+  refuse a retired endpoint: `create_requires`, `link_related`, `link_concept_material` and the
+  four `questions_create_*`, and `submit_answer`/`record_answer` refuse a question testing a
+  retired concept. `delete_requires` is unguarded on purpose (unlinking a stored edge of a retired
+  concept is cleanup), and `list_requires_all` shows every stored edge for `merge_concepts`.
 
 ## Questions and grading
 
@@ -376,18 +393,27 @@ would persist half a batch. So the call rolls the transaction back and returns
 | `add_concepts(conn, materials, concepts, now)` | Creates the materials, the concepts, their `FROM_MATERIAL` links and their `REQUIRES` edges (prerequisites may be in the same call or already stored), then recomputes. Idempotent: existing concepts, materials and edges are kept. The returned `Added` lists `new_concepts` and `existing_concepts`, `new_edges` and `existing_edges`, and `materials` (each `AddedMaterial { id, title, created }`, with the **stored** title) (from `created` flags returned by `create_concept`, `create_requires` and `create_material`), so the caller can tell what changed. Stored edges a later extraction no longer names are not removed |
 | `add_requires(conn, from, to)` | One edge, then recompute |
 | `remove_requires(conn, from, to)` | Deletes one edge, then recomputes; `false` (nothing changes) when both concepts exist but the edge does not, `Error::UnknownConcept` when either concept does not exist |
+| `unlink_concepts(conn, source, target)` | The tool-facing form of `remove_requires`: removes the edge saying `source` requires `target`, refusing unknown ids and a self-pair (like `link_concepts`); `RELATED_TO` edges are not touched |
+| `retire_concept(conn, id, now)` / `retire_impact(conn, id)` | Soft-retires a concept (sets `retired_at`) through the same transaction; `retire_impact` is the read-only dry run with the same dependents/questions/answers and no clock bump. Already retired is an idempotent no-op keeping the first `retired_at` (see Retiring concepts) |
+| `restore_concept(conn, id)` | Clears `retired_at` through the same transaction; a concept that is not retired is an idempotent no-op |
 | `change(conn, f)` | Any other concept-graph change `f`, then recompute, atomically; `f` may run once per attempt |
 | `recompute_dependents(conn)` | The recompute on its own, inside the caller's transaction |
 
 A refused edge is a typed error, worked out after `create_requires` returns no row:
-`Error::UnknownConcept(id)`, `Error::SelfRequires(id)` or `Error::Cycle { from, to }`; an unknown
-material is `Error::UnknownMaterial(id)`. `update_concept` changes only name and description, so it
-never needs a recompute.
+`Error::UnknownConcept(id)`, `Error::SelfRequires(id)`, `Error::ConceptRetired(id)` when either
+endpoint is retired, or `Error::Cycle { from, to }`; an unknown material is
+`Error::UnknownMaterial(id)`. The cycle check runs over stored edges including retired ones, so
+restoring a concept can never recreate a cycle. `update_concept` changes only name and description,
+so it never needs a recompute (and may rename a retired concept, e.g. while preparing a restore).
 
 ## Dependents
 
 `Concept.dependents` is the number of distinct concepts that transitively require a concept: the
-"holds up 6 concepts" of a load-bearing warning, and the node size on the dashboard.
+"holds up 6 concepts" of a load-bearing warning, and the node size on the dashboard. It counts the
+effective graph only (see Retiring concepts): a retired concept is not counted as a dependent, and
+reachability does not pass through one, so retiring a middle concept lowers its prerequisites'
+counts. A retired concept's own stored count is left as it was when it was retired; no read shows
+it.
 
 **How it is computed.** `recompute_dependents` reads every concept's id and stored count
 (`list_dependents`) and every edge (`list_requires`), counts in Rust, and writes back only the
@@ -402,7 +428,9 @@ pair of concepts), and returns a row `id, stored, actual` for each concept whose
 wrong: **no rows means every stored count is right**. Judges can run it on any `.rl` in the
 `relate` CLI; it takes no parameters. It is O(concepts²) searches, so it is a check, not a hot
 path. The tests run it after every scenario, including the diamond and the concurrency tests,
-and check that it reports a count corrupted on purpose.
+and check that it reports a count corrupted on purpose. It excludes retired concepts as endpoints
+but counts reachability over stored edges, so after a middle concept is retired it can disagree
+with the effective-graph counts until a restore; the recompute is authoritative there.
 
 **Whole store, every change.** Only the changed edge's target and its prerequisites can change
 count, so recomputing just those looks cheaper, but counting them still needs every concept above
@@ -448,6 +476,49 @@ the frontier; the seek remains faster for the small frontiers typical of a guide
 The same run measured whole-store recomputation per change at 2.4–2.9 ms for random 200,
 18.4–19.4 ms for 2,000, and 107–117 ms for 10,000 concepts. Recomputing and writing every
 count at 10,000 concepts took 554 ms for the random graph and 546 ms for the chain.
+
+## Retiring concepts
+
+Retiring is the soft delete for a concept added by mistake (`graph::retire_concept`, the
+`remove_concept` tool; `restore_concept` reverses it). It sets `Concept.retired_at` in the usual
+graph transaction (graph clock, dependents recompute, conflict retry), so all of a retired
+concept's `REQUIRES` edges stop counting at once: dependents are no longer held back by it
+(frontier readiness, `study::why` blocking, recall's walk and scores, at-risk and load-bearing
+chains), progress and list reads drop it, and the stored `dependents` counts are recomputed over
+the effective graph (live concepts and the edges between them). The node, its questions, its
+answers and its `MasteryChange` history are kept and nothing dangles; the concept id stays
+reserved. Retiring an already-retired concept is an idempotent no-op (the first `retired_at` is
+kept), as is restoring a concept that is not retired; an unknown id is `Error::UnknownConcept` in
+both. `retire_impact` (the tool's `dry_run`) reports the transitive dependents (ids), question and
+answer counts and a load-bearing-style warning when dependents are non-empty, without writing or
+bumping the graph clock; a real retire reports the same impact plus `retired_at`. Re-adding a
+retired id with `add_concepts` restores it (reported in `Added::restored_concepts` / the tool's
+`restored_concepts`, keeping its stored name, description, status and history), which is also how
+a batch that re-extracts the same syllabus behaves.
+
+Decisions, in one place:
+
+- **`why` on a retired concept** is not `unknown_concept`: it returns its stored status and
+  historical gates with `retired: true` and `retired_at`, and empty prerequisites, blocking and
+  chains (a retired concept holds back nothing and is held back by nothing).
+- **`get_question` on a retired topic's question still answers**, with `concept_retired: true`;
+  the question is out of the study flow simply because its concept never appears there.
+- **`submit_answer` to it is refused** (`concept_retired`, nothing recorded), as are
+  `add_questions` on it, and any new prerequisite edge, related link or merge touching it. A
+  retired topic is out of the study flow, so a stale prompt answered later should not become
+  evidence for a topic the student removed; restore the concept first if the answer should count,
+  then answer again. Answers recorded before retiring stay in the log and in the concept's
+  history (`concept_history`, `why`'s evidence count), but leave the progress/list counts.
+- **No per-concept hard delete (purge), by decision.** Soft retire plus restore covers every
+  student-facing undo, and a purge would have to cascade through questions, answers and the
+  `MasteryChange` rows that cite them as evidence, breaking the audit trail `why` and
+  `concept_history` rely on. Erasure belongs at the whole-account level: deleting the student's
+  store (the account/store deletion work tracked in #32) removes everything at once, retired
+  concepts included, with no dangling citations.
+- **Export leaves retired concepts out.** `export::without_keys` runs `export_remove_keys` on the
+  clone, which now also removes each retired concept with its questions, their answers and its
+  mastery history, then recomputes `dependents` over what remains. A shared guide should not
+  inherit a topic its owner retired as a mistake; the source store keeps everything.
 
 ## Embeddings and search
 
@@ -813,7 +884,10 @@ stores and fill them through the tools; per-store and global size caps are T7.2 
 
 ## Schema versions
 
-`SCHEMA_VERSION` is 5 (version 4 had no `Concept.embedding`, `Concept.embedding_text` or
+`SCHEMA_VERSION` is 5, unchanged by retiring concepts: `Concept.retired_at` is an additive,
+nullable property, absent on stores written before it existed, and every query treats absent as
+null (not retired), so existing `.rl` files open with no migration (a bump would refuse every
+existing store, and there is no migration mechanism). Within version 5: version 4 had no `Concept.embedding`, `Concept.embedding_text` or
 `concept_embedding` vector index; version 3 kept every key as one `AnswerKey.key` string, had no
 `Question.choice_ids` and took `Answer.day` from the caller; version 2 had no `GraphClock`;
 version 1 kept the key on `Question` and had no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,

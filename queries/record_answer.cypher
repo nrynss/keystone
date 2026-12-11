@@ -11,8 +11,8 @@
 // a Z. question_kind is copied from the Question. seq comes from the Meta counter, incremented in
 // this statement, and orders answers that share a timestamp.
 // A null or empty $id is refused too; grade.rs checks ids further (grade::check_id).
-MATCH (q:Question {id: $question_id})-[:HAS_KEY]->(k:AnswerKey), (meta:Meta {key: 'keystone'})
-WHERE $answered_at IS NOT NULL AND $verbatim IS NOT NULL AND $id IS NOT NULL AND $id <> ''
+MATCH (q:Question {id: $question_id})-[:HAS_KEY]->(k:AnswerKey), (meta:Meta {key: 'keystone'}), (q)-[:TESTS]->(c:Concept)
+WHERE c.retired_at IS NULL AND $answered_at IS NOT NULL AND $verbatim IS NOT NULL AND $id IS NOT NULL AND $id <> ''
   AND q.kind = 'free_text'
 WITH q, k, meta, meta.seq + 1 AS n
 SET meta.seq = n

@@ -130,6 +130,10 @@ pub struct Question {
     /// The options of a multiple-choice question, in order; empty for other kinds.
     pub choices: Vec<Choice>,
     pub concept_id: String,
+    /// When the concept this question tests was retired (`None` while it is live). A question on
+    /// a retired concept can still be read by id, but it is out of the study flow: new answers
+    /// to it are refused with [`Error::ConceptRetired`].
+    pub retired_at: Option<String>,
 }
 
 /// A recorded answer, with its grade and the question's key (now that it has been answered).
@@ -333,6 +337,8 @@ pub fn create_question(conn: &mut Connection, q: &NewQuestion, now: &str) -> Res
             let found = queries::READ_CONCEPT.run(conn, params([("id", s(&q.concept_id))]))?;
             if found.rows.is_empty() {
                 Err(Error::UnknownConcept(q.concept_id.clone()))
+            } else if opt_ts(&found, "retired_at")?.is_some() {
+                Err(Error::ConceptRetired(q.concept_id.clone()))
             } else {
                 Err(bad("refused by the store's guard"))
             }
@@ -359,6 +365,7 @@ pub fn get_question(conn: &mut Connection, id: &str) -> Result<Question> {
             .map(|(id, text)| Choice { id, text })
             .collect(),
         concept_id: string(&r, "concept_id")?,
+        retired_at: opt_ts(&r, "concept_retired_at")?,
     })
 }
 
@@ -388,6 +395,11 @@ pub fn submit_answer(
     ensure_grade_allowed(conn)?;
     check_id("answer", answer_id)?;
     let q = get_question(conn, question_id)?;
+    if q.retired_at.is_some() {
+        // A retired topic is out of the study flow: refuse rather than record evidence for it
+        // (restore the concept first if the answer should count). Nothing is recorded.
+        return Err(Error::ConceptRetired(q.concept_id.clone()));
+    }
     let bad = |why: String| Error::BadAnswer {
         question: question_id.to_string(),
         why,
@@ -551,6 +563,24 @@ fn col<'a>(r: &'a QueryResult, name: &'static str) -> Result<&'a Value> {
             field: name,
             value: "missing".into(),
         })
+}
+
+/// The timestamp column `name` of the first row, as an RFC 3339 string (`None` for null).
+fn opt_ts(r: &QueryResult, name: &'static str) -> Result<Option<String>> {
+    match col(r, name)? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.to_string())),
+        v => {
+            let shown = v.to_display_string();
+            shown
+                .parse::<jiff::Timestamp>()
+                .map(|t| Some(t.to_string()))
+                .map_err(|_| Error::BadValue {
+                    field: name,
+                    value: shown,
+                })
+        }
+    }
 }
 
 fn string(r: &QueryResult, name: &'static str) -> Result<String> {

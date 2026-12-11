@@ -24,8 +24,8 @@
 // Trust: this statement cannot check that $choice/$number/$exact/$folded were parsed from
 // $verbatim. grade::submit_answer is the only supported entry point; running this by name
 // (queries::run) with hand-made parameters can store a verbatim that does not match its grade.
-MATCH (q:Question {id: $question_id})-[:HAS_KEY]->(k:AnswerKey), (meta:Meta {key: 'keystone'})
-WHERE $answered_at IS NOT NULL AND $verbatim IS NOT NULL AND $id IS NOT NULL AND $id <> ''
+MATCH (q:Question {id: $question_id})-[:HAS_KEY]->(k:AnswerKey), (meta:Meta {key: 'keystone'}), (q)-[:TESTS]->(c:Concept)
+WHERE c.retired_at IS NULL AND $answered_at IS NOT NULL AND $verbatim IS NOT NULL AND $id IS NOT NULL AND $id <> ''
   AND q.kind IN ['mcq', 'numeric', 'short_exact']
 WITH q, k, meta,
      CASE q.kind
