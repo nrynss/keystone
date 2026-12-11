@@ -345,7 +345,7 @@ impl StoreManager {
 
     /// Cross-manager lifecycle lock, separate from the Relate file so it stays held while the
     /// database is closed and unlinked. Lock files are stable and must never be removed.
-    fn lifecycle_lock(&self, student: &str) -> Result<std::fs::File> {
+    fn lifecycle_lock(&self, student: &str, exclusive: bool) -> Result<std::fs::File> {
         validate_student_id(student)?;
         let dir = self.dir.join(".lifecycle");
         let io = |source| Error::Io {
@@ -360,7 +360,12 @@ impl StoreManager {
             .truncate(false)
             .open(dir.join(student))
             .map_err(io)?;
-        file.try_lock().map_err(|source| match source {
+        let locked = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        locked.map_err(|source| match source {
             std::fs::TryLockError::WouldBlock => Error::StoreInUse,
             std::fs::TryLockError::Error(source) => io(source),
         })?;
@@ -423,6 +428,10 @@ impl StoreManager {
     /// Close an idle cached store and remove its file and sidecars. Never unlink a store while
     /// another handle is alive. On any error the marker remains for retry after restart.
     pub fn remove_deleted_store(&self, student: &str) -> Result<()> {
+        self.remove_deleted_store_inner(student)
+    }
+
+    fn remove_deleted_store_inner(&self, student: &str) -> Result<()> {
         let path = self.path_for(student)?;
         if !self.deletion_pending(student)? {
             return Err(Error::AccountDeleting);
@@ -441,19 +450,17 @@ impl StoreManager {
             return Err(Error::StoreInUse);
         }
         *guard = None;
-        // The stable lifecycle lock excludes other StoreManagers through unlink. Probe Relate as
-        // well for an owner that bypassed StoreManager (e.g. an older Keystone binary).
-        let _lifecycle = self.lifecycle_lock(student)?;
-        if is_regular_file(&path) {
-            let probe = Database::open(path.to_string_lossy().as_ref()).map_err(|e| {
-                if matches!(e.unlocated(), relate::Error::Locked(_)) {
-                    Error::StoreInUse
-                } else {
-                    Error::Relate(e)
-                }
-            })?;
-            drop(probe);
-        }
+        // The stable lifecycle lock excludes current StoreManagers. Relate's reset operation
+        // takes its own exclusive bundle lease, which also excludes owners that bypassed this
+        // manager (for example, an older Keystone binary), through the unlink itself.
+        let _lifecycle = self.lifecycle_lock(student, true)?;
+        relate_storage::reset_uri(path.to_string_lossy().as_ref(), None).map_err(|e| {
+            if matches!(e.unlocated(), relate::Error::Locked(_)) {
+                Error::StoreInUse
+            } else {
+                Error::Relate(e)
+            }
+        })?;
         let io = |source| Error::Io {
             path: self.dir.display().to_string(),
             source,
@@ -466,14 +473,20 @@ impl StoreManager {
             let entry = entry.map_err(io)?;
             let filename = entry.file_name();
             let Some(n) = filename.to_str() else { continue };
-            if n == name || n.starts_with(&format!("{name}-")) || n.starts_with(&format!("{name}."))
+            if n != name
+                && !n.starts_with(&format!("{name}-"))
+                && !n.starts_with(&format!("{name}."))
             {
-                let ty = entry.file_type().map_err(io)?;
-                if ty.is_dir() {
-                    std::fs::remove_dir_all(entry.path()).map_err(io)?;
-                } else {
-                    std::fs::remove_file(entry.path()).map_err(io)?;
-                }
+                continue;
+            }
+            // reset_uri already removed the Relate bundle under its exclusive lease. Here only
+            // Keystone-owned sidecars and any Relate files it leaves beside a successful reset
+            // are removed. A failed unlink leaves the durable deletion marker for retry.
+            let ty = entry.file_type().map_err(io)?;
+            if ty.is_dir() {
+                std::fs::remove_dir_all(entry.path()).map_err(io)?;
+            } else {
+                std::fs::remove_file(entry.path()).map_err(io)?;
             }
         }
         std::fs::File::open(&self.dir)
@@ -517,6 +530,11 @@ impl StoreManager {
     /// Clear a completed marker only when no pre-deletion requests can exist (startup recovery).
     pub fn clear_deletion(&self, student: &str) -> Result<()> {
         validate_student_id(student)?;
+        let _lease = self.lifecycle_lock(student, true)?;
+        self.clear_deletion_marker(student)
+    }
+
+    fn clear_deletion_marker(&self, student: &str) -> Result<()> {
         let dir = self.deletion_dir();
         let io = |source| Error::Io {
             path: dir.display().to_string(),
@@ -527,6 +545,12 @@ impl StoreManager {
             .and_then(|d| d.sync_all())
             .map_err(io)?;
         Ok(())
+    }
+
+    /// Shared lease for an operation reading/copying an account's filesystem state. Deletion
+    /// waits for existing readers, then excludes new readers until the marker is cleared.
+    pub fn lifecycle_read_lease(&self, student: &str) -> Result<std::fs::File> {
+        self.lifecycle_lock(student, false)
     }
 
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
@@ -678,7 +702,7 @@ impl StoreManager {
             self.forget_if_idle(student, &slot);
             return Err(Error::StoreQuota);
         }
-        let lifecycle = self.lifecycle_lock(student)?;
+        let lifecycle = self.lifecycle_lock(student, false)?;
         // A different manager may have created the marker while we waited for admission.
         if self.deletion_pending(student)? {
             return Err(Error::AccountDeleting);

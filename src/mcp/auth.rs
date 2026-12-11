@@ -1253,10 +1253,19 @@ impl Auth {
         manager: Arc<crate::store::StoreManager>,
     ) -> crate::Result<()> {
         for id in manager.pending_deletions()? {
-            self.store.delete_account(&id)?;
-            self.store.checkpoint()?;
-            manager.remove_deleted_store(&id)?;
-            manager.clear_deletion(&id)?;
+            // A single damaged or temporarily locked account must not prevent unrelated
+            // accounts from authenticating. The marker is intentionally retained on every
+            // failure so this account remains quarantined and is retried on the next startup.
+            let recovered = (|| -> crate::Result<()> {
+                manager.begin_deletion(&id)?;
+                self.store.delete_account(&id)?;
+                self.store.checkpoint()?;
+                manager.remove_deleted_store(&id)?;
+                manager.clear_deletion(&id)
+            })();
+            if let Err(error) = recovered {
+                tracing::error!(account = %id, error = %error, "account deletion recovery pending");
+            }
         }
         self.deletion_manager
             .set(manager)

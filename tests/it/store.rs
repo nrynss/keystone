@@ -535,3 +535,22 @@ fn deletion_refuses_store_open_in_another_manager() {
     deleter.remove_deleted_store("gh-3").unwrap();
     assert!(!dir.path().join("gh-3.rl").exists());
 }
+
+#[test]
+fn deletion_waits_for_shared_filesystem_read_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path(), 2);
+    let held = manager.store("gh-4").unwrap();
+    let snapshot = manager.lifecycle_read_lease("gh-4").unwrap();
+    manager.begin_deletion("gh-4").unwrap();
+    drop(held);
+    assert!(matches!(
+        manager.remove_deleted_store("gh-4"),
+        Err(keystone::Error::StoreInUse)
+    ));
+    assert!(dir.path().join("gh-4.rl").exists());
+    drop(snapshot);
+    manager.remove_deleted_store("gh-4").unwrap();
+    manager.clear_deletion("gh-4").unwrap();
+    assert!(!dir.path().join("gh-4.rl").exists());
+}

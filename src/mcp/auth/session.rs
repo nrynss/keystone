@@ -300,6 +300,7 @@ pub async fn delete_account(
         let hashes = store.delete_account(&account)?;
         store.checkpoint()?;
         manager.remove_deleted_store(&account)?;
+        manager.clear_deletion(&account)?;
         Ok(hashes)
     })
     .await;

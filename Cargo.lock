@@ -1796,6 +1796,7 @@ dependencies = [
  "mime_guess",
  "oauth2",
  "relate",
+ "relate-storage",
  "reqwest 0.13.5",
  "rmcp",
  "rust-embed",
