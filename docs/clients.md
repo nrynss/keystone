@@ -326,7 +326,7 @@ tool call to see its input and output.
   revision's registration priority order, and ChatGPT's own client document at
   `https://chatgpt.com/oauth/client.json` (accessed 2026-12-11: it declares
   `token_endpoint_auth_method` `private_key_jwt`, `token_endpoint_auth_methods_supported`
-  `["none", "private_key_jwt"]`, signing alg `RS256`, `jwks_uri` `https://chatgpt.com/oauth/jwks.json`).
+  `["none", "private_key_jwt"]`, `token_endpoint_auth_signing_alg` `RS256`, `jwks_uri` `https://chatgpt.com/oauth/jwks.json`).
 
   | Requirement (source) | Keystone | Verdict |
   |---|---|---|
@@ -341,7 +341,7 @@ tool call to see its input and output.
   | `GET /mcp` unauthenticated gets the `resource_metadata` challenge (MCP spec discovery) | 401 with `resource_metadata="https://HOST/.well-known/oauth-protected-resource/mcp"`, `scope="keystone"` | OK |
   | `/.well-known/openid-configuration` must not serve a half-OIDC document (a non-OP answering it with OAuth metadata fails validation; reported live by another MCP server, tend #812, 2026-12-07) | 404 JSON; Keystone is not an OpenID provider | OK |
   | Pushed authorization requests (PAR) | No current OpenAI or MCP document requires PAR for connector creation; not implemented and not advertised | Not applicable |
-  | `client_id_metadata_document_supported` (MCP client-registration priority: CIMD before DCR) | `false` on the hosted server — accurate: no CIMD prefixes are configured there, and the CIMD fetch accepts only `none` documents from operator-listed prefixes, while ChatGPT's document declares `private_key_jwt` | Accurate today; this is the gap, see below |
+  | `client_id_metadata_document_supported` (MCP client-registration priority: CIMD before DCR) | `false` on the hosted server — accurate: no CIMD prefixes are configured there. Since #78 step 1b the fetch accepts a document when `none` is among its *effective* methods (the plural `token_endpoint_auth_methods_supported` when present, authoritative over the singular preference; else the singular `token_endpoint_auth_method`; else default `none`), so ChatGPT's document — singular `private_key_jwt`, plural `["none", "private_key_jwt"]` — is accepted as a public client and signs in with `none` + PKCE. `private_key_jwt` *verification* is still not implemented (step 3 below) | Accurate today; operator experiment next, see below |
 
 - **Conclusion.** No metadata field is wrong or missing relative to what Keystone implements,
   so there is no metadata-only fix to make: every value above already matches the implemented
@@ -357,31 +357,51 @@ tool call to see its input and output.
   tend bundled several changes, so that attribution is corroboration, not proof. Whether
   ChatGPT's Create-time validation rejects a DCR-only server, or requires `private_key_jwt`
   specifically, cannot be settled from the documents alone; it needs the live retest below.
-- **Scoped fix plan (owner decision; not implemented in #78).**
-  1. *Cheap experiment first (operator configuration, no code):* add
+- **Scoped fix plan (step 1b implemented in #78; the rest is owner/operator action).**
+  1. *Step 1b — done in #78 (plural-`none` acceptance, no JWT verification):* the CIMD
+     fetch parses `token_endpoint_auth_methods_supported` and accepts the document as a
+     public client when `none` is among its *effective* methods — the plural list when
+     present (authoritative over the singular preference; an empty plural, or one without
+     `none`, is rejected even if the singular says `none`), else the singular
+     `token_endpoint_auth_method`, else the default `none`. The client is registered with
+     method `none`, the AS metadata still advertises only `["none"]` (the server selects
+     `none` from the intersection), and PKCE is unchanged. Unit tests pin the method
+     matrix, and an integration test drives a ChatGPT-shaped document (singular
+     `private_key_jwt` + plural `["none", "private_key_jwt"]` + `jwks_uri`) through
+     authorize and token exchange as a public client.
+  2. *Step 1 experiment — owner action, no code left:* add
      `--cimd-origin https://chatgpt.com/oauth/` on the hosted server and retry *Create*
-     choosing automatic/CIMD registration. Existing CIMD code already accepts a ChatGPT
-     document that declares `none`, and OpenAI's intersection rule predicts ChatGPT will
-     offer that variant when the server advertises only `none`. If the server logs instead
-     show ChatGPT's `private_key_jwt` document being refused at fetch, step 2 is required.
-  2. *Implement `private_key_jwt` for CIMD clients:* parse the document's singular and
-     plural auth methods, `jwks_uri` and signing alg; fetch the JWKS under the existing
-     CIMD SSRF rules (trusted prefix, https, timeouts, size cap, no off-origin redirect,
-     bounded cache TTL, rate-limited refetch on an unknown `kid`); verify the assertion
-     with an alg allowlist (`RS256`/`ES256` only — never `none`, never HMAC, never an
-     embedded `jwk` header), `iss` = `sub` = `client_id`, `aud` the token endpoint or the
-     issuer, `exp` required and at most an hour ahead, `nbf` with a small clock skew, and
-     a single-use `jti` replay cache kept until `exp` plus skew. Accept the client from
-     the assertion at the token endpoint, keep codes and refresh tokens bound to the
-     signing client (a document that later drops `private_key_jwt` must stop working for
-     grants made to it), and advertise `private_key_jwt` plus
+     choosing automatic/CIMD registration. With step 1b, ChatGPT's plain
+     `client.json` URL is fetchable as-is (no `?token_endpoint_auth_method=none`
+     variant needed, though that would also be accepted). If ChatGPT negotiates
+     `none` — as OpenAI's intersection rule predicts when the server advertises only
+     `none` — it should connect with no further work. If *Create* still rejects, or
+     the logs show ChatGPT presenting only a `private_key_jwt` flow, step 3 is required.
+  3. *Implement `private_key_jwt` for CIMD clients (fallback/hardening if step 2
+     fails):* parse the document's singular and plural auth methods, `jwks_uri` and
+     signing alg; fetch the JWKS under the existing CIMD SSRF rules (trusted prefix,
+     https, timeouts, size cap, no off-origin redirect, bounded cache TTL,
+     rate-limited refetch on an unknown `kid`); verify the assertion with an alg
+     allowlist of **`RS256` only** — ChatGPT's document declares the singular field
+     `token_endpoint_auth_signing_alg: "RS256"` (fetched 2026-12-11; it publishes no
+     plural alg-values field), so no other alg is accepted unless the document
+     changes to declare one (the revisit trigger) — never `none`, never HMAC, never an
+     embedded `jwk` header, and the JWKS key selected by `kid` must have `kty`
+     matching the alg (`RS256` → `RSA`): a key of another type never verifies even if
+     the `kid` matches (key-type confusion guard). Also check `iss` = `sub` =
+     `client_id`, `aud` the token endpoint or the issuer, `exp` required and at most
+     an hour ahead, `nbf` with a small clock skew, and a single-use `jti` replay
+     cache kept until `exp` plus skew. Accept the client from the assertion at the
+     token endpoint, keep codes and refresh tokens bound to the signing client (a
+     document that later drops `private_key_jwt` must stop working for grants made
+     to it), and advertise `private_key_jwt` plus
      `token_endpoint_auth_signing_alg_values_supported` only when CIMD is configured;
      DCR stays `none`-only unless registration-time `jwks_uri` support is also built.
      Effort/risk: a medium change — new signature-verification code (dependency choice
      needs approval: `ring` is already in the tree transitively, a JWT crate is not),
      with alg-confusion, replay, key-rotation and SSRF edges, all needing negative
      tests. Benefit: ChatGPT connects automatically, with no manual client to register
-     or expire. Until this lands and is live-verified, the workaround below stays.
+     or expire. Until step 2 is live-verified, the workaround below stays.
 
 **Workaround (still needed until the CIMD work above is implemented and live-verified):
 register the client yourself.** Run this once. It prints a `client_id`:

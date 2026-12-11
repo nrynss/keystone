@@ -430,10 +430,11 @@ async fn tool_reference_snapshot_matches_the_server() {
 ///   MasteryChanges), and `remove_concept` writes unless `dry_run`. A read-only tool
 ///   repeated has no effect, so it is also idempotent and never destructive.
 /// * Destructive is true only for `merge_concepts`, which deletes the source concept
-///   and cannot be undone. `remove_concept` only retires (its questions, answers and
-///   history stay, and `restore_concept` reverses it) and `unlink_concepts` removes
-///   one prerequisite edge (re-addable with `add_concepts`), so neither is destructive
-///   in the rmcp sense ("may perform destructive updates"; false means only additive).
+///   and cannot be undone: the audit criterion is that no existing record is deleted
+///   or irreversibly overwritten. `remove_concept` only retires (its questions,
+///   answers and history stay, and `restore_concept` reverses it) and
+///   `unlink_concepts` removes one prerequisite edge (re-addable with
+///   `add_concepts`), so neither meets it.
 /// * Idempotent follows the rmcp wording: repeated calls with the same arguments have
 ///   no additional effect. That holds for the find-or-create and MERGE-on-id writers
 ///   (`add_material`, `add_subject`, `add_concepts`, `link_concepts`), for

@@ -1695,6 +1695,80 @@ async fn a_client_id_metadata_document_client_signs_in() {
     p.server.shutdown().await.unwrap();
 }
 
+/// A ChatGPT-shaped metadata document (#78 step 1b): singular preference
+/// `private_key_jwt` with plural `["none", "private_key_jwt"]` (ChatGPT's
+/// live `client.json`, fetched 2026-12-11). The plural list is
+/// authoritative, so `none` is an effective method and the client is
+/// accepted and registered as a public client — no JWT verification: it
+/// signs in with `none` + PKCE (`redeem` sends no secret), and the AS
+/// metadata still advertises only `["none"]` (the server selects `none`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chatgpt_shaped_metadata_document_is_a_public_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |cfg, gh| {
+        cfg.public.as_mut().unwrap().cimd_origins = vec![format!("http://{gh}/meta/")];
+    })
+    .await;
+    let client_id = format!("http://{}/meta/chatgpt.json", p.gh_addr);
+    *p.gh.cimd.lock().unwrap() = Some(json!({
+        "client_id": client_id,
+        "client_name": "ChatGPT",
+        "client_uri": "https://chatgpt.com/",
+        "redirect_uris": ["http://localhost/callback"],
+        "grant_types": [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        ],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "private_key_jwt",
+        "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+        "token_endpoint_auth_signing_alg": "RS256",
+        "jwks_uri": format!("http://{}/meta/jwks.json", p.gh_addr),
+    }));
+    let asm: Json = p
+        .http
+        .get(format!("{}/.well-known/oauth-authorization-server", p.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(asm["client_id_metadata_document_supported"], true);
+    assert_eq!(
+        asm["token_endpoint_auth_methods_supported"],
+        json!(["none"])
+    );
+    let c = OAuthClient {
+        id: client_id.clone(),
+        redirect: "http://localhost:31337/callback".into(),
+    };
+    let v = verifier();
+    let b = Browser::new(&p);
+    let html = to_consent(
+        &p,
+        &b,
+        &authorize_url(&p, &c, &s256(&v), "m"),
+        (400, "meta"),
+    )
+    .await;
+    assert!(
+        html.contains("ChatGPT") && html.contains(&client_id),
+        "{html}"
+    );
+    let q = query_of(&decide(&p, &b, &html, "allow", "").await);
+    let (s, body) = redeem(&p, &c, &q["code"], &v).await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(
+        status_with_token(&p, body["access_token"].as_str().unwrap())
+            .await
+            .0,
+        200
+    );
+    p.server.shutdown().await.unwrap();
+}
+
 /// Runs futures at once and collects their outputs, in order.
 async fn futures_join<F: std::future::Future + Send + 'static>(futures: Vec<F>) -> Vec<F::Output>
 where
