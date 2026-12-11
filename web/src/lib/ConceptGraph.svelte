@@ -167,7 +167,10 @@
             markerUnits="userSpaceOnUse"
             orient="auto-start-reverse"
           >
-            <path class="arrow-head" d="M 0 0 L 10 5 L 0 10 z" />
+            <path
+              class="arrow-head"
+              d={`M 0 0 L ${TOPIC_MAP_MARKER_SIZE_PX} ${TOPIC_MAP_MARKER_SIZE_PX / 2} L 0 ${TOPIC_MAP_MARKER_SIZE_PX} z`}
+            />
           </marker>
         </defs>
         {#each group.edges as edge (edge.source + "->" + edge.target)}
