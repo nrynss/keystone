@@ -265,6 +265,10 @@ async fn run(inner: Arc<Inner>, source: EmbedderSource) {
         let e = embedder.clone();
         let who = student.clone();
         let done = tokio::task::spawn_blocking(move || {
+            let _account_admission = manager.account_admission_lease(&who)?;
+            if manager.deletion_pending(&who)? {
+                return Ok(None);
+            }
             // Its own StoreConn, held for the length of this sync only. Never creates a store:
             // a student whose file is gone (deleted or moved since the request, or never made)
             // has nothing to sync.

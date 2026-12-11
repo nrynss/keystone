@@ -649,8 +649,10 @@ impl Tools {
         let manager = self.manager.clone();
         let student = student.to_string();
         let timezone = timezone.map(str::to_string);
+        let account_admission = super::current_account_admission();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _account_admission = account_admission;
             let store = manager.store_in_zone(&student, timezone.as_deref())?;
             Ok(json!({ "student": student, "timezone": store.meta().timezone }))
         })
@@ -701,8 +703,10 @@ impl Tools {
         };
         let manager = self.manager.clone();
         let student = student.to_string();
+        let account_admission = super::current_account_admission();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _account_admission = account_admission;
             let _guard = guard;
             let store = manager.store(&student)?;
             let mut conn = store.connect()?;
@@ -984,8 +988,10 @@ impl Tools {
                 let selected: Vec<_> = candidate_inputs.into_iter().filter(|c| new_ids.contains(&c.id)).take(20).collect();
                 let texts: Vec<_> = selected.iter().map(|c| crate::embed::concept_text(&c.name, &c.description)).collect();
                 let model_permit = permit.clone();
+                let account_admission = super::current_account_admission();
                 let vectors = tokio::task::spawn_blocking(move || {
                     let _permit = model_permit;
+                    let _account_admission = account_admission;
                     crate::embed::embed(&*embedder, &texts)
                 }).await.map_err(|_| ToolError::internal())??;
                 let snapshot_permit = permit.clone();
