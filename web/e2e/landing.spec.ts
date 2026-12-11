@@ -133,6 +133,42 @@ test("the landing page carries the connect guides with honest statuses and a wor
   await context.close();
 });
 
+test("email sign-in is claimed only when this server has it configured (#74)", async () => {
+  test.setTimeout(120_000);
+  const page = await themedPage("light", 1280);
+  // The demo has email sign-in on (its `/auth/config` says so): the claims are there.
+  await page.goto(`${base}/`);
+  await expect(page.getByRole("heading", { name: "Connect to your AI" })).toBeVisible();
+  await expect(page.locator("#connect")).toContainText("or an emailed code");
+  await page.goto(`${base}/help`);
+  await expect(page.getByText(/the sign-in page offers both/)).toBeVisible();
+  await page.goto(`${base}/privacy`);
+  await expect(page.getByRole("heading", { name: "Emailed sign-in codes" })).toBeVisible();
+
+  // With the config reporting email off, none of those claims remain: GitHub-only wording.
+  await page.route("**/auth/config", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ github: true, email: false })
+    })
+  );
+  await page.goto(`${base}/`);
+  await expect(page.getByRole("heading", { name: "Connect to your AI" })).toBeVisible();
+  await expect(page.locator("#connect")).toContainText("you sign in with GitHub, and");
+  await expect(page.locator("#connect")).not.toContainText("emailed code");
+  await page.goto(`${base}/help`);
+  await expect(page.getByRole("heading", { name: "Help", level: 1 })).toBeVisible();
+  await expect(page.getByText(/one-time code emailed to you/)).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Are my GitHub and email records the same?" })
+  ).toHaveCount(0);
+  await page.goto(`${base}/privacy`);
+  await expect(page.getByRole("heading", { name: "Privacy", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Emailed sign-in codes" })).toHaveCount(0);
+  expect(await page.locator("body").innerText()).not.toContain("For an email account");
+  await page.context().close();
+});
+
 test("a trailing slash on /help keeps the public chrome (the server allows /help/)", async () => {
   test.setTimeout(120_000);
   const page = await themedPage("light", 1280);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { page } from "$app/state";
   import { attach, reactive } from "@nrynss/chaaya/svelte";
   import { createLive, type Snapshot } from "./live";
@@ -24,11 +24,31 @@
     when,
     type TopicRow
   } from "./format";
+  import { probeSessionFull } from "./session";
   import ConceptGraph from "./ConceptGraph.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import QueryReveal from "./QueryReveal.svelte";
 
   let { student }: { student: string } = $props();
+
+  // Signed in as this student (#74), the heading (and title) carry the person's name —
+  // the GitHub profile name, else the login, the address for an email account — never the
+  // internal id, which appears only in URLs. While the probe is still out the heading is
+  // empty rather than the id (which would flash, and be announced, before the name
+  // replaces it). Once the probe has answered without a name — local mode, where there is
+  // no sign-in — the heading is the student id the operator chose the page by.
+  let displayName = $state<string | null>(null);
+  let probeResolved = $state(false);
+  onMount(() => {
+    const controller = new AbortController();
+    void probeSessionFull(controller.signal).then((s) => {
+      if (controller.signal.aborted) return;
+      probeResolved = true;
+      if (s.kind === "in" && s.student === student) displayName = s.name;
+    });
+    return () => controller.abort();
+  });
+  const heading = $derived(displayName ?? (probeResolved ? student : ""));
 
   // The one developer toggle: off by default, remembered in this browser, and gates every
   // query disclosure on the page. Read once at startup; written back whenever it changes.
@@ -248,11 +268,11 @@
 </script>
 
 <svelte:head>
-  <title>{student} · Keystone</title>
+  <title>{heading ? `${heading} · Keystone` : "Keystone"}</title>
 </svelte:head>
 
 <div class="heading">
-  <h1>{student}</h1>
+  <h1>{heading}</h1>
   <div class="heading-side">
     <p class="conn" role="status" data-connection={connection}>
       <span class="dot" aria-hidden="true"></span>
@@ -267,8 +287,8 @@
 
 {#if failure && !snapshot}
   <p class="problem" role="alert" data-testid="failure">
-    {failureText(failure, student)}
-    <a href="/">Back to students</a>
+    {failureText(failure, heading)}
+    <a href="/">Back to the home page</a>
   </p>
 {:else if !snapshot}
   <p class="muted">Loading…</p>

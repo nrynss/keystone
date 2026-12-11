@@ -7,7 +7,7 @@
 //! # The graph
 //!
 //! ```text
-//! (:Account {id: 'gh-<GitHub user id>', github_id, login})
+//! (:Account {id: 'gh-<GitHub user id>', github_id, login, name?})  (`name`: the sanitised GitHub profile name, a label only; absent until a sign-in reports one)
 //! (:Account {id: 'em-<hash of the address>', email, login})   (an email sign-in; never linked)
 //!     -[:HOLDS]->     (:Grant {id, client, resource, scope, tz, expires_s})
 //!                         -[:ISSUED]-> (:AccessToken {hash, expires_s})
@@ -191,6 +191,9 @@ pub struct CodeGrant {
     /// The zone chosen at sign-in, for a store created by this account's first call.
     pub tz: Option<String>,
 }
+
+/// What a live session belongs to: `(account, login, stored profile name)`.
+pub type SessionInfo = (String, Option<String>, Option<String>);
 
 /// What an access token grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,12 +405,16 @@ impl AuthStore {
 
     // Accounts and clients -------------------------------------------------------------------
 
-    /// Records a sign-in: the account (created on first sign-in) and its current login.
+    /// Records a sign-in: the account (created on first sign-in), its current login and its
+    /// sanitised GitHub profile name (`None` when GitHub reports none, or for an account
+    /// created before names were stored — display then falls back to the login). Both are
+    /// labels only, refreshed on every sign-in.
     pub fn upsert_account(
         &self,
         account: &str,
         github_id: u64,
         login: &str,
+        name: Option<&str>,
         now_s: i64,
     ) -> Result<()> {
         let github_id = i64::try_from(github_id).map_err(|_| Error::BadValue {
@@ -421,6 +428,7 @@ impl AuthStore {
                     ("account", s(account)),
                     ("github_id", int(github_id)),
                     ("login", s(login)),
+                    ("name", opt(name)),
                     ("now_s", int(now_s)),
                 ]),
             )?;
@@ -854,14 +862,21 @@ impl AuthStore {
         Ok((value, ended))
     }
 
-    /// The account and login of a live session.
-    pub fn session(&self, value: &str, now_s: i64) -> Result<Option<(String, Option<String>)>> {
+    /// The account, login and stored profile name of a live session (the name is `None` for an
+    /// email account, a GitHub account whose profile has no name, and an account created
+    /// before names were stored).
+    pub fn session(&self, value: &str, now_s: i64) -> Result<Option<SessionInfo>> {
         let h = hash(value);
         self.read(|conn| {
             let r = AUTH_SESSION_READ.run(conn, p([("hash", s(&h))]))?;
             Ok(first(&r).and_then(|row| {
-                (num(&row, "expires_s") > now_s)
-                    .then(|| (text(&row, "account"), opt_text(&row, "login")))
+                (num(&row, "expires_s") > now_s).then(|| {
+                    (
+                        text(&row, "account"),
+                        opt_text(&row, "login"),
+                        opt_text(&row, "name"),
+                    )
+                })
             }))
         })
     }

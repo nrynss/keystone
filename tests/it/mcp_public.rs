@@ -48,6 +48,9 @@ type GhUser = (u64, String);
 struct FakeGithub {
     /// Who signs in next: (numeric id, login).
     user: Mutex<(u64, String)>,
+    /// The profile name `/user` reports next: `None` omits the field (a response from
+    /// before names existed), `Some(None)` reports `null`, `Some(Some(name))` a name (#74).
+    name: Mutex<Option<Option<String>>>,
     /// GitHub code -> (user, PKCE challenge).
     codes: Mutex<HashMap<String, (GhUser, String)>>,
     /// GitHub access token -> user.
@@ -108,9 +111,13 @@ async fn gh_user(State(gh): State<Arc<FakeGithub>>, headers: HeaderMap) -> Respo
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    match gh.tokens.lock().unwrap().get(token) {
+    match gh.tokens.lock().unwrap().get(token).cloned() {
         Some((id, login)) => {
-            axum::Json(json!({"id": id, "login": login, "type": "User"})).into_response()
+            let mut v = json!({"id": id, "login": login, "type": "User"});
+            if let Some(name) = gh.name.lock().unwrap().clone() {
+                v["name"] = name.map_or(Json::Null, |n| json!(n));
+            }
+            axum::Json(v).into_response()
         }
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
@@ -255,6 +262,14 @@ impl Public {
 
     fn signs_in_next(&self, id: u64, login: &str) {
         *self.gh.user.lock().unwrap() = (id, login.to_string());
+        *self.gh.name.lock().unwrap() = None;
+    }
+
+    /// Like [`Public::signs_in_next`], but `/user` also reports this profile name (a `null`
+    /// reports the field with no name).
+    fn signs_in_next_named(&self, id: u64, login: &str, name: Option<&str>) {
+        *self.gh.user.lock().unwrap() = (id, login.to_string());
+        *self.gh.name.lock().unwrap() = Some(name.map(str::to_string));
     }
 }
 
@@ -1876,7 +1891,9 @@ fn the_auth_store_redeems_once() {
     use auth::store::{ClientInfo, CodeGrant, GrantError, Redeem, TokenTtl};
     let dir = tempfile::tempdir().unwrap();
     let store = AuthStore::open(dir.path().join("a/auth.rl"), 1000).unwrap();
-    store.upsert_account("gh-1", 1, "one", 1000).unwrap();
+    store
+        .upsert_account("gh-1", 1, "one", Some("One Name"), 1000)
+        .unwrap();
     store
         .create_client(
             &ClientInfo {
@@ -1968,7 +1985,14 @@ fn the_auth_store_redeems_once() {
     assert!(store.session("kss_nothing", 1000).unwrap().is_none());
     let (s, ended) = store.create_session("gh-1", 2000, 1000, 2).unwrap();
     assert!(ended.is_empty());
-    assert_eq!(store.session(&s, 1500).unwrap().unwrap().0, "gh-1");
+    let session = store.session(&s, 1500).unwrap().unwrap();
+    assert_eq!(session.0, "gh-1");
+    assert_eq!(session.1.as_deref(), Some("one"));
+    assert_eq!(
+        session.2.as_deref(),
+        Some("One Name"),
+        "the stored profile name (#74)"
+    );
     assert!(store.session(&s, 2000).unwrap().is_none());
     store.delete_session(&s).unwrap();
     assert!(store.revoke("ksa_unknown", None).is_ok_and(|r| !r));
@@ -4229,5 +4253,198 @@ async fn case_variants_are_one_account_with_one_send_budget() {
         let want = if n <= 3 { 200 } else { 429 };
         assert_eq!(res.status(), want, "ask {n} in one flow");
     }
+    p.server.shutdown().await.unwrap();
+}
+
+// The operator page, names and sign-in config (#74) ---------------------------------------------
+
+/// Signs `b` in through the dashboard's GitHub leg (a GitHub-only server goes straight to
+/// GitHub) and lands it back at `/` with a session cookie.
+async fn dashboard_sign_in(p: &Public, b: &Browser) {
+    let to_github = location(&b.get(&format!("{}/auth/login", p.base)).await);
+    let back = location(&b.get(&to_github).await);
+    assert_eq!(location(&b.get(&back).await), format!("{}/", p.base));
+    assert!(
+        b.jar.lock().unwrap().contains_key(auth::SESSION_COOKIE),
+        "a dashboard session was started"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_page_is_stealth_for_everyone_but_the_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two student files, so the operator's list has someone else to show.
+    for id in ["gh-100", "gh-200"] {
+        std::fs::write(dir.path().join(format!("{id}.rl")), b"").unwrap();
+    }
+    let p = start_with(dir.path(), HOST, |cfg, _| {
+        cfg.public.as_mut().unwrap().operator = Some("gh-100".into());
+    })
+    .await;
+    let api = |path: &str| format!("{}{path}", p.base);
+
+    // The reference: an unknown path, signed out.
+    let out = Browser::new(&p);
+    let unknown = out.get(&api("/nope")).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let unknown_body = unknown.text().await.unwrap();
+    assert!(unknown_body.contains("no such page"), "{unknown_body}");
+    for path in ["/operator", "/operator/"] {
+        let res = out.get(&api(path)).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "signed-out {path} is no redirect"
+        );
+        assert!(res.headers().get("location").is_none(), "signed-out {path}");
+        assert_eq!(res.text().await.unwrap(), unknown_body, "signed-out {path}");
+    }
+
+    // The operator: the page shell (both spellings) and everyone's ids.
+    p.signs_in_next_named(100, "op", Some("The Operator"));
+    let op = Browser::new(&p);
+    dashboard_sign_in(&p, &op).await;
+    for path in ["/operator", "/operator/"] {
+        let res = op.get(&api(path)).await;
+        assert_eq!(res.status(), StatusCode::OK, "the operator's {path}");
+        assert!(
+            res.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"),
+            "the operator's {path}"
+        );
+    }
+    let students: Json = op.get(&api("/api/students")).await.json().await.unwrap();
+    assert_eq!(students["students"], json!(["gh-100", "gh-200"]));
+
+    // Another signed-in student: the same 404 as the unknown path, byte for byte, and only
+    // their own id from the API.
+    p.signs_in_next(200, "bob");
+    let bob = Browser::new(&p);
+    dashboard_sign_in(&p, &bob).await;
+    for path in ["/operator", "/operator/"] {
+        let res = bob.get(&api(path)).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "signed-in non-operator {path}"
+        );
+        assert_eq!(
+            res.text().await.unwrap(),
+            unknown_body,
+            "signed-in non-operator {path}"
+        );
+    }
+    let students: Json = bob.get(&api("/api/students")).await.json().await.unwrap();
+    assert_eq!(students["students"], json!(["gh-200"]));
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_me_names_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let api = |path: &str| format!("{}{path}", p.base);
+
+    // A profile name is shown, and refreshed on the next sign-in.
+    p.signs_in_next_named(100, "alice", Some("Alice Liddell"));
+    let alice = Browser::new(&p);
+    dashboard_sign_in(&p, &alice).await;
+    let me: Json = alice.get(&api("/auth/me")).await.json().await.unwrap();
+    assert_eq!(me["student"], "gh-100");
+    assert_eq!(me["login"], "alice");
+    assert_eq!(me["name"], "Alice Liddell");
+    p.signs_in_next_named(100, "alice", Some("Alice Changed"));
+    let again = Browser::new(&p);
+    dashboard_sign_in(&p, &again).await;
+    let me: Json = again.get(&api("/auth/me")).await.json().await.unwrap();
+    assert_eq!(me["name"], "Alice Changed", "refreshed at sign-in");
+
+    // A null profile name, and a response with no name field at all (an account from before
+    // names were stored reads the same way), fall back to the login.
+    p.signs_in_next_named(101, "bob", None);
+    let bob = Browser::new(&p);
+    dashboard_sign_in(&p, &bob).await;
+    let me: Json = bob.get(&api("/auth/me")).await.json().await.unwrap();
+    assert_eq!(me["name"], "bob");
+
+    p.signs_in_next(102, "carol");
+    let carol = Browser::new(&p);
+    dashboard_sign_in(&p, &carol).await;
+    let me: Json = carol.get(&api("/auth/me")).await.json().await.unwrap();
+    assert_eq!(me["name"], "carol");
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_account_s_name_is_its_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = start_email(dir.path(), |_| {}).await;
+    let b = Browser::new(&p);
+    let res = email_leg(
+        &p,
+        &r,
+        &b,
+        &format!("{}/auth/login", p.base),
+        "ann@school.edu",
+    )
+    .await;
+    assert_eq!(location(&res), format!("{}/", p.base));
+    let me: Json = b
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["student"], em("ann@school.edu"));
+    assert_eq!(me["login"], "ann@school.edu");
+    assert_eq!(me["name"], "ann@school.edu");
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_config_reports_the_configured_methods() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let res = p
+        .http
+        .get(format!("{}/auth/config", p.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "signed-out, like /auth/me");
+    assert!(
+        res.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("no-store"),
+        "no-store, like /auth/me"
+    );
+    let cfg: Json = res.json().await.unwrap();
+    assert_eq!(cfg, json!({"github": true, "email": false}));
+    // A wrong host is refused like every other auth route.
+    let res = p
+        .http
+        .get(format!("{}/auth/config", p.base))
+        .header("host", "elsewhere.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    p.server.shutdown().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _r) = start_email(dir.path(), |_| {}).await;
+    let cfg: Json = p
+        .http
+        .get(format!("{}/auth/config", p.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg, json!({"github": true, "email": true}));
     p.server.shutdown().await.unwrap();
 }

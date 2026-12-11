@@ -65,9 +65,13 @@
 //! the sign-in, and static assets (paths with a file extension: they hold no data) are served.
 //! The public pages (`/`, `/help`, `/privacy`, [`is_public_page`]) are served signed-out too: the
 //! page itself decides, from `/auth/me`, between the landing page and the signed-in dashboard.
-//! A signed-in
-//! viewer sees only their own student: `/api/students` lists only them, and any other student
-//! id is 404 `not_found`, exactly like a student that does not exist.
+//! `/` is the landing page for everyone signed in or out (#74); the signed-in list of everyone
+//! lives only at `/operator`, which is the same 404 as an unknown path for anyone but the
+//! configured operator (and, with no operator configured, for everyone). A signed-in
+//! viewer otherwise sees only their own student: `/api/students` lists only them (the operator
+//! alone sees all), and any other student id is 404 `not_found`, exactly like a student that
+//! does not exist. In local mode there is no operator concept and loopback is trusted, so
+//! `/operator` serves the same student list as `/`.
 //!
 //! # Local only
 //!
@@ -165,6 +169,9 @@ pub struct Viewer {
     pub student: String,
     /// A label for the account (the GitHub login), if known.
     pub login: Option<String>,
+    /// The person's name to show them (the GitHub profile name, else the login; the address
+    /// for an email account), if known (#74). A label only, never an identifier.
+    pub name: Option<String>,
     /// The hash of the viewer's session (event streams end with it).
     pub session: Option<String>,
 }
@@ -183,6 +190,11 @@ pub trait SignIn: Send + Sync + 'static {
     /// Resolves when the viewer's session ends (signed out, expired, no longer allowed): their
     /// open event streams end then.
     fn session_ended(self: Arc<Self>, viewer: Viewer) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Whether this account is the server's operator: the one signed-in account that may open
+    /// `/operator` and see every student there (#74). No operator configured: nobody.
+    fn is_operator(&self, _account: &str) -> bool {
+        false
+    }
     /// Takes an authenticated request from this account’s shared budget.
     fn check_request(&self, _account: &str) -> std::result::Result<(), u64> {
         Ok(())
@@ -431,6 +443,12 @@ fn is_public_page(path: &str) -> bool {
     matches!(path, "/" | "/help" | "/help/" | "/privacy" | "/privacy/")
 }
 
+/// Whether `path` is the operator page (`/operator`, #74): the all-students list, linked from
+/// nowhere. A trailing slash is the same page, so the slash variant cannot reveal it either.
+fn is_operator_path(path: &str) -> bool {
+    matches!(path, "/operator" | "/operator/")
+}
+
 /// Whether `path` is a student's dashboard page (`/students/{id}`): the page routes that hold
 /// study data. Only these send a signed-out browser to sign in; anything else that is neither a
 /// public page nor a static file is a 404, so a stray or probing URL starts no sign-in.
@@ -447,6 +465,13 @@ fn is_page_route(path: &str) -> bool {
 /// anyone; any other path is a 404.
 async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
     if let Some(viewer) = sign_in.viewer(req.headers()).await {
+        // `/operator` is stealth (#74): anyone but the configured operator gets exactly the
+        // 404 an unknown path gets signed-out, so the page's existence is not revealed (and a
+        // signed-out request below never reaches a sign-in redirect for it: it is not a page
+        // route). The operator alone is served it.
+        if is_operator_path(req.uri().path()) && !sign_in.is_operator(&viewer.student) {
+            return ApiError::NotFound("no such page".into()).into_response();
+        }
         if is_api && let Err(wait) = sign_in.check_request(&viewer.student) {
             return crate::mcp::auth::limits::too_many(wait, false);
         }
@@ -684,18 +709,23 @@ async fn read<T: Send + 'static>(
 
 async fn students(State(st): State<AppState>, viewer: Option<Extension<Viewer>>) -> ApiResult {
     let manager = st.manager.clone();
-    let only = st
-        .sign_in
-        .as_ref()
-        .map(|_| viewer.map(|Extension(v)| v.student));
+    // Public mode: only the viewer, once their store exists — except the operator (#74), who
+    // alone sees every student here (the `/operator` list). `None` below is the all-students
+    // list, shared with local mode.
+    let only = match &st.sign_in {
+        None => None,
+        Some(sign_in) => match &viewer {
+            Some(Extension(v)) if sign_in.is_operator(&v.student) => None,
+            Some(Extension(v)) => Some(v.student.clone()),
+            None => Some(String::new()),
+        },
+    };
     let list = tokio::task::spawn_blocking(move || match only {
-        // Public mode: only the viewer, and only once their store exists.
-        Some(only) => Ok(only
-            .filter(|id| {
-                manager
-                    .path_for(id)
-                    .is_ok_and(|p| crate::store::is_regular_file(&p))
-            })
+        // Public mode, not the operator: only the viewer, and only once their store exists.
+        Some(only) => Ok(manager
+            .path_for(&only)
+            .is_ok_and(|p| crate::store::is_regular_file(&p))
+            .then_some(only)
             .into_iter()
             .collect()),
         None => manager.students(),
@@ -1112,7 +1142,7 @@ async fn events(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_page_route, is_public_page};
+    use super::{is_operator_path, is_page_route, is_public_page};
 
     #[test]
     fn public_pages_are_the_landing_help_and_privacy_routes() {
@@ -1129,6 +1159,16 @@ mod tests {
             "",
         ] {
             assert!(!is_public_page(path), "{path} must not be public");
+        }
+    }
+
+    #[test]
+    fn the_operator_page_and_its_slash_variant_are_one_page() {
+        assert!(is_operator_path("/operator"));
+        assert!(is_operator_path("/operator/"));
+        for path in ["/", "/operatorx", "/operator/x", "/Operator", ""] {
+            assert!(!is_operator_path(path), "{path}");
+            assert!(!is_page_route(path), "{path} must not redirect to sign-in");
         }
     }
 

@@ -243,6 +243,50 @@ test("the dashboard signs in through the choice page and signs out through its f
   ]);
 });
 
+test("signed in, / is the landing page with the person's name and My dashboard (#74)", async () => {
+  const page = await newPage();
+  await page.goto(`${base}/auth/login`);
+  await page.getByRole("button", { name: "Continue with GitHub" }).click();
+
+  // The landing page for a signed-in person too, and no Students list anywhere on it.
+  await expect(
+    page.getByRole("heading", { name: "Your study guide, inside the AI you already use." })
+  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Students" })).toHaveCount(0);
+
+  // The header shows the person's GitHub profile name and their own dashboard link; the
+  // internal id is in the href only, never in visible text.
+  await expect(page.locator("header .who")).toHaveText("Demo Student");
+  const mine = page.getByRole("link", { name: /My dashboard/ }).first();
+  await expect(mine).toBeVisible();
+  await expect(mine).toHaveAttribute("href", "/students/gh-1");
+  expect(await page.locator("body").innerText()).not.toContain("gh-1");
+
+  // The dashboard heading and title are the person's name too.
+  await mine.click();
+  await expect(page.getByRole("heading", { name: "Demo Student", level: 1 })).toBeVisible();
+  await expect(page).toHaveTitle(/Demo Student · Keystone/);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  expect(await page.locator("body").innerText()).not.toContain("gh-1");
+
+  // The demo user is the operator: /operator lists the students.
+  await page.goto(`${base}/operator`);
+  await expect(page.getByRole("heading", { name: "Students" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "gh-1" })).toBeVisible();
+});
+
+test("signed out, /operator is the same 404 as an unknown path (#74)", async () => {
+  const page = await newPage();
+  const unknown = await page.goto(`${base}/definitely-not-here`);
+  expect(unknown?.status()).toBe(404);
+  const unknownBody = await unknown!.text();
+  for (const path of ["/operator", "/operator/"]) {
+    const res = await page.goto(`${base}${path}`);
+    expect(res?.status(), path).toBe(404);
+    expect(await res!.text(), path).toBe(unknownBody);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The styled pages (#52): axe in both themes, no request leaving the server's
 // own origin, and (only when asked) the screenshots under docs/media/signin/.

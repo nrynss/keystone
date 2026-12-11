@@ -35,7 +35,8 @@ async fn gh_token() -> Response {
 }
 
 async fn gh_user() -> Response {
-    axum::Json(json!({"id": 1, "login": "demo", "type": "User"})).into_response()
+    axum::Json(json!({"id": 1, "login": "demo", "name": "Demo Student", "type": "User"}))
+        .into_response()
 }
 
 async fn resend() -> Response {
@@ -76,11 +77,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         from: "Keystone <keystone@keystone.test>".into(),
         api_base: format!("http://{fake}"),
     });
+    // The demo user (`gh-1`) is the operator, so the e2e tests can open /operator as it.
+    public.operator = Some("gh-1".into());
     public.client_ip_header = Some(CLIENT_IP_NONE.into());
     let mut cfg = HttpConfig::new(dir.path());
     cfg.addr = SocketAddr::from(([127, 0, 0, 1], 0));
     cfg.public = Some(public);
     let server = serve::start(cfg).await?;
+    // The demo user's own (empty) store, so its dashboard and the operator list have a student.
+    server
+        .manager()
+        .with_connection("gh-1", |_| Ok(()))
+        .unwrap();
     eprintln!("public on {base} at {}", server.addr());
 
     // Until stdin closes (the test ends, or `timeout` kills the parent).

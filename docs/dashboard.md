@@ -15,14 +15,27 @@ process (`docs/mcp.md`); MCP tool results link to its pages. The student page is
 [The page](#the-page) below, in the order a student meets it.
 
 **Public mode** (`keystone serve --http --public-host HOST`, `docs/mcp.md`, *Hosted*) serves the
-same page and API on the public host, behind GitHub sign-in (`/auth/login`, a
-`__Host-keystone-session` cookie: `HttpOnly`, `Secure`, `SameSite=Lax`). A signed-in student sees
-**only their own store**: `/api/students` lists just them (once their store exists), any other
-student's API path is 404 (the same as a student who does not exist), an API request without a
-session is 401 `unauthenticated`, and only a GET of a real page (`/` or `/students/{id}`) without
-one is redirected to sign in; every other unknown path, `/.well-known/…` included, is a plain 404,
-so probing the server starts no sign-in. Signing out is a POST with the CSRF token from
-`/auth/me`. The API stays read-only; nothing else writes.
+same page and API on the public host, behind sign-in (`/auth/login`, a
+`__Host-keystone-session` cookie: `HttpOnly`, `Secure`, `SameSite=Lax`). `/` is the landing
+page for everyone, signed in or out (#74): a signed-in visitor gets the landing page with
+their name and a *My dashboard* link in the header, never a list of students. The all-students
+list lives only at `/operator`, linked from nowhere, and only the configured operator
+(`--operator` / `KEYSTONE_OPERATOR`) may open it: anyone else, signed in or out, gets the
+unknown-path 404, and only the operator's `/api/students` lists everyone. In loopback mode
+there is no operator concept, so `/operator` serves the same chooser as `/` (loopback trust).
+A signed-in student otherwise sees **only their own store**: `/api/students` lists just them
+(once their store exists), any other student's API path is 404 (the same as a student who does
+not exist), an API request without a session is 401 `unauthenticated`, and only a GET of a
+real page (`/students/{id}`) without one is redirected to sign in; every other unknown path,
+`/.well-known/…` included, is a plain 404, so probing the server starts no sign-in. Signing
+out is a POST with the CSRF token from `/auth/me`. The API stays read-only; nothing else
+writes.
+
+**Whose name, shown where (#74).** The dashboard header and the student heading show the
+person's name from `/auth/me`: the GitHub profile name (refreshed at each sign-in, sanitised,
+the login when none is stored), or the address for an email account. The internal student id
+appears in no visible text in public mode — only in URLs. In loopback mode there is no
+sign-in, and the heading stays the student id, as the chooser's does.
 
 Event streams in public mode: an account may hold **4 at once** (the fifth is 429
 `too_many_streams`); a stream carries only its own student's changes, and its `resync` comes

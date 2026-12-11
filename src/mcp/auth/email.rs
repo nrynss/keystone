@@ -139,7 +139,7 @@ pub fn check_from(from: &str) -> Result<(), String> {
 /// Unicode format characters (general category Cf): zero-width characters, bidi controls and
 /// marks, invisible operators, tags. They change how an address displays without changing what
 /// it looks like, so no address may carry one.
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

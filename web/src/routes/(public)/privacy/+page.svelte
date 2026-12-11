@@ -1,5 +1,18 @@
 <script lang="ts">
-  import { REPO_URL } from "#lib/session.ts";
+  import { onMount } from "svelte";
+  import { DEFAULT_AUTH_CONFIG, REPO_URL, probeConfig, type AuthConfig } from "#lib/session.ts";
+
+  // This page is gated to what this server actually stores (#74): the email-account words
+  // appear only when email sign-in is configured here. Local mode has no config endpoint,
+  // so they stay hidden there.
+  let config = $state<AuthConfig>(DEFAULT_AUTH_CONFIG);
+  onMount(() => {
+    const controller = new AbortController();
+    void probeConfig(controller.signal).then((c) => {
+      if (!controller.signal.aborted) config = c;
+    });
+    return () => controller.abort();
+  });
 </script>
 
 <svelte:head>
@@ -29,29 +42,30 @@
 
   <h3>Your sign-in record</h3>
   <p>
-    Stored separately from study records. For a GitHub account: GitHub's numeric user id (which
-    never changes), your latest GitHub login, and your first and last sign-in. For an email
-    account: your normalised address (lower-cased; the email itself is sent to the address as you
+    Stored separately from study records.{#if config.github}{' '}For a GitHub account: GitHub's numeric user id (which
+    never changes), your latest GitHub login and profile name, and your first and last sign-in.{/if}{#if config.email}{' '}For an email account: your normalised address (lower-cased; the email itself is sent to the address as you
     typed it), and your first and last sign-in. The address is kept so that a deletion
     confirmation can be sent to it; it is not used for anything else, and no mailing is ever sent.
     An address that asks for a code but never completes a sign-in is not stored: only a record
     keyed by a hash of that sign-in attempt is kept, holding a hash of the code and your account
     id (which is itself a hash of the address) — never the address itself in that record — and it
-    expires.
+    expires.{/if}
   </p>
-  <p>
-    One consequence worth knowing: GitHub and email accounts are not linked. Signing in with
-    GitHub once and by email another time is two separate students with two study records, even if
-    the GitHub account uses the same address — Keystone never reads a GitHub account's email
-    address, and cannot merge the two.
-  </p>
+  {#if config.email}
+    <p>
+      One consequence worth knowing: GitHub and email accounts are not linked. Signing in with
+      GitHub once and by email another time is two separate students with two study records, even if
+      the GitHub account uses the same address — Keystone never reads a GitHub account's email
+      address, and cannot merge the two.
+    </p>
 
-  <h3>Emailed sign-in codes</h3>
-  <p>
-    A code is emailed through Resend, the sending service, which as the sender sees the address it
-    is sent to. Only a hash of the code is stored, bound to that sign-in attempt — never the code
-    itself — and each code works once, for ten minutes, with at most five guesses.
-  </p>
+    <h3>Emailed sign-in codes</h3>
+    <p>
+      A code is emailed through Resend, the sending service, which as the sender sees the address it
+      is sent to. Only a hash of the code is stored, bound to that sign-in attempt — never the code
+      itself — and each code works once, for ten minutes, with at most five guesses.
+    </p>
+  {/if}
 
   <h3>Logs</h3>
   <p>
@@ -76,7 +90,7 @@
   <h2 id="retention-h">Retention and backups</h2>
   <p>
     Your sign-in record and study file are kept while your account exists. Short-lived things
-    clean themselves up: sign-in flows last minutes, expired emailed codes and finished sessions
+    clean themselves up: sign-in flows last minutes, expired{#if config.email}{' '}emailed codes and{' '}{/if}finished sessions
     are removed automatically, and a client registration that is never used is removed an hour
     after registering — or sooner if the cap on unused clients needs the space.
   </p>

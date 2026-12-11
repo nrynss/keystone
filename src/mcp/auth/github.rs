@@ -2,8 +2,10 @@
 //! crate over `reqwest`), then `GET /user` for the account's numeric id.
 //!
 //! Keystone keeps nothing from GitHub but the numeric user id (the account identity, which never
-//! changes) and the login (a label, which can). The GitHub access token is used for that one
-//! `GET /user` and dropped; no scope is requested, so it can read only public profile data.
+//! changes) and two labels: the login (which can change) and the profile `name`, shown to the
+//! person themselves as who they are (#74), sanitised by [`sanitise_name`] and never used as an
+//! identifier. The GitHub access token is used for that one `GET /user` and dropped; no scope
+//! is requested, so it can read only public profile data.
 
 use std::fmt;
 use std::time::Duration;
@@ -119,6 +121,44 @@ pub struct GithubUser {
     pub id: u64,
     /// The login: a label only (it can change, and a freed login can be taken by someone else).
     pub login: String,
+    /// The profile name GitHub reports (`null` for many accounts), sanitised by
+    /// [`GithubUser::sanitised`] as it arrives: a label only, never an identifier. Absent on a
+    /// response that does not carry one.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The longest stored profile name, in characters.
+const MAX_NAME_CHARS: usize = 100;
+
+/// Makes a GitHub profile name safe to show its owner: strips control, bidi, zero-width and
+/// other Unicode format characters (the same class [`super::email`] refuses in an address:
+/// they change how text displays without changing what it looks like), collapses whitespace to
+/// single spaces, trims, and caps the length. `None` when nothing usable remains, so the caller
+/// falls back to the login. Strip, never refuse: a person cannot be turned away for the name
+/// on their own GitHub profile.
+pub(crate) fn sanitise_name(name: Option<&str>) -> Option<String> {
+    let raw = name?;
+    let mut out = String::new();
+    let mut spaced = false;
+    for c in raw.chars() {
+        if c.is_control() || super::email::is_format(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            spaced = true;
+            continue;
+        }
+        if spaced && !out.is_empty() {
+            out.push(' ');
+        }
+        spaced = false;
+        out.push(c);
+        if out.chars().count() >= MAX_NAME_CHARS {
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 impl GithubUser {
@@ -126,6 +166,12 @@ impl GithubUser {
     /// store id (`store::validate_student_id`), never derived from the login.
     pub fn store_id(&self) -> String {
         store_id(self.id)
+    }
+
+    /// This user with its profile name sanitised for display ([`sanitise_name`]).
+    pub fn sanitised(mut self) -> Self {
+        self.name = sanitise_name(self.name.as_deref());
+        self
     }
 }
 
@@ -230,7 +276,7 @@ impl Github {
         if user.id == 0 || user.login.is_empty() || user.login.len() > 100 {
             return Err("unexpected GitHub user response".into());
         }
-        Ok(user)
+        Ok(user.sanitised())
     }
 }
 
@@ -294,10 +340,34 @@ mod tests {
         let u = GithubUser {
             id: 583231,
             login: "Octocat".into(),
+            name: None,
         };
         assert_eq!(u.store_id(), "gh-583231");
         assert!(crate::store::validate_student_id(&u.store_id()).is_ok());
         assert!(crate::store::validate_student_id(&store_id(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn profile_names_are_sanitised_for_display() {
+        assert_eq!(sanitise_name(Some("Octo Cat")), Some("Octo Cat".into()));
+        assert_eq!(sanitise_name(Some("  Ann   Lee\n")), Some("Ann Lee".into()));
+        // Controls, bidi overrides and zero-width characters are stripped, not refused.
+        assert_eq!(
+            sanitise_name(Some("A\u{202e}nn\u{200b}a\u{0007}")),
+            Some("Anna".into())
+        );
+        assert_eq!(sanitise_name(Some("\u{200e}\u{0001}")), None);
+        assert_eq!(sanitise_name(Some("   ")), None);
+        assert_eq!(sanitise_name(None), None);
+        let long = "é".repeat(150);
+        assert_eq!(sanitise_name(Some(&long)).unwrap().chars().count(), 100);
+        let u = GithubUser {
+            id: 1,
+            login: "ann".into(),
+            name: Some("A\u{2066}nn".into()),
+        }
+        .sanitised();
+        assert_eq!(u.name, Some("Ann".into()));
     }
 
     #[test]
