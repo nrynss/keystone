@@ -504,3 +504,24 @@ for (const scheme of ["light", "dark"] as const) {
     });
   }
 }
+
+// Keep this last: deleting the shared fake identity changes the demo's state.
+test("a signed-in student confirms account deletion from their dashboard", async () => {
+  const page = await newPage();
+  await page.goto(`${base}/auth/login`);
+  await page.getByRole("button", { name: "Continue with GitHub" }).click();
+  await page.getByRole("link", { name: /My dashboard/ }).first().click();
+  const deletion = page.getByRole("link", { name: "Delete my account" });
+  await expect(deletion).toHaveAttribute("href", "/auth/account/delete");
+  await deletion.click();
+  await expect(page.getByRole("heading", { name: "Delete my account" })).toBeVisible();
+  await page.getByLabel("Name or email").fill("Demo Student");
+  await page.getByRole("button", { name: "Delete my account" }).click();
+  await expect(page.getByRole("heading", { name: "Account deleted" })).toBeVisible();
+  expect(sent.filter((s) => s.path === "/auth/account/delete")).toEqual([
+    { path: "/auth/account/delete", origin: base, site: "same-origin", status: 200 }
+  ]);
+  const me = await page.request.get(`${base}/auth/me`);
+  expect(me.status()).toBe(401);
+  await page.context().close();
+});
