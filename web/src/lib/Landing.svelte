@@ -289,7 +289,9 @@ RETURN a.id AS id, a.seq AS seq, q.id AS question_id, a.question_kind AS questio
 ORDER BY seq</pre>
   <p class="prose small">
     The same queries can be run by hand in the database: the dashboard's developer toggle shows
-    the query behind each panel. Read more in the <a href={GRAPH_MODEL_URL}>graph model</a>, the
+    the query behind each panel. For how the graph is the backbone of the whole record — the
+    model, the queries Keystone runs on the sample guide, and what it measured —
+    see <a href="/relate">Built on Relate</a>. Read more in the <a href={GRAPH_MODEL_URL}>graph model</a>, the
     <a href={MCP_DOC_URL}>MCP contract</a> and the <a href={CLIENTS_DOC_URL}>client setup guide</a>.
   </p>
 </section>

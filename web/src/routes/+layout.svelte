@@ -13,7 +13,7 @@
       ? page.url.pathname.slice(0, -1)
       : page.url.pathname
   );
-  const isPublicPage = $derived(["/", "/help", "/privacy"].includes(pathname));
+  const isPublicPage = $derived(["/", "/help", "/privacy", "/relate"].includes(pathname));
 
   // Public pages get the full header and footer; every page gets a Help link. Signed out
   // (public mode), the header offers Sign in; signed in, it shows the person's name and a
@@ -102,6 +102,7 @@
       <a href={RELATE_URL}>Relate</a>
       <a href={HACKATHON_URL}>Hackathon entry</a>
       <a href="/privacy">Privacy</a>
+      <a href="/relate">Built on Relate</a>
       <a href="/help">Help</a>
       <a href="/healthz">/healthz</a>
       <a href={LICENSE_URL}>Apache-2.0 licence</a>

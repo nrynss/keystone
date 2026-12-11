@@ -60,7 +60,7 @@ export const CLIENTS: ClientGuide[] = [
       "Name it, enter the hosted URL below under Connection, choose OAuth, confirm the risk warning, then Create as a plugin and install it.",
       "If creating fails, register the client yourself once (the command is on the help page), then in OAuth advanced settings choose User-Defined OAuth Client, paste the client_id, leave the secret empty, and keep the scope keystone."
     ],
-    check: "Type @ in a prompt, pick the plugin, ask for `progress`, and expand the tool call to see its input and output.",
+    check: "In a fresh chat, select the plugin with `@` and ask it to run the `progress` tool. With the Allow low-risk tools permission, `progress` ran without a tool confirmation on the hosted server on 2026-12-11.",
     copyText: HOSTED_URL,
     copyLabel: "Copy the hosted MCP URL",
     media: "connect-chatgpt-01"

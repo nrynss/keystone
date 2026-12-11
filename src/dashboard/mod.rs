@@ -63,7 +63,7 @@
 //! the `Host` must be the public host, and every route needs a signed-in browser ([`SignIn`]): an
 //! API request without one is 401 `unauthenticated`, a student's dashboard page is redirected to
 //! the sign-in, and static assets (paths with a file extension: they hold no data) are served.
-//! The public pages (`/`, `/help`, `/privacy`, [`is_public_page`]) are served signed-out too: the
+//! The public pages (`/`, `/help`, `/privacy`, `/relate`, [`is_public_page`]) are served signed-out too: the
 //! page itself decides, from `/auth/me`, between the landing page and the signed-in dashboard.
 //! `/` is the landing page for everyone signed in or out (#74); the signed-in list of everyone
 //! lives only at `/operator`, which is indistinguishable from an unknown path for anyone but
@@ -438,12 +438,15 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     res
 }
 
-/// Whether `path` is a public page: the landing page at `/` and the static `/help` and
-/// `/privacy` pages (#46). These are served signed-out in public mode (the page itself decides
-/// between the landing page and the signed-in dashboard from `/auth/me`), and they reveal
-/// nothing about accounts. A trailing slash is the same page.
+/// Whether `path` is a public page: the landing page at `/` and the static `/help`,
+/// `/privacy` (#46) and `/relate` (#75) pages. These are served signed-out in public mode
+/// (the page itself decides between the landing page and the signed-in dashboard from
+/// `/auth/me`), and they reveal nothing about accounts. A trailing slash is the same page.
 fn is_public_page(path: &str) -> bool {
-    matches!(path, "/" | "/help" | "/help/" | "/privacy" | "/privacy/")
+    matches!(
+        path,
+        "/" | "/help" | "/help/" | "/privacy" | "/privacy/" | "/relate" | "/relate/"
+    )
 }
 
 /// Whether `path` is the operator page (`/operator`, #74): the all-students list, linked from
@@ -488,8 +491,9 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
     }
     let path = req.uri().path();
     if is_public_page(path) {
-        // The landing, help and privacy pages hold no student data and are served signed-out;
-        // at `/` the page shows the landing page or the signed-in dashboard from `/auth/me`.
+        // The landing, help, privacy and relate pages hold no student data and are served
+        // signed-out; at `/` the page shows the landing page or the signed-in dashboard
+        // from `/auth/me`.
         return next.run(req).await;
     }
     if path.rsplit('/').next().unwrap_or("").contains('.') && !path.starts_with("/.well-known/") {
@@ -1152,8 +1156,16 @@ mod tests {
     use super::{is_operator_path, is_page_route, is_public_page};
 
     #[test]
-    fn public_pages_are_the_landing_help_and_privacy_routes() {
-        for path in ["/", "/help", "/help/", "/privacy", "/privacy/"] {
+    fn public_pages_are_the_landing_help_privacy_and_relate_routes() {
+        for path in [
+            "/",
+            "/help",
+            "/help/",
+            "/privacy",
+            "/privacy/",
+            "/relate",
+            "/relate/",
+        ] {
             assert!(is_public_page(path), "{path} should be public");
             assert!(!is_page_route(path), "{path} must not require sign-in");
         }
@@ -1162,6 +1174,7 @@ mod tests {
             "/foo",
             "/help/extra",
             "/privacy/x",
+            "/relate/x",
             "/HELP",
             "",
         ] {
