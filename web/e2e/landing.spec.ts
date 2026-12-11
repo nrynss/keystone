@@ -177,5 +177,11 @@ test("the tool reference on /help lists every tool, and the landing page expands
   await expect(how).toContainText("OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)");
   await expect(how).toContainText("WHERE all(p IN prereqs WHERE p.status = 'mastered')");
   await expect(how).toContainText("a.correct AS correct, a.answered_at AS answered_at, a.day AS day");
+  // And none of the earlier invented snippet text is back alongside the verbatim lines:
+  // no unbounded walk, no invented correct filter, no invented day count.
+  const howText = await how.innerText();
+  for (const invented of ["[:REQUIRES*", "*1..", "a.correct = true", "count(DISTINCT a.day"]) {
+    expect(howText, `invented snippet text resurfaced: ${invented}`).not.toContain(invented);
+  }
   await page.context().close();
 });

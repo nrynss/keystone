@@ -1,9 +1,10 @@
 <script lang="ts">
   /**
    * The store schema (docs/graph-model.md), drawn simply: the five node kinds that hold
-   * your study data, and the edges between them. (The Meta and GraphClock nodes hold
-   * store bookkeeping and are not drawn.) Colours are theme tokens only. The same
-   * information is in the list under the diagram for anyone who cannot read the drawing.
+   * your study data, and the edges between them. Three further kinds are not drawn: Meta
+   * and GraphClock hold store bookkeeping, and AnswerKey holds one question's answer key
+   * (reached only through HAS_KEY). Colours are theme tokens only. The same information
+   * is in the list under the diagram for anyone who cannot read the drawing.
    */
   const nodes = [
     { id: "material", label: "Material", x: 12, y: 78 },
@@ -31,7 +32,8 @@
     <title id="schema-title">One Relate file per student: nodes and edges</title>
     <desc id="schema-desc">
       Material, Concept, Question, Answer and MasteryChange nodes — the five kinds that
-      hold your study data; two further nodes hold store bookkeeping only. A concept comes
+      hold your study data; three further kinds are not drawn: two bookkeeping nodes (Meta
+      and GraphClock) and AnswerKey, which holds one question's answer key. A concept comes
       from a material and requires other concepts first. A question tests a concept. An
       answer answers a question. A mastery change records a status change for a concept,
       backed by answering evidence.
@@ -61,11 +63,11 @@
 <ul class="edge-list">
   <li><span class="num">Material</span> — what a topic came from (a chapter, notes, a syllabus).</li>
   <li><span class="num">Concept</span> — a topic; it <span class="num">requires</span> earlier topics first.</li>
-  <li><span class="num">Question</span> — tests one concept; its answer key is stored with it and shown only after an answer.</li>
+  <li><span class="num">Question</span> — tests one concept; its answer key is held in an <span class="num">AnswerKey</span> node and shown only after an answer.</li>
   <li><span class="num">Answer</span> — answers a question, exactly as given.</li>
   <li><span class="num">MasteryChange</span> — a status change for a concept, backed by the answers that caused it (the <span class="num">EVIDENCE</span> edge).</li>
 </ul>
-<p class="note">Two more node kinds hold store bookkeeping only (counts and the schema version) and are not drawn: <span class="num">Meta</span> and <span class="num">GraphClock</span>.</p>
+<p class="note">Three more node kinds are not drawn: <span class="num">Meta</span> (the store's schema version, embedding contract, time zone and counters) and <span class="num">GraphClock</span> (bumped on every graph change) hold bookkeeping, and <span class="num">AnswerKey</span> holds one question's answer key, reached only through its <span class="num">HAS_KEY</span> edge.</p>
 
 <style>
   .diagram-scroll {
