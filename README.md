@@ -2,6 +2,40 @@
 
 Keystone is an AI-chat study guide that uses a Relate graph to track what a student has mastered and what they should study next.
 
+**[Try it at keystone.nryn.dev](https://keystone.nryn.dev)** · **[Watch the 2-minute demo](https://www.youtube.com/watch?v=QgnVWNNPsdo)** ·
+**[How to use it](#try-it)** · **[Download v0.1.0](https://github.com/nrynss/keystone/releases/tag/v0.1.0)** ·
+**[Built on Relate](https://keystone.nryn.dev/relate)**
+
+[![Keystone demo video: one study graph, every AI](docs/media/demo/video-thumbnail.jpg)](https://www.youtube.com/watch?v=QgnVWNNPsdo)
+
+## Demo
+
+The [demo video](https://www.youtube.com/watch?v=QgnVWNNPsdo) (1:57) follows one Binary lesson
+through three AI clients and one Relate graph.
+
+| | |
+| --- | --- |
+| ![ChatGPT reads the record Claude built and draws the same topic map](docs/media/demo/chatgpt-same-record.jpg) | ![The dashboard map and one answer history from Claude and Grok](docs/media/demo/dashboard-map-history.jpg) |
+| ChatGPT picks up the record Claude built and draws the same map. | The dashboard: the topic map and one history with answers from both Claude and Grok. |
+| ![A wrong answer marks Fractions for practice and rings every topic built on it](docs/media/demo/slip-marks-dependents.jpg) | ![Architecture: every client talks MCP to one Rust server with Relate embedded](docs/media/demo/architecture.jpg) |
+| One wrong answer on Fractions: every topic built on it gets a red "worth rechecking" ring. | Every client talks MCP to one Rust server with Relate embedded, one `.rl` file per student. |
+
+## Where the idea came from: Lambo
+
+Keystone is the study-side twin of [Lambo](https://github.com/nrynss/lambo), my shared graph
+memory for coding agents. The paper is *Lambo: A Living Topological Memory Substrate for
+Multi-Agent Software Development*
+([DOI 10.5281/zenodo.22701169](https://doi.org/10.5281/zenodo.22701169),
+[web edition](https://nrynss.github.io/lambo-paper/), [source](https://github.com/nrynss/lambo-paper)).
+
+Lambo has two rules: many agents write to one typed graph, so no agent's context dies with its
+session; and a concept becomes canonical only when structural evidence earns it, never because an
+agent declares it important. Keystone applies both to a student. Every AI writes to one Relate graph
+per student, and a topic is mastered only when the evidence earns it (different questions, on three
+separate days), never because a model says so. Lambo's dependency and invalidation edges became
+Keystone's prerequisites and "worth rechecking" marks. The coding agents that built Keystone shared
+their project memory through Lambo while doing it.
+
 ## Use case
 
 A student studies a chapter with their AI chat client over MCP. The client uses Keystone's tools
@@ -190,8 +224,12 @@ target/debug/keystone export --without-keys samples/algebra.rl "$export_dir/alge
   - *Media:* ElevenLabs text-to-speech for the demo video's narration. Claude Code wrote the
     scripts that recorded and rendered the demo video.
 
-  Claude Code also reproduced an upstream Relate performance issue:
-  [Relate issue #1424](https://github.com/relatedb/relate/issues/1424).
+- **Upstream Relate issues** found while building Keystone, reproduced and reported:
+  [#1424](https://github.com/relatedb/relate/issues/1424) (`OPTIONAL MATCH` with an unbounded
+  variable-length pattern slowed with store size; closed),
+  [#1706](https://github.com/relatedb/relate/issues/1706) (open a writable store only if it exists),
+  [#1707](https://github.com/relatedb/relate/issues/1707) (hybrid `SEARCH` with `COMBINE ... USING WRRF`),
+  [#1708](https://github.com/relatedb/relate/issues/1708) (a parameter as a variable-length bound).
 
 Work is tracked on the [Keystone project board](https://github.com/users/nrynss/projects/1).
 
