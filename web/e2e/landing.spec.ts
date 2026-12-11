@@ -215,6 +215,11 @@ const TOOL_NAMES = [
 test("the tool reference on /help lists every tool, and the landing page expands to all of them", async () => {
   test.setTimeout(120_000);
   const page = await themedPage("light", 1280);
+  await page.goto(`${base}/help#client-guides`);
+  await expect(page.locator("#client-guides")).toContainText("Client Identifier Metadata Document (CIMD)");
+  await expect(page.locator("#troubleshooting")).toContainText("read-only progress");
+  await expect(page.locator("#troubleshooting")).not.toContainText("Register the client yourself");
+  await expect(page.locator("#troubleshooting")).not.toContainText("User-Defined OAuth Client");
   await page.goto(`${base}/help#tools`);
   await expect(page.getByRole("heading", { name: "Tool reference" })).toBeVisible();
   for (const name of TOOL_NAMES) {

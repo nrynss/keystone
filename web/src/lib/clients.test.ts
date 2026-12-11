@@ -97,6 +97,15 @@ describe("connect guide cards against docs/clients.md", () => {
     }
   });
 
+  it("uses the verified ChatGPT CIMD setup without manual registration", () => {
+    const chatgpt = CLIENTS.find((c) => c.id === "chatgpt")!;
+    expect(chatgpt.steps.join(" ")).toContain("Client Identifier Metadata Document (CIMD)");
+    expect(chatgpt.note).toContain("2026-12-11");
+    expect(chatgpt.check).toContain("`progress`");
+    expect(chatgpt.steps.join(" ")).not.toMatch(/register the client yourself|User-Defined OAuth Client/i);
+    expect(CLIENTS.find((c) => c.id === "gemini")!.status).toBe("parked");
+  });
+
   it("uses the hosted URL the docs use", () => {
     expect(HOSTED_URL).toBe("https://keystone.nryn.dev/mcp");
     expect(clientsMd).toContain(HOSTED_URL);

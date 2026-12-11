@@ -54,11 +54,11 @@ export const CLIENTS: ClientGuide[] = [
     name: "ChatGPT",
     where: "On the web, over a remote connector (Plugins)",
     status: "connected",
-    note: "Connected on the web on 2026-12-10, using a client you register yourself: dynamic registration currently fails inside ChatGPT (see the help page).",
+    note: "Connected on the web on 2026-12-11 using CIMD; sign-in and the read-only progress tool worked on the hosted server.",
     steps: [
       "On the web choose Plugins, then +, then Add custom MCP server.",
-      "Name it, enter the hosted URL below under Connection, choose OAuth, confirm the risk warning, then Create as a plugin and install it.",
-      "If creating fails, register the client yourself once (the command is on the help page), then in OAuth advanced settings choose User-Defined OAuth Client, paste the client_id, leave the secret empty, and keep the scope keystone."
+      "Enter the hosted URL below as the server URL and choose OAuth.",
+      "In Advanced OAuth settings, confirm Registration method is Client Identifier Metadata Document (CIMD). Review the risk notice, select Create as a plugin, then complete Keystone sign-in and consent."
     ],
     check: "In a fresh chat, select the plugin with `@` and ask it to run the `progress` tool. With the Allow low-risk tools permission, `progress` ran without a tool confirmation on the hosted server on 2026-12-11.",
     copyText: HOSTED_URL,
