@@ -88,11 +88,12 @@ target=x86_64-unknown-linux-gnu        # or aarch64-apple-darwin
 base=https://github.com/nrynss/keystone/releases/download/$version
 curl -fsSLO "$base/keystone-$version-$target.tar.gz"
 curl -fsSLO "$base/keystone-$version-$target.tar.gz.sha256"
-shasum -a 256 -c "keystone-$version-$target.tar.gz.sha256"   # or: sha256sum -c …
-tar -xzf "keystone-$version-$target.tar.gz"
-demo_data=$(mktemp -d)
-curl -fsSL -o "$demo_data/demo.rl" "https://raw.githubusercontent.com/nrynss/keystone/$version/samples/algebra.rl"
-"keystone-$version-$target/keystone" serve --http --data "$demo_data" --embedder none
+# Stop here if the checksum does not match (on Linux, sha256sum -c works too).
+shasum -a 256 -c "keystone-$version-$target.tar.gz.sha256" \
+  && tar -xzf "keystone-$version-$target.tar.gz" \
+  && demo_data=$(mktemp -d) \
+  && curl -fsSL -o "$demo_data/demo.rl" "https://raw.githubusercontent.com/nrynss/keystone/$version/samples/algebra.rl" \
+  && "keystone-$version-$target/keystone" serve --http --data "$demo_data" --embedder none
 ```
 
 On macOS, if Gatekeeper refuses the downloaded binary, run
@@ -118,13 +119,16 @@ target/debug/keystone serve --http --data "$demo_data" --embedder none
 
 Open the demo student. The guide has 13 concepts and 276 recorded answers. Select **Decimals**
 to see **Fractions** among its prerequisites. The same dashboard shows study recommendations,
-mastery history, and the evidence log. Stop the local server with Ctrl-C. [Open the demo dashboard](http://127.0.0.1:7878/students/demo)
+mastery history, and the evidence log. [Open the demo dashboard](http://127.0.0.1:7878/students/demo)
 
 The sample walkthrough runs on loopback with local data and needs no AI account or API key.
-To study in chat against the local server, connect an MCP-capable client to
-`http://127.0.0.1:7878/students/demo/mcp` (no sign-in on loopback), or have the client start
-`keystone serve --stdio --student demo --data "$demo_data"` itself. The AI provider, model and
-any API key are set in that client, never in Keystone. [MCP setup](docs/mcp.md) · [Client setup guide](docs/clients.md)
+To study in chat against the local server, leave it running and connect an MCP-capable client to
+`http://127.0.0.1:7878/students/demo/mcp` (no sign-in on loopback). Or stop it with Ctrl-C and
+let the client start Keystone itself over stdio, with absolute paths, because clients start it
+from a directory you do not choose:
+`/absolute/path/to/keystone serve --stdio --student demo --data /absolute/path/to/demo-data`.
+The AI provider, model and any API key are set in that client, never in Keystone. Stop the
+server with Ctrl-C when you are done. [MCP setup](docs/mcp.md) · [Client setup guide](docs/clients.md)
 
 ## Where the data lives
 
