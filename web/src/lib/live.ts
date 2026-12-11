@@ -22,6 +22,17 @@ export interface LiveOptions {
   answerLimit?: number;
 }
 
+/**
+ * Whether background work may fetch now (#87): only a visible tab polls or refetches on
+ * events. A hidden tab's snapshot would not be seen, and several open tabs polling in
+ * lockstep multiply the server's read load for nothing; the page refetches the moment the
+ * tab becomes visible again (`visibilitychange` in the component), and the event stream's
+ * catch-up covers anything missed meanwhile.
+ */
+export function shouldPollNow(visibilityState: string): boolean {
+  return visibilityState === "visible";
+}
+
 export interface Live {
   /** The Chaaya event stream. Attach it with `attach(stream)` from `@nrynss/chaaya/svelte`. */
   stream: EventStream;
@@ -75,18 +86,44 @@ export function createLive(options: LiveOptions): Live {
     }
   }
 
+  /** Whether a background fetch may run now: visible tabs only (#87); no document: allowed. */
+  const visibleNow = (): boolean =>
+    typeof document === "undefined" || shouldPollNow(document.visibilityState);
+
   function schedule(): void {
     if (disposed || timer !== undefined) return;
+    // A hidden tab does not refetch on events (#87): becoming visible refetches then.
+    if (!visibleNow()) return;
     timer = setTimeout(() => {
       timer = undefined;
+      // Armed while visible but fired after hiding: still no fetch in a hidden tab.
+      if (disposed || !visibleNow()) return;
       void refresh();
     }, debounceMs);
+  }
+
+  // Cancel a debounce armed while visible the moment the tab hides, rather than letting
+  // it fire (the callback guard above is the backstop). Becoming visible again refetches
+  // via the component's own visibilitychange listener, and the stream's catch-up below
+  // covers a reconnect; neither needs this module to listen for the visible side.
+  function onVisibilityChange(): void {
+    if (!visibleNow() && timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
   }
 
   const stream = createEventStream(client.eventsUrl(student), {
     events: ["change", "resync"],
     onFrame: schedule,
-    catchUp: refresh
+    // A reconnect in a hidden tab refetches nothing (#87): becoming visible refetches
+    // then, and the stream's next (re)open catch-up covers anything after that.
+    catchUp: async () => {
+      if (visibleNow()) await refresh();
+    }
   });
 
   return {
@@ -97,6 +134,9 @@ export function createLive(options: LiveOptions): Live {
       generation += 1;
       clearTimeout(timer);
       timer = undefined;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       inflight?.abort();
       stream.close();
     }

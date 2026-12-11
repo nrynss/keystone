@@ -93,6 +93,35 @@ closing that tiny window requires an upstream flag.
 Relate is synchronous, so each request runs in `spawn_blocking`; no connection is held across an
 `.await`.
 
+### Read performance, and the slow-request log (#87)
+
+A public-mode API request passes four stages: the session viewer lookup, the account-admission
+lease (a *shared*, non-blocking file lock: readers never wait on it or each other; only account
+deletion takes it exclusively, #83), the store open/connect, and the query itself. The last two
+run on blocking threads with a fresh connection per request, and nothing in the path serialises
+same-student reads — measured concurrently they scale with cores. When a whole request takes
+over 500 ms the guard logs `slow dashboard request` at `info` with `total_ms` and the per-stage
+`viewer_ms`, `admission_ms`, `check_ms` (the request-budget check), `open_ms` (store
+open/connect, recorded even when the open fails) and `query_ms`, so a burst can be attributed
+to a stage from the log alone.
+
+The panels handler evaluates every concept's mastery checklist. Each evaluation needs the
+concept's *subject start* (the earliest answer in its subject, for the spread gate), and that
+scan is O(answers in the subject): reading it per concept made `/panels` O(concepts × answers)
+— on a 133-concept synthetic store, 1.15 s of a 1.16 s request, and several tabs refreshing
+together queued seconds behind seconds on a 2-core box. `mastery::SubjectStarts` now reads each
+subject's start once per snapshot (the dashboard panels and `apply_due_reviews` share one cache
+per request/transaction; the reports are unchanged, as a subject start depends only on stored
+answers), which brought that store's `/panels` to ~105 ms solo and ~230 ms worst under a
+12-request mixed burst on 2 cores. `tests/it/dashboard_perf.rs` is the regression test; with
+`DASHBOARD_PERF_STORE` pointing at a copied production `.rl` it runs the same burst against a
+real store (`DASHBOARD_PERF_LOG=1` turns the stage logs on).
+
+The page polls only while its tab is visible (#87): the minute clock refresh and event-driven
+refetches are skipped in a hidden tab (`shouldPollNow` in `web/src/lib/live.ts`), and becoming
+visible again refetches immediately. Several open tabs therefore no longer multiply this work
+in lockstep; the visible tab still refreshes on every change event, reconnect, and minute tick.
+
 Requests whose `Host` header is missing, empty, duplicated, has a non-numeric or out-of-range
 port, or is not `localhost`, `127.0.0.1` or `[::1]` get 403 (DNS rebinding). There is
 no CORS header. Responses carry `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`
@@ -137,7 +166,8 @@ index.html`) on `@nrynss/chaaya` 0.6: `createApi` with a `parseError` for our er
 snapshot on every open, `reactive`/`attach`, the three-state `theme`, and the token contract with
 Keystone's own values in `web/src/app.css`. Answers are rendered as text only. The page keeps
 that subscription (`web/src/lib/live.ts`): every rebuilt panel below still refreshes on a change
-event, on reconnect, and once a minute so newly due reviews appear.
+event, on reconnect, and once a minute so newly due reviews appear — while the tab is visible;
+a hidden tab polls nothing and refetches on becoming visible (#87, see "Read performance").
 
 ### Order on the page
 

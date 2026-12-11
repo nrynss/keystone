@@ -2,7 +2,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { page } from "$app/state";
   import { attach, reactive } from "@nrynss/chaaya/svelte";
-  import { createLive, type Snapshot } from "./live";
+  import { createLive, shouldPollNow, type Snapshot } from "./live";
   import {
     ASSISTANT_CTA,
     DEV_DETAILS_KEY,
@@ -121,9 +121,21 @@
   // The first read does not wait for the stream: if the stream is refused (an unknown student)
   // there is no catch-up, and the page must still say why. A newer refresh supersedes this one.
   void live.refresh();
-  // Time alone can make a review due, without a write or an SSE event.
-  const clockRefresh = setInterval(() => void live.refresh(), 60_000);
-  onDestroy(() => { clearInterval(clockRefresh); live.dispose(); });
+  // Time alone can make a review due, without a write or an SSE event. A hidden tab does
+  // not poll (#87): with several tabs open their minute ticks would otherwise land on the
+  // server together. Becoming visible again refetches at once instead.
+  const clockRefresh = setInterval(() => {
+    if (shouldPollNow(document.visibilityState)) void live.refresh();
+  }, 60_000);
+  const onVisibilityChange = () => {
+    if (shouldPollNow(document.visibilityState)) void live.refresh();
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  onDestroy(() => {
+    clearInterval(clockRefresh);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    live.dispose();
+  });
   const stream = reactive(live.stream);
 
   // Read the detail again when another concept is chosen (the stream's own open covers the first).
