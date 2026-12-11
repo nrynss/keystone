@@ -418,28 +418,34 @@ rolled out the backup-enabled service. The first hosted snapshot was `20261211T1
 `/healthz` reported a successful snapshot and zero failures. The hourly
 `keystone-backup.timer` was active. The encrypted object was fetched back from the private
 EU R2 bucket and restored on a recovery machine with the private age identity off-host.
-`scripts/restore.sh` verified the manifest and files in **0.11 seconds**. A loopback study-mode
-MCP server opened the restored study data; its `progress` counts matched live, and `why` for an
-existing practising topic matched prerequisites, status, evidence and blocking. The real record
-contained no mastered topic, so a separate synthetic mastered-history round trip checked the
-same tools and matched. A second scratch server used public mode bound only to loopback, opened
-the restored auth store, and passed a Host-checked `/healthz` request. It used dummy GitHub
-client credentials; no external provider login was attempted. This is one point-in-time test,
-not a guarantee that every future backup will restore. The hosted throwaway-account deletion
-check still awaits the one-time sign-in code and is not claimed here.
+`scripts/restore.sh` verified the manifest and files in **0.11 seconds**. For the historical
+comparison, an authorized private check used the same identity against live and restored study
+data; `progress` counts matched, and `why` for an existing practising topic matched
+prerequisites, status, evidence and blocking. The identity and requests were not included in this
+record. The real record contained no mastered topic, so a separate synthetic mastered-history
+round trip checked the same tools and matched. A second scratch server used public mode bound
+only to loopback, opened the restored auth store, and passed a Host-checked `/healthz` request.
+It used dummy GitHub client credentials; no external provider login was attempted. This is one
+point-in-time test, not a guarantee that every future backup will restore. The hosted
+throwaway-account deletion check still awaits the one-time sign-in code and is not claimed here.
 
-The following sanitized procedure shows how to repeat the check. Choose a currently retained
+The following sanitized procedure shows how to restore a currently retained object. Choose a
 snapshot ID and supply the private R2 curl configuration and age identity on the recovery
 machine; do not print credentials or publish the restored files. The scratch target must not
 exist. A private temporary directory holds the encrypted archive and restored data. The curl
 configuration supplies the bucket-scoped credentials, as in the uploader; `R2_ENDPOINT` is the
-EU endpoint and `R2_BUCKET` the private bucket. The historical first hosted snapshot was
+EU endpoint and `R2_BUCKET` the private bucket. For tool comparisons, use a synthetic or
+operator-controlled fixture snapshot and its fixture identity. A comparison against hosted
+personal data requires explicit authorization and the same identity on live and restored data;
+keep the identity and all requests private. The historical first hosted snapshot was
 `20261211T144024Z`; it may no longer be retained.
 
-```sh
+```bash
+# Bash is required for the `time` reserved word below.
 umask 077
 work=$(mktemp -d)
 snapshot=${SNAPSHOT_ID:?set an ID for a currently retained snapshot}
+student=${STUDY_ID:?set an identity present in the restored data}
 archive="$work/snapshot.tar.age"
 scratch_data="$work/restored"
 curl --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' \
@@ -447,21 +453,28 @@ curl --fail --silent --show-error --aws-sigv4 'aws:amz:auto:s3' \
   "$R2_ENDPOINT/$R2_BUCKET/$snapshot.tar.age" -o "$archive"
 time env AGE_IDENTITY="$RECOVERY_IDENTITY" KEYSTONE_BIN="$KEYSTONE_BIN" \
   scripts/restore.sh "$archive" "$scratch_data"
-# Run this in one terminal; use a local MCP client pointed at http://127.0.0.1:7878/mcp.
-"$KEYSTONE_BIN" serve --http --data "$SCRATCH_DATA" --addr 127.0.0.1:7878
+# Run in one terminal; point a local MCP client at the exact student-scoped loopback URL.
+"$KEYSTONE_BIN" serve --http --data "$scratch_data" --addr 127.0.0.1:7878
 ```
 
-Use only sanitized/operator-controlled fixtures when comparing `progress` and `why`; do not
-include student identifiers, topic names, or request contents in logs or the rollout record.
+Use a local MCP client at
+`http://127.0.0.1:7878/students/$student/mcp` and only sanitized/operator-controlled fixture
+data for repeat comparisons. Do not include student identifiers, topic names, or request
+contents in logs or the rollout record. Any repeat of the historical live comparison requires
+explicit authorization and the same identity on both sides; keep that identity and all requests
+private and out of the record.
+
 After stopping the loopback study server, start a second scratch instance in public mode to check
-that the auth store opens. Use the test Host value `keystone.nryn.dev` and dummy provider
-credentials; the service is bound only to loopback, and no provider login is performed:
+that the auth store opens. Pass the restored data directory explicitly. Use the test Host value
+`keystone.nryn.dev` and dummy provider credentials; the service is bound only to loopback, and
+no provider login is performed:
 
 ```sh
 KEYSTONE_GITHUB_CLIENT_ID=dummy-client-id \
 KEYSTONE_GITHUB_CLIENT_SECRET=dummy-client-secret \
   "$KEYSTONE_BIN" serve --http --public-host keystone.nryn.dev \
-    --auth-store "$scratch_data/.auth/auth.rl" --addr 127.0.0.1:7879 \
+    --data "$scratch_data" --auth-store "$scratch_data/.auth/auth.rl" \
+    --addr 127.0.0.1:7879 \
     --client-ip-header none
 ```
 
