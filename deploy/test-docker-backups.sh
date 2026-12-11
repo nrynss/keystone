@@ -21,6 +21,7 @@ if [[ $1 == run && ${2:-} == --rm ]]; then
   exit 1
 fi
 if [[ $1 == stop ]]; then
+  [[ ${STOP_FAIL:-0} == 1 ]] && exit 1
   touch "$STOP_STATE"
   if [[ ${MARKER_ON_STOP:-0} == 1 ]]; then mkdir -p "$DATA_DIR/.deletions"; touch "$DATA_DIR/.deletions/gh-42"; fi
   exit
@@ -55,7 +56,7 @@ assert_absent() {
   fi
 }
 export PATH="$tmp/bin:$PATH" ENV_FILE="$tmp/env" DATA_DIR="$tmp/data" SECRETS_DIR="$tmp/secrets"
-export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state" STOP_STATE="$tmp/stopped" START_STATE="$tmp/started" REMOVE_STATE="$tmp/removed" MARKER_ON_STOP=0
+export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state" STOP_STATE="$tmp/stopped" START_STATE="$tmp/started" REMOVE_STATE="$tmp/removed" MARKER_ON_STOP=0 STOP_FAIL=0
 export SUPPORT=yes
 "$repo/deploy/docker-run.sh" > /dev/null
 assert_absent '--backup-dir' "$DOCKER_CALLS"
@@ -112,5 +113,17 @@ grep -q 'appeared while stopping' "$tmp/racing-marker.log"
 }
 MARKER_ON_STOP=0
 rm "$DATA_DIR/.deletions/gh-42"
+STOP_FAIL=1
+rm -f "$STOP_STATE" "$START_STATE" "$REMOVE_STATE" "$DOCKER_CALLS"
+if "$repo/deploy/docker-run.sh" >"$tmp/stop-failed.log" 2>&1; then
+  echo 'replacement continued after docker stop failed' >&2
+  exit 1
+fi
+grep -q 'could not stop' "$tmp/stop-failed.log"
+[[ ! -e $REMOVE_STATE && ! -e $DOCKER_CALLS && -e $RUN_STATE ]] || {
+  echo 'failed stop removed or replaced the existing container' >&2
+  exit 1
+}
+STOP_FAIL=0
 printf 'BACKUP_ENABLED=1\nBACKUP_ENABLED=0\n' > "$BACKUP_CONFIG"
 if "$repo/deploy/docker-run.sh" > /dev/null 2>&1; then echo 'duplicate opt-in was accepted' >&2; exit 1; fi

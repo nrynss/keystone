@@ -182,7 +182,10 @@ done
 
 if docker container inspect "${NAME}" >/dev/null 2>&1; then
   echo "Replacing the running ${NAME} container"
-  docker stop --time 30 "${NAME}" >/dev/null || true
+  if ! docker stop --time 30 "${NAME}" >/dev/null; then
+    echo "error: could not stop ${NAME}; keeping the existing container and aborting replacement" >&2
+    exit 1
+  fi
   if (( ! image_supports_backup )) && has_pending_deletion_marker; then
     echo "error: a deletion marker appeared while stopping ${NAME}; keeping and restarting the existing deletion-aware container" >&2
     docker start "${NAME}" >/dev/null || echo "error: could not restart ${NAME}; it remains available for manual recovery" >&2
