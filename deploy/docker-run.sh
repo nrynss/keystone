@@ -9,7 +9,7 @@
 #   IMAGE          image to run; pin it by digest            (required)
 #   PUBLIC_HOST    the public host name                      (keystone.nryn.dev)
 #   EMAIL_FROM     sender for email sign-in, used only when the Resend key file exists
-#                                                            (Keystone <sign-in@mail.nryn.dev>)
+#                                                            (Keystone <sign-in@send.nryn.dev>)
 #   CIMD_ORIGINS   space-separated --cimd-origin prefixes    (none: CIMD off, DCR only)
 #   DATA_DIR       store directory, mounted at /data         (/srv/keystone/data)
 #   ENV_FILE       container environment, mode 0600          (/etc/keystone/env)
@@ -29,7 +29,7 @@ set -euo pipefail
 
 IMAGE="${IMAGE:?set IMAGE, e.g. ghcr.io/nrynss/keystone@sha256:<digest>}"
 PUBLIC_HOST="${PUBLIC_HOST:-keystone.nryn.dev}"
-EMAIL_FROM="${EMAIL_FROM:-Keystone <sign-in@mail.nryn.dev>}"
+EMAIL_FROM="${EMAIL_FROM:-Keystone <sign-in@send.nryn.dev>}"
 CIMD_ORIGINS="${CIMD_ORIGINS:-}"
 DATA_DIR="${DATA_DIR:-/srv/keystone/data}"
 ENV_FILE="${ENV_FILE:-/etc/keystone/env}"

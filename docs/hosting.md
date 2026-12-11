@@ -39,12 +39,16 @@ file on the box (below). It belongs nowhere else.
 Email sign-in is optional. It is on only when both the key file and `--email-from` are set, and
 `docker-run.sh` sets the flag only when the key file exists.
 
-1. In Resend, add the sending domain `mail.nryn.dev`. Add the SPF, DKIM and DMARC records Resend
-   lists to Cloudflare DNS. These are DNS-only records, not proxied. Wait until Resend shows the
-   domain as verified.
+1. The sending domain is `send.nryn.dev`, already verified in Resend and shared with another of
+   the owner's apps (its DKIM record is `resend._domainkey.send.nryn.dev`, SPF and MX on
+   `send.send.nryn.dev`). Both apps count against the same Resend account's daily sending limit.
+   A fresh setup would add its own sending domain and the SPF, DKIM and DMARC records Resend
+   lists, as DNS-only records in Cloudflare.
 2. Create an API key with *Sending access* for that domain only. Put it straight into
-   `/etc/keystone/secrets/resend-api-key` on the box.
-3. The sender is `Keystone <sign-in@mail.nryn.dev>` (`EMAIL_FROM` in `docker-run.sh`).
+   `/etc/keystone/secrets/resend-api-key` on the box. (As deployed on 2026-12-11, the box holds
+   the other app's existing key. Replacing it with a Keystone-only sending key limits what a
+   compromise of the box could do in the Resend account.)
+3. The sender is `Keystone <sign-in@send.nryn.dev>` (`EMAIL_FROM` in `docker-run.sh`).
 4. Resend's free plan sends 100 emails a day, which is Keystone's default
    `email_sends_per_day`. If the plan allows more, raise it with
    `KEYSTONE_LIMITS=email_sends_per_day=N`. The count is kept in memory, so a restart resets it.

@@ -488,11 +488,11 @@ the background send, which is not retried.
 
 **Configuration.** Email sign-in is **on only when both** an API key (`KEYSTONE_RESEND_API_KEY`,
 or a file named by `KEYSTONE_RESEND_API_KEY_FILE`) **and** `--email-from` (such as
-`Keystone <sign-in@mail.nryn.dev>`) are set; one without the other is a startup error. Neither is
+`Keystone <sign-in@send.nryn.dev>`) are set; one without the other is a startup error. Neither is
 in the repository. Public mode needs at least one sign-in method (GitHub or email); with email
 alone the choice page has only the email form, and the GitHub routes are 404.
 
-**Owner setup, not done by Keystone or an agent:** the sending domain (`mail.nryn.dev` in the
+**Owner setup, not done by Keystone or an agent:** the sending domain (`send.nryn.dev` in the
 example) must be **verified in Resend**, which means adding the DNS records Resend lists (SPF,
 DKIM and, recommended, DMARC) in **Cloudflare DNS** for nryn.dev, and creating a sending-only
 API key. Until the domain is verified, Resend refuses the sends (they are logged as "email
@@ -641,7 +641,7 @@ first and last sign-in) are kept.
 | GitHub OAuth app client id | `KEYSTONE_GITHUB_CLIENT_ID` |
 | GitHub OAuth app secret | `KEYSTONE_GITHUB_CLIENT_SECRET`, or a file: `KEYSTONE_GITHUB_CLIENT_SECRET_FILE` or `--github-client-secret-file PATH` (for container secrets) |
 | Resend API key (email sign-in) | `KEYSTONE_RESEND_API_KEY`, or a file: `KEYSTONE_RESEND_API_KEY_FILE` |
-| Email sender | `--email-from 'Keystone <sign-in@mail.nryn.dev>'` (a domain verified in Resend). Email sign-in is on only with both this and the key |
+| Email sender | `--email-from 'Keystone <sign-in@send.nryn.dev>'` (a domain verified in Resend). Email sign-in is on only with both this and the key |
 | Auth store | `--auth-store PATH` (default `<data>/.auth/auth.rl`) |
 | CIMD prefixes | `--cimd-origin https://claude.ai/oauth/` (repeatable; a URL prefix ending in `/`, or a bare origin; default none) |
 | Allowlist | `--allow-github-id ID`, `--allow-github-login LOGIN` (both repeatable), `--allow-github-file PATH` (one entry per line, `#` comments), or `KEYSTONE_ALLOW_GITHUB` (comma separated) and `KEYSTONE_ALLOW_GITHUB_FILE`. A number is an id; anything else a login. Email entries: `--allow-email ADDRESS` or `--allow-email @DOMAIN` (repeatable), or `KEYSTONE_ALLOW_EMAIL` (comma separated). Default: none, which means **open sign-up** |
