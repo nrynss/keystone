@@ -62,10 +62,10 @@ jobs:
           chmod 644 ~/.ssh/known_hosts
           ssh_opts=(-i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes)
 
-          ssh "${ssh_opts[@]}" "$target" "install -m 755 -d /srv/keystone/deploy"
-          scp "${ssh_opts[@]}" deploy/docker-run.sh deploy/redeploy.sh "$target:/srv/keystone/deploy/"
+          ssh "${ssh_opts[@]}" "$target" "install -m 755 -d /srv/keystone/deploy /srv/keystone/deploy/.incoming"
+          scp "${ssh_opts[@]}" deploy/docker-run.sh deploy/redeploy.sh deploy/backup-upload.sh deploy/keystone-backup.service deploy/keystone-backup.timer "$target:/srv/keystone/deploy/.incoming/"
           ssh "${ssh_opts[@]}" "$target" \
-            "chmod 755 /srv/keystone/deploy/docker-run.sh /srv/keystone/deploy/redeploy.sh && CIMD_ORIGINS=https://chatgpt.com/oauth/ /srv/keystone/deploy/redeploy.sh '$DIGEST' 2>&1" \
+            "set -e; for f in docker-run.sh redeploy.sh backup-upload.sh; do install -m 755 /srv/keystone/deploy/.incoming/\$f /srv/keystone/deploy/\$f.new; mv -f /srv/keystone/deploy/\$f.new /srv/keystone/deploy/\$f; done; for f in keystone-backup.service keystone-backup.timer; do install -m 644 /srv/keystone/deploy/.incoming/\$f /srv/keystone/deploy/\$f.new; mv -f /srv/keystone/deploy/\$f.new /srv/keystone/deploy/\$f; install -m 644 /srv/keystone/deploy/\$f /etc/systemd/system/\$f.new; mv -f /etc/systemd/system/\$f.new /etc/systemd/system/\$f; done; systemctl daemon-reload; CIMD_ORIGINS=https://chatgpt.com/oauth/ /srv/keystone/deploy/redeploy.sh '$DIGEST' 2>&1" \
             | tee deploy.log
 
       - name: Summary

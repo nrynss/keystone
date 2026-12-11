@@ -2,6 +2,7 @@
 # Upload completed local snapshots as individually encrypted archives. Run as the backup user.
 set -euo pipefail
 umask 077
+[[ ${BACKUP_ENABLED:-0} == 1 ]] || { echo "backup upload is not enabled" >&2; exit 1; }
 : "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}" "${R2_ENDPOINT:?}" "${R2_BUCKET:?}" "${AGE_RECIPIENT:?}"
 BACKUP_DIR=${BACKUP_DIR:-/srv/keystone/backups}
 [[ $R2_ENDPOINT =~ ^https://[a-z0-9]+\.eu\.r2\.cloudflarestorage\.com$ ]] || { echo 'invalid EU R2 endpoint' >&2; exit 1; }

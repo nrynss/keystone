@@ -29,9 +29,13 @@ done
 exit 1
 MOCK
 chmod +x "$tmp/bin/"*
+export BACKUP_ENABLED=1
 export PATH="$tmp/bin:$PATH" BACKUP_DIR="$tmp/backups" R2_ACCESS_KEY_ID=access R2_SECRET_ACCESS_KEY=secret
 export R2_ENDPOINT=https://abc.eu.r2.cloudflarestorage.com R2_BUCKET=keystone-backups AGE_RECIPIENT=age1test
 export CALLS="$tmp/calls" UPLOAD="$tmp/upload" HEAD_STATUS=404
+export BACKUP_ENABLED=0
+if "$repo/deploy/backup-upload.sh"; then echo 'disabled upload was accepted' >&2; exit 1; fi
+export BACKUP_ENABLED=1
 "$repo/deploy/backup-upload.sh"
 [[ $(wc -l < "$CALLS") == 1 ]]
 tar -tf "$UPLOAD" | grep -q "$name/student.rl"

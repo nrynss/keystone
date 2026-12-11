@@ -354,8 +354,9 @@ off-box restore has not yet been performed.
 ### Staged off-box uploader
 
 `deploy/backup-upload.sh` and `deploy/keystone-backup.{service,timer}` are staging
-artifacts; the timer is not installed or enabled by deployment. Do not enable it until
-the snapshot and restore path has been reviewed and verified on real data. The configured
+artifacts; deployment installs and updates the uploader and systemd units but does not
+enable or start the timer. Do not enable it until the snapshot and restore path has been
+reviewed and verified on real data. The configured
 EU R2 bucket has a 14-day lifecycle, but an end-to-end upload and restore has not yet
 been demonstrated.
 
@@ -364,12 +365,25 @@ credentials and EU endpoint from `/etc/keystone/secrets/r2-backup` and the publi
 from `/etc/keystone/backup.conf`:
 
 ```ini
+BACKUP_ENABLED=1
 AGE_RECIPIENT=age1...public-key...
-# Optional; defaults to /srv/keystone/backups:
-# BACKUP_DIR=/srv/keystone/backups
 ```
 
-Keep the age private identity off the server. The service runs as uid/gid 65532, which must
+Install this public configuration as a root-owned regular `/etc/keystone/backup.conf`, mode
+0644 or 0600. Without the explicit `BACKUP_ENABLED=1`, neither the server nor uploader
+starts backup work. On the next deploy, the server uses `/srv/keystone/backups` (created
+mode 0700, owned by 65532) and takes snapshots with a daily interval and 14-date retention.
+The uploader reads the same directory. After review, install `age` and explicitly enable
+the already-installed timer with `systemctl enable --now keystone-backup.timer`. Disabling
+backups requires setting `BACKUP_ENABLED=0`, redeploying the container, and stopping the timer;
+the uploader also refuses to run while disabled. Rollback to an older image probes its CLI
+and starts it without backup flags when unsupported, so local snapshots pause during rollback.
+The opt-in file contains only public configuration; keep R2 credentials in their separate
+mode-0400 secrets file.
+
+The packaged host age 1.2.1 supports classic X25519 recipients; generate the identity
+on the recovery machine with a compatible `age-keygen` (with age 1.4, use
+`age-keygen -pq=false`). Keep the age private identity off the server. The service runs as uid/gid 65532, which must
 be able to read both configuration files and snapshots. It uploads only timestamp-named
 snapshot directories containing `manifest.json`; it does not overwrite existing R2 objects,
 so retries do not extend their lifecycle. It skips snapshots 14 days old or older so a long
