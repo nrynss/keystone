@@ -554,3 +554,12 @@ fn deletion_waits_for_shared_filesystem_read_lease() {
     manager.clear_deletion("gh-4").unwrap();
     assert!(!dir.path().join("gh-4.rl").exists());
 }
+
+#[test]
+fn malformed_deletion_marker_does_not_block_recovery_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path(), 2);
+    std::fs::create_dir_all(dir.path().join(".deletions")).unwrap();
+    std::fs::write(dir.path().join(".deletions/bad!"), b"").unwrap();
+    assert!(manager.pending_deletions().unwrap().is_empty());
+}

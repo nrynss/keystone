@@ -4832,24 +4832,19 @@ async fn account_delete_requires_session_csrf_and_exact_name() {
     // The deleted account can sign in again immediately, in the same process, with a new
     // session and an empty study store.
     let fresh_access = sign_in(&p, &client, (101, "alice")).await.access;
-    let mut old_session_result = None;
-    for _ in 0..20 {
-        let res = post_mcp(
-            &p,
-            &[
-                ("authorization", &format!("Bearer {fresh_access}")),
-                ("mcp-session-id", &old_mcp_session),
-                ("mcp-protocol-version", "2025-06-18"),
-            ],
-        )
-        .await;
-        if res.status() == StatusCode::NOT_FOUND {
-            old_session_result = Some(res.status());
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(old_session_result, Some(StatusCode::NOT_FOUND));
+    let old_session = post_mcp(
+        &p,
+        &[
+            ("authorization", &format!("Bearer {fresh_access}")),
+            ("mcp-session-id", &old_mcp_session),
+            ("mcp-protocol-version", "2025-06-18"),
+        ],
+    )
+    .await;
+    assert_eq!(old_session.status(), StatusCode::NOT_FOUND);
+    let fresh_mcp_session =
+        post_mcp(&p, &[("authorization", &format!("Bearer {fresh_access}"))]).await;
+    assert!(fresh_mcp_session.status().is_success());
     let fresh = Browser::new(&p);
     dashboard_login(&p, &fresh, (101, "alice")).await;
     assert_eq!(

@@ -813,7 +813,9 @@ pub(super) async fn signed_in(
     let admission = {
         let store = auth.store.clone();
         let deletion_manager = auth.deletion_manager.get().cloned();
+        let flows = auth.flows.clone();
         let (acc, who) = (account.clone(), user.clone());
+        let checked_flow = flow_id.to_string();
         let saved = blocking(move || {
             let admission = match deletion_manager {
                 Some(manager) => {
@@ -825,6 +827,9 @@ pub(super) async fn signed_in(
                 }
                 None => None,
             };
+            if flows.get(&checked_flow, now).is_none() {
+                return Err(crate::Error::AccountDeleting);
+            }
             let saved = match &who {
                 Identity::Github(u) => {
                     store.upsert_account(&acc, u.id, &u.login, u.name.as_deref(), now)
@@ -838,7 +843,11 @@ pub(super) async fn signed_in(
             Ok(Ok(admission)) => admission,
             Ok(Err(e)) => {
                 auth.flows.remove(flow_id);
-                return internal(e);
+                return if matches!(e, crate::Error::AccountDeleting) {
+                    already_completed()
+                } else {
+                    internal(e)
+                };
             }
             Err(res) => {
                 auth.flows.remove(flow_id);
@@ -869,9 +878,7 @@ pub(super) async fn signed_in(
                 Some(f) if f.user.is_none() => {}
                 _ => return already_completed(),
             }
-            let response = super::session::start_session(auth, &account, &next).await;
-            drop(admission);
-            response
+            super::session::start_session(auth, &account, &next, admission).await
         }
     }
 }
@@ -977,12 +984,16 @@ pub async fn consent(
     };
     let store = auth.store.clone();
     let expires = now + auth.settings.lifetimes.code;
-    let code = match blocking(move || store.create_code(&grant, expires)).await {
+    let code = match blocking(move || {
+        let _admission = admission;
+        store.create_code(&grant, expires)
+    })
+    .await
+    {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return internal(e),
         Err(res) => return res,
     };
-    drop(admission);
     let mut p = vec![("code", code.as_str())];
     if !req.state.is_empty() {
         p.push(("state", &req.state));

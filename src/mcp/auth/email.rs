@@ -546,6 +546,8 @@ pub async fn send(
     }
     let store = auth.store.clone();
     let admission_auth = auth.clone();
+    let flows = auth.flows.clone();
+    let admitted_flow = flow_id.clone();
     let expires = now + auth.settings.lifetimes.email_code;
     let (acc, flow_key) = (account.clone(), hash(&flow_id));
     let code = new_code();
@@ -558,6 +560,9 @@ pub async fn send(
     };
     match tokio::task::spawn_blocking(move || {
         let _admission = admission_auth.account_admission(&acc)?;
+        if flows.get(&admitted_flow, now).is_none() {
+            return Err(crate::Error::AccountDeleting);
+        }
         store.put_email_code(&flow_key, &acc, &h, expires, now)
     })
     .await
@@ -640,11 +645,16 @@ pub async fn verify(
     let now = auth.now();
     let store = auth.store.clone();
     let admission_auth = auth.clone();
+    let flows = auth.flows.clone();
+    let admitted_flow = flow_id.clone();
     let h = code_hash(&flow_id, &code);
     let (acc, flow_key) = (account.clone(), hash(&flow_id));
     let max = i64::try_from(auth.limits.email_code_attempts).unwrap_or(i64::MAX);
     let outcome = match tokio::task::spawn_blocking(move || {
         let _admission = admission_auth.account_admission(&acc)?;
+        if flows.get(&admitted_flow, now).is_none() {
+            return Err(crate::Error::AccountDeleting);
+        }
         store.check_email_code(&flow_key, &acc, &h, max, now)
     })
     .await

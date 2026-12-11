@@ -1051,7 +1051,7 @@ pub struct Auth {
     /// Email sign-in (`None`: off).
     resend: Option<Arc<email::Resend>>,
     cimd: cimd::Cimd,
-    flows: Flows,
+    flows: Arc<Flows>,
     clock: AuthClock,
     /// The server default zone (for the consent page's zone field).
     default_tz: String,
@@ -1075,6 +1075,9 @@ pub struct Auth {
     logouts: tokio::sync::broadcast::Sender<String>,
     /// MCP transports opened under an account must end when that account is deleted.
     account_deletions: tokio::sync::broadcast::Sender<String>,
+    /// In-memory generation bound to each public MCP transport. A deletion makes every old
+    /// transport stale even after the same account signs in again.
+    session_generations: Mutex<HashMap<String, u64>>,
     session_recheck: Duration,
     deletion_manager: std::sync::OnceLock<Arc<crate::store::StoreManager>>,
     /// Shutdown has begun: idle connections close and auth bodies still arriving are dropped.
@@ -1161,7 +1164,7 @@ impl Auth {
             github,
             resend,
             cimd: cimd::Cimd::new(origins)?,
-            flows: Flows::default(),
+            flows: Arc::default(),
             clock: cfg.clock.clone(),
             default_tz: default_tz.to_string(),
             allow: cfg.allow.clone(),
@@ -1182,6 +1185,7 @@ impl Auth {
             backup_status: Default::default(),
             logouts: tokio::sync::broadcast::channel(1024).0,
             account_deletions: tokio::sync::broadcast::channel(128).0,
+            session_generations: Mutex::default(),
             session_recheck: cfg.session_recheck,
             deletion_manager: std::sync::OnceLock::new(),
             closing: CancellationToken::new(),
@@ -1230,6 +1234,24 @@ impl Auth {
 
     pub(crate) fn subscribe_account_deletions(&self) -> tokio::sync::broadcast::Receiver<String> {
         self.account_deletions.subscribe()
+    }
+
+    pub(crate) fn session_generation(&self, account: &str) -> u64 {
+        self.session_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(account)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn invalidate_account_sessions(&self, account: &str) {
+        let mut generations = self
+            .session_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let generation = generations.entry(account.to_string()).or_insert(0);
+        *generation = generation.wrapping_add(1);
     }
 
     /// Lease an account's identity write against deletion. A flow reaching this point while

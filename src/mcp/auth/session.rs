@@ -80,13 +80,19 @@ pub async fn login(
 }
 
 /// Starts a session for `account` (after the GitHub callback) and redirects to `next`.
-pub(super) async fn start_session(auth: &Auth, account: &str, next: &str) -> Response {
+pub(super) async fn start_session(
+    auth: &Auth,
+    account: &str,
+    next: &str,
+    admission: Option<std::fs::File>,
+) -> Response {
     let now = auth.now();
     let ttl = auth.settings.lifetimes.session;
     let store = auth.store.clone();
     let account = account.to_string();
     let max = auth.limits.sessions_per_account;
     let value = match tokio::task::spawn_blocking(move || {
+        let _admission = admission;
         store.create_session(&account, now + ttl, now, max)
     })
     .await
@@ -296,6 +302,8 @@ pub async fn delete_account(
     };
     let store = auth.store.clone();
     let publication_manager = manager.clone();
+    let manager_for_status = manager.clone();
+    let account_for_status = account.clone();
     let auth_for_flows = auth.clone();
     let session_value = value.clone();
     let session_now = auth.now();
@@ -312,6 +320,7 @@ pub async fn delete_account(
         auth_for_flows.flows.clear();
         let hashes = store.delete_account(&account)?;
         store.checkpoint()?;
+        auth_for_flows.invalidate_account_sessions(&account);
         manager.remove_deleted_store_with_lease(&lease)?;
         manager.clear_deletion_with_lease(lease)?;
         let _ = auth_for_flows.account_deletions.send(account.clone());
@@ -331,6 +340,16 @@ pub async fn delete_account(
         }
         Ok(Err(e)) => {
             tracing::error!(error = %e, "account deletion pending recovery");
+            if matches!(e, crate::Error::StoreInUse)
+                && manager_for_status
+                    .deletion_pending(&account_for_status)
+                    .is_ok_and(|pending| !pending)
+            {
+                return pages::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Deletion is busy. Please retry shortly.",
+                );
+            }
             pages::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Deletion is pending. Please contact the operator if it does not complete.",

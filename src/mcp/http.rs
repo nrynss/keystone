@@ -80,6 +80,8 @@ pub struct StudentRoute {
     pub public: bool,
     /// Public-mode auth used again at actual tool dispatch, after transport/body delays.
     pub auth: Option<Arc<crate::mcp::auth::Auth>>,
+    /// Public account generation captured before transport admission.
+    pub generation: u64,
 }
 
 // Identity -> store id ----------------------------------------------------------------------------
@@ -530,6 +532,7 @@ async fn handle(
             timezone,
             public: false,
             auth: None,
+            generation: 0,
         },
         req,
     )
@@ -573,6 +576,7 @@ async fn handle_public(
                 timezone: None,
                 public: true,
                 auth: None,
+                generation: 0,
             },
             req,
         )
@@ -585,6 +589,24 @@ async fn handle_public(
     if let Err(wait) = auth.check_account_request(&token.account) {
         return crate::mcp::auth::limits::too_many(wait, false);
     }
+    let admission = match auth.account_admission(&token.account) {
+        Ok(Some(lease)) => lease,
+        _ => {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "this account may no longer sign in to this server",
+            );
+        }
+    };
+    if let Some(id) = req
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        && st.sessions.generation(id) != Some(auth.session_generation(&token.account))
+    {
+        return unknown_session();
+    }
     let query_tz = match parse_query(query.as_deref()) {
         Ok(tz) => tz,
         Err(why) => return refuse(StatusCode::BAD_REQUEST, "bad_query", why),
@@ -595,17 +617,21 @@ async fn handle_public(
         return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
     }
     let timezone = query_tz.or(token.tz);
-    dispatch(
+    let generation = auth.session_generation(&token.account);
+    let response = dispatch(
         &st,
         StudentRoute {
             student: token.account,
             timezone,
             public: true,
             auth: Some(auth.clone()),
+            generation,
         },
         req,
     )
-    .await
+    .await;
+    drop(admission);
+    response
 }
 
 /// The 404 for an MCP session that is unknown, or that belongs to another account.
@@ -738,6 +764,7 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
         None => None,
     };
     let owner = route.public.then(|| route.student.clone());
+    let owner_generation = route.generation;
     req.extensions_mut().insert(route);
     let res = match st.service.clone().oneshot(req).await {
         Ok(res) => res,
@@ -754,6 +781,7 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
         st.sessions.set_owner(
             id,
             owner,
+            owner_generation,
             auth.limits().mcp_initialize_timeout,
             st.cancel.clone(),
         );
@@ -847,7 +875,7 @@ mod sessions {
 
     #[derive(Debug, Default)]
     struct Owners {
-        map: HashMap<SessionId, (String, u64, Option<CancellationToken>)>,
+        map: HashMap<SessionId, (String, u64, u64, Option<CancellationToken>)>,
         seq: u64,
     }
 
@@ -882,7 +910,14 @@ mod sessions {
 
         /// The account that opened a session (public mode), if it is recorded.
         pub fn owner(&self, id: &str) -> Option<String> {
-            self.owners().map.get(id).map(|(a, _, _)| a.clone())
+            self.owners().map.get(id).map(|(a, _, _, _)| a.clone())
+        }
+
+        pub fn generation(&self, id: &str) -> Option<u64> {
+            self.owners()
+                .map
+                .get(id)
+                .map(|(_, generation, _, _)| *generation)
         }
 
         /// Record ownership and arm a cancellable deadline only for a still-live session.
@@ -890,6 +925,7 @@ mod sessions {
             self: &Arc<Self>,
             id: &str,
             account: String,
+            generation: u64,
             timeout: Duration,
             shutdown: CancellationToken,
         ) {
@@ -900,8 +936,10 @@ mod sessions {
                 o.seq += 1;
                 let seq = o.seq;
                 let pending = CancellationToken::new();
-                o.map
-                    .insert(id.clone(), (account, seq, Some(pending.clone())));
+                o.map.insert(
+                    id.clone(),
+                    (account, generation, seq, Some(pending.clone())),
+                );
                 let sessions = Arc::downgrade(self);
                 tokio::spawn(async move {
                     tokio::select! {
@@ -916,7 +954,7 @@ mod sessions {
         }
 
         pub fn mark_initialized(&self, id: &str) {
-            if let Some((_, _, pending)) = self.owners().map.get_mut(id)
+            if let Some((_, _, _, pending)) = self.owners().map.get_mut(id)
                 && let Some(pending) = pending.take()
             {
                 pending.cancel();
@@ -929,7 +967,7 @@ mod sessions {
                 if owners
                     .map
                     .get(id)
-                    .is_some_and(|(_, _, pending)| pending.is_some())
+                    .is_some_and(|(_, _, _, pending)| pending.is_some())
                 {
                     owners.map.remove(id);
                     true
@@ -950,8 +988,8 @@ mod sessions {
                 let mut mine: Vec<(u64, SessionId)> = o
                     .map
                     .iter()
-                    .filter(|(_, (a, _, _))| a == account)
-                    .map(|(id, (_, seq, _))| (*seq, id.clone()))
+                    .filter(|(_, (a, _, _, _))| a == account)
+                    .map(|(id, (_, _, seq, _))| (*seq, id.clone()))
                     .collect();
                 mine.sort();
                 let n = mine.len().saturating_sub(keep);
@@ -971,7 +1009,7 @@ mod sessions {
                 .owners()
                 .map
                 .iter()
-                .filter(|(_, (owner, _, _))| owner == account)
+                .filter(|(_, (owner, _, _, _))| owner == account)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
@@ -1031,7 +1069,7 @@ mod sessions {
         async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
             let closed = self.inner.close_session(id).await;
             lock(&self.slots).live.remove(id);
-            if let Some((_, _, Some(pending))) = self.owners().map.remove(id) {
+            if let Some((_, _, _, Some(pending))) = self.owners().map.remove(id) {
                 pending.cancel();
             }
             Ok(closed?)
@@ -1103,11 +1141,17 @@ mod sessions {
                 lock(&sessions.slots).live.insert(id.clone());
             }
             for id in &ids {
-                sessions.set_owner(id, "a".into(), Duration::from_secs(3600), shutdown.clone());
+                sessions.set_owner(
+                    id,
+                    "a".into(),
+                    0,
+                    Duration::from_secs(3600),
+                    shutdown.clone(),
+                );
             }
             let tokens: Vec<_> = ids
                 .iter()
-                .map(|id| sessions.owners().map.get(id).unwrap().2.clone().unwrap())
+                .map(|id| sessions.owners().map.get(id).unwrap().3.clone().unwrap())
                 .collect();
             sessions.mark_initialized(&ids[0]);
             assert!(tokens[0].is_cancelled());
@@ -1133,6 +1177,7 @@ mod sessions {
             sessions.set_owner(
                 &id,
                 "a".into(),
+                0,
                 Duration::from_millis(10),
                 CancellationToken::new(),
             );

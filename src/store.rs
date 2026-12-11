@@ -530,7 +530,23 @@ impl StoreManager {
 
     /// Exclusive guard held from deletion admission through marker clear.
     pub fn snapshot_publication_delete_lease(&self) -> Result<std::fs::File> {
-        self.snapshot_publication_lease(true)
+        let path = self.dir.join(".snapshot-publication");
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        file.try_lock().map_err(|source| match source {
+            std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+            std::fs::TryLockError::Error(source) => io(source),
+        })?;
+        Ok(file)
     }
 
     /// Whether a durable deletion marker exists. Invalid ids are never used as paths.
@@ -701,14 +717,17 @@ impl StoreManager {
                 path: dir.display().to_string(),
                 source,
             })?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| Error::BadStudentId {
-                    id: "<non-utf8>".into(),
-                    why: "invalid deletion marker",
-                })?;
-            validate_student_id(&name)?;
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(_) => {
+                    tracing::warn!(path = %entry.path().display(), "ignoring malformed account deletion marker name");
+                    continue;
+                }
+            };
+            if validate_student_id(&name).is_err() {
+                tracing::warn!(name, "ignoring malformed account deletion marker name");
+                continue;
+            }
             ids.push(name);
         }
         Ok(ids)
