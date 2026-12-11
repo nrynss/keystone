@@ -257,9 +257,9 @@
 
   <h3>Can I delete my account and data?</h3>
   <p>
-    There is no self-serve deletion yet. Ask the operator of the server you use to remove your
-    sign-in record and study file — on a server you run yourself, stop Keystone and delete the
-    files in its data directory. See the <a href="/privacy">privacy page</a>.
+    On the hosted server, choose “Delete my account” at the bottom of your dashboard and confirm.
+    On a server you run yourself, stop Keystone and delete the files in its data directory.
+    See the <a href="/privacy">privacy page</a> for backups and retention.
   </p>
 
   <h3>Why is a topic “Not ready yet”?</h3>

@@ -27,8 +27,8 @@
 //!
 //! See `docs/mcp.md`, "Streamable HTTP" and "Hosted (public mode)".
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -70,7 +70,7 @@ const HASH_HEX: usize = 16;
 
 /// The student a request is for: what the HTTP layer puts in the request's extensions for the
 /// tool handler.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct StudentRoute {
     /// The store id ([`store_id`] of the URL's identity).
     pub student: String,
@@ -78,6 +78,10 @@ pub struct StudentRoute {
     pub timezone: Option<String>,
     /// Public mode: the student is a signed-in account, not a URL.
     pub public: bool,
+    /// Public-mode auth used again at actual tool dispatch, after transport/body delays.
+    pub auth: Option<Arc<crate::mcp::auth::Auth>>,
+    /// Public account generation captured before transport admission.
+    pub generation: u64,
 }
 
 // Identity -> store id ----------------------------------------------------------------------------
@@ -270,6 +274,7 @@ struct HttpState {
     responses: Arc<Semaphore>,
     closing: AtomicBool,
     cancel: CancellationToken,
+    deletion_listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Public mode: one lock per account, held by an `initialize` from making room through
     /// recording the new session's owner, so one account's `initialize`s run one at a time and
     /// cannot close each other's sessions part-way through creation. Bounded as
@@ -330,6 +335,13 @@ impl McpHttp {
         assert!(opts.max_sessions > 0, "max_sessions must be at least 1");
         let cancel = CancellationToken::new();
         let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
+        let (deletions, deletion_auth) = match &mode {
+            Mode::Public(auth) => (
+                Some(auth.subscribe_account_deletions()),
+                Some(Arc::downgrade(auth)),
+            ),
+            Mode::Loopback { .. } => (None, None),
+        };
         let service = StreamableHttpService::new(
             move || Ok(StudyServer::per_request(tools.clone())),
             sessions.clone(),
@@ -341,7 +353,7 @@ impl McpHttp {
                 .with_sse_retry(None)
                 .with_cancellation_token(cancel.clone()),
         );
-        Self {
+        let http = Self {
             state: Arc::new(HttpState {
                 service,
                 sessions,
@@ -350,8 +362,43 @@ impl McpHttp {
                 closing: AtomicBool::new(false),
                 cancel,
                 init_locks: WriterLocks::default(),
+                deletion_listener: Mutex::new(None),
             }),
+        };
+        if let (Some(mut deletions), Some(deletion_auth)) = (deletions, deletion_auth)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let sessions = http.state.sessions.clone();
+            let cancel = http.state.cancel.clone();
+            let listener = runtime.spawn(async move {
+                loop {
+                    let received = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        received = deletions.recv() => received,
+                    };
+                    match received {
+                        Ok((account, generation)) => {
+                            sessions.close_account_before(&account, generation).await
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Reconcile against current per-account generations so a lost event
+                            // never closes a session established after a deletion completed.
+                            let Some(auth) = deletion_auth.upgrade() else {
+                                break;
+                            };
+                            sessions.close_stale_generations(&auth).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            *http
+                .state
+                .deletion_listener
+                .lock()
+                .expect("listener mutex poisoned") = Some(listener);
         }
+        http
     }
 
     /// The router: [`ROUTE`] only (loopback), or `/mcp` with [`ROUTE`] answering 404 (public),
@@ -386,6 +433,19 @@ impl McpHttp {
     pub fn close(&self) {
         self.state.closing.store(true, Ordering::SeqCst);
         self.state.cancel.cancel();
+    }
+
+    /// Wait for the public account-deletion listener to release its receiver on shutdown.
+    pub async fn wait_deletion_listener(&self) {
+        let listener = self
+            .state
+            .deletion_listener
+            .lock()
+            .expect("listener mutex poisoned")
+            .take();
+        if let Some(listener) = listener {
+            let _ = listener.await;
+        }
     }
 }
 
@@ -504,6 +564,8 @@ async fn handle(
             student,
             timezone,
             public: false,
+            auth: None,
+            generation: 0,
         },
         req,
     )
@@ -546,6 +608,8 @@ async fn handle_public(
                 student: owner,
                 timezone: None,
                 public: true,
+                auth: None,
+                generation: 0,
             },
             req,
         )
@@ -558,6 +622,38 @@ async fn handle_public(
     if let Err(wait) = auth.check_account_request(&token.account) {
         return crate::mcp::auth::limits::too_many(wait, false);
     }
+    let admission = match auth.account_admission(&token.account) {
+        Ok(Some(lease)) => lease,
+        _ => {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "this account may no longer sign in to this server",
+            );
+        }
+    };
+    // The first bearer check happens before waiting for account admission. A deletion may have
+    // completed in that gap, so recheck the same header under the lease before initialize can
+    // register a transport or an existing session can dispatch.
+    let token = match auth.authenticate(req.headers()).await {
+        Ok(current) if current.account == token.account => current,
+        Ok(_) => {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "the access token is no longer valid",
+            );
+        }
+        Err(response) => return response,
+    };
+    if let Some(id) = req
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        && st.sessions.generation(id) != Some(auth.session_generation(&token.account))
+    {
+        return unknown_session();
+    }
     let query_tz = match parse_query(query.as_deref()) {
         Ok(tz) => tz,
         Err(why) => return refuse(StatusCode::BAD_REQUEST, "bad_query", why),
@@ -568,16 +664,21 @@ async fn handle_public(
         return refuse(StatusCode::BAD_REQUEST, "bad_timezone", why);
     }
     let timezone = query_tz.or(token.tz);
-    dispatch(
+    let generation = auth.session_generation(&token.account);
+    let response = dispatch(
         &st,
         StudentRoute {
             student: token.account,
             timezone,
             public: true,
+            auth: Some(auth.clone()),
+            generation,
         },
         req,
     )
-    .await
+    .await;
+    drop(admission);
+    response
 }
 
 /// The 404 for an MCP session that is unknown, or that belongs to another account.
@@ -710,6 +811,7 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
         None => None,
     };
     let owner = route.public.then(|| route.student.clone());
+    let owner_generation = route.generation;
     req.extensions_mut().insert(route);
     let res = match st.service.clone().oneshot(req).await {
         Ok(res) => res,
@@ -726,6 +828,7 @@ async fn dispatch(st: &HttpState, route: StudentRoute, req: Request) -> Response
         st.sessions.set_owner(
             id,
             owner,
+            owner_generation,
             auth.limits().mcp_initialize_timeout,
             st.cancel.clone(),
         );
@@ -770,6 +873,7 @@ fn too_many_sessions() -> Response {
 mod sessions {
     //! `rmcp`'s in-memory session manager with a hard cap on live sessions.
 
+    use super::Auth;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
@@ -819,7 +923,7 @@ mod sessions {
 
     #[derive(Debug, Default)]
     struct Owners {
-        map: HashMap<SessionId, (String, u64, Option<CancellationToken>)>,
+        map: HashMap<SessionId, (String, u64, u64, Option<CancellationToken>)>,
         seq: u64,
     }
 
@@ -854,7 +958,14 @@ mod sessions {
 
         /// The account that opened a session (public mode), if it is recorded.
         pub fn owner(&self, id: &str) -> Option<String> {
-            self.owners().map.get(id).map(|(a, _, _)| a.clone())
+            self.owners().map.get(id).map(|(a, _, _, _)| a.clone())
+        }
+
+        pub fn generation(&self, id: &str) -> Option<u64> {
+            self.owners()
+                .map
+                .get(id)
+                .map(|(_, generation, _, _)| *generation)
         }
 
         /// Record ownership and arm a cancellable deadline only for a still-live session.
@@ -862,6 +973,7 @@ mod sessions {
             self: &Arc<Self>,
             id: &str,
             account: String,
+            generation: u64,
             timeout: Duration,
             shutdown: CancellationToken,
         ) {
@@ -872,8 +984,10 @@ mod sessions {
                 o.seq += 1;
                 let seq = o.seq;
                 let pending = CancellationToken::new();
-                o.map
-                    .insert(id.clone(), (account, seq, Some(pending.clone())));
+                o.map.insert(
+                    id.clone(),
+                    (account, generation, seq, Some(pending.clone())),
+                );
                 let sessions = Arc::downgrade(self);
                 tokio::spawn(async move {
                     tokio::select! {
@@ -888,7 +1002,7 @@ mod sessions {
         }
 
         pub fn mark_initialized(&self, id: &str) {
-            if let Some((_, _, pending)) = self.owners().map.get_mut(id)
+            if let Some((_, _, _, pending)) = self.owners().map.get_mut(id)
                 && let Some(pending) = pending.take()
             {
                 pending.cancel();
@@ -901,7 +1015,7 @@ mod sessions {
                 if owners
                     .map
                     .get(id)
-                    .is_some_and(|(_, _, pending)| pending.is_some())
+                    .is_some_and(|(_, _, _, pending)| pending.is_some())
                 {
                     owners.map.remove(id);
                     true
@@ -922,8 +1036,8 @@ mod sessions {
                 let mut mine: Vec<(u64, SessionId)> = o
                     .map
                     .iter()
-                    .filter(|(_, (a, _, _))| a == account)
-                    .map(|(id, (_, seq, _))| (*seq, id.clone()))
+                    .filter(|(_, (a, _, _, _))| a == account)
+                    .map(|(id, (_, _, seq, _))| (*seq, id.clone()))
                     .collect();
                 mine.sort();
                 let n = mine.len().saturating_sub(keep);
@@ -934,6 +1048,38 @@ mod sessions {
                 if let Err(e) = SessionManager::close_session(self, &id).await {
                     tracing::debug!(error = %e, "closing an MCP session");
                 }
+            }
+        }
+
+        /// Ends transports older than the deletion generation; fresh sessions can survive if
+        /// they registered before this asynchronous cleanup event is handled.
+        pub async fn close_account_before(&self, account: &str, generation: u64) {
+            let ids: Vec<SessionId> = self
+                .owners()
+                .map
+                .iter()
+                .filter(|(_, (owner, session_generation, _, _))| {
+                    owner == account && *session_generation < generation
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                let _ = SessionManager::close_session(self, &id).await;
+            }
+        }
+
+        pub async fn close_stale_generations(&self, auth: &Auth) {
+            let ids: Vec<SessionId> = self
+                .owners()
+                .map
+                .iter()
+                .filter(|(_, (account, generation, _, _))| {
+                    *generation < auth.session_generation(account)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                let _ = SessionManager::close_session(self, &id).await;
             }
         }
 
@@ -982,7 +1128,7 @@ mod sessions {
         async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
             let closed = self.inner.close_session(id).await;
             lock(&self.slots).live.remove(id);
-            if let Some((_, _, Some(pending))) = self.owners().map.remove(id) {
+            if let Some((_, _, _, Some(pending))) = self.owners().map.remove(id) {
                 pending.cancel();
             }
             Ok(closed?)
@@ -1054,11 +1200,17 @@ mod sessions {
                 lock(&sessions.slots).live.insert(id.clone());
             }
             for id in &ids {
-                sessions.set_owner(id, "a".into(), Duration::from_secs(3600), shutdown.clone());
+                sessions.set_owner(
+                    id,
+                    "a".into(),
+                    0,
+                    Duration::from_secs(3600),
+                    shutdown.clone(),
+                );
             }
             let tokens: Vec<_> = ids
                 .iter()
-                .map(|id| sessions.owners().map.get(id).unwrap().2.clone().unwrap())
+                .map(|id| sessions.owners().map.get(id).unwrap().3.clone().unwrap())
                 .collect();
             sessions.mark_initialized(&ids[0]);
             assert!(tokens[0].is_cancelled());
@@ -1084,12 +1236,33 @@ mod sessions {
             sessions.set_owner(
                 &id,
                 "a".into(),
+                0,
                 Duration::from_millis(10),
                 CancellationToken::new(),
             );
             tokio::time::sleep(Duration::from_millis(40)).await;
             assert_eq!(sessions.count(), 0);
             assert!(sessions.owner(&id).is_none());
+        }
+
+        #[tokio::test]
+        async fn delayed_deletion_cleanup_keeps_fresh_generation() {
+            let sessions = Arc::new(BoundedSessions::new(3, Duration::from_secs(3600)));
+            let shutdown = CancellationToken::new();
+            for (id, generation) in [("old", 0), ("fresh", 1)] {
+                let id: SessionId = id.into();
+                lock(&sessions.slots).live.insert(id.clone());
+                sessions.set_owner(
+                    &id,
+                    "gh-1".into(),
+                    generation,
+                    Duration::from_secs(3600),
+                    shutdown.clone(),
+                );
+            }
+            sessions.close_account_before("gh-1", 1).await;
+            assert!(sessions.owner("old").is_none());
+            assert_eq!(sessions.generation("fresh"), Some(1));
         }
     }
 }

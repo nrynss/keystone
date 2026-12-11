@@ -70,6 +70,10 @@ auth_queries! {
     AUTH_SCHEMA_EMAIL_CODE_FLOW_UNIQUE => "auth_schema_email_code_flow_unique",
     AUTH_META_INIT => "auth_meta_init",
     AUTH_ACCOUNT_UPSERT => "auth_account_upsert",
+    AUTH_ACCOUNT_EXISTS => "auth_account_exists",
+    AUTH_ACCOUNT_DELETE => "auth_account_delete",
+    AUTH_ACCOUNT_DELETE_CODES => "auth_account_delete_codes",
+    AUTH_ACCOUNT_DELETE_EMAIL_CODES => "auth_account_delete_email_codes",
     AUTH_EMAIL_ACCOUNT_UPSERT => "auth_email_account_upsert",
     AUTH_EMAIL_CODE_PUT => "auth_email_code_put",
     AUTH_EMAIL_CODE_READ => "auth_email_code_read",
@@ -359,6 +363,60 @@ impl AuthStore {
         Ok(self.db.checkpoint_if_pending()?)
     }
 
+    pub(crate) fn snapshot_copy_cancellable(
+        &self,
+        out: &mut std::fs::File,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let _guard = loop {
+            if stop.is_cancelled() {
+                return Err(Error::Io {
+                    path: self.path.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "snapshot cancelled",
+                    ),
+                });
+            }
+            match self.writes.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+            }
+        };
+        self.db.checkpoint()?;
+        let mut source = std::fs::File::open(&self.path).map_err(|source| Error::Io {
+            path: self.path.display().to_string(),
+            source,
+        })?;
+        let mut buf = [0u8; 65536];
+        loop {
+            if stop.is_cancelled() {
+                return Err(Error::Io {
+                    path: self.path.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "snapshot cancelled",
+                    ),
+                });
+            }
+            let n = std::io::Read::read(&mut source, &mut buf).map_err(|source| Error::Io {
+                path: self.path.display().to_string(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(out, &buf[..n]).map_err(|source| Error::Io {
+                path: "snapshot staging".into(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
     fn read<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = self.db.connect()?;
         f(&mut conn)
@@ -449,6 +507,38 @@ impl AuthStore {
                 ]),
             )?;
             Ok(())
+        })
+    }
+
+    /// Whether an authenticated account record remains in the store. Account deletion removes
+    /// credentials and the Account node in one transaction, so `false` confirms revocation.
+    pub(crate) fn account_exists(&self, account: &str) -> Result<bool> {
+        self.read(|conn| {
+            let result = AUTH_ACCOUNT_EXISTS.run(conn, p([("account", s(account))]))?;
+            Ok(first(&result).is_some_and(|row| num(&row, "count") != 0))
+        })
+    }
+
+    /// Atomically removes account credentials, sessions and pending sign-in codes.
+    /// The caller must exclude concurrent sign-ins and requests for this account before calling.
+    pub fn delete_account(&self, account: &str) -> Result<Vec<String>> {
+        self.write_plain(|conn| {
+            let sessions = AUTH_ACCOUNT_SESSION_LIST.run(conn, p([("account", s(account))]))?;
+            let hashes: Vec<String> = rows(&sessions)
+                .iter()
+                .map(|row| text(row, "hash"))
+                .collect();
+            let grants = AUTH_ACCOUNT_GRANT_LIST.run(conn, p([("account", s(account))]))?;
+            for row in rows(&grants) {
+                revoke_grant(conn, &text(&row, "grant"))?;
+            }
+            for h in &hashes {
+                AUTH_SESSION_DELETE.run(conn, p([("hash", s(h))]))?;
+            }
+            AUTH_ACCOUNT_DELETE_CODES.run(conn, p([("account", s(account))]))?;
+            AUTH_ACCOUNT_DELETE_EMAIL_CODES.run(conn, p([("account", s(account))]))?;
+            AUTH_ACCOUNT_DELETE.run(conn, p([("account", s(account))]))?;
+            Ok(hashes)
         })
     }
 

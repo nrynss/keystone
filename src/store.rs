@@ -37,12 +37,13 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use relate::{Connection, Database};
 
 use crate::schema::{self, Meta, StoreConfig};
 use crate::{Error, Result};
+use tokio_util::sync::CancellationToken;
 
 /// Longest student id, in characters.
 pub const MAX_STUDENT_ID_LEN: usize = 64;
@@ -57,6 +58,13 @@ const RESERVED: &[&str] = &[
 /// [`StoreManager::students`]).
 pub(crate) fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn snapshot_cancelled() -> Error {
+    Error::Io {
+        path: "snapshot".into(),
+        source: std::io::Error::new(std::io::ErrorKind::Interrupted, "snapshot cancelled"),
+    }
 }
 
 /// Whether `e` is Relate refusing to open a file whose lock another `Database` (in practice,
@@ -117,11 +125,81 @@ fn discard_new_store(path: &Path) {
     }
 }
 
+#[derive(Default)]
+struct ConnectionGate {
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+struct ConnectionPermit(Arc<ConnectionGate>);
+struct ExclusivePermit<'a>(&'a ConnectionGate);
+impl ConnectionGate {
+    fn enter(self: &Arc<Self>) -> ConnectionPermit {
+        let mut state = lock(&self.state);
+        while state.1 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.0 += 1;
+        ConnectionPermit(self.clone())
+    }
+    fn exclusive_cancellable(&self, stop: &CancellationToken) -> Option<ExclusivePermit<'_>> {
+        let mut state = lock(&self.state);
+        while state.1 {
+            if stop.is_cancelled() {
+                return None;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if stop.is_cancelled() {
+            return None;
+        }
+        state.1 = true;
+        while state.0 != 0 {
+            if stop.is_cancelled() {
+                state.1 = false;
+                self.changed.notify_all();
+                return None;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Some(ExclusivePermit(self))
+    }
+}
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.0 -= 1;
+        if state.0 == 0 {
+            self.0.changed.notify_all();
+        }
+    }
+}
+impl Drop for ExclusivePermit<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).1 = false;
+        self.0.changed.notify_all();
+    }
+}
+
 /// One open student store, shared by `Arc`. Dropping the last handle closes the database.
 pub struct Store {
     id: String,
+    path: PathBuf,
     db: Database,
     meta: Meta,
+    gate: Arc<ConnectionGate>,
+    // Held until the database closes, including eviction and shutdown.
+    _lifecycle: std::fs::File,
 }
 
 impl Store {
@@ -134,13 +212,57 @@ impl Store {
         &self.meta
     }
 
+    pub(crate) fn snapshot_copy_cancellable(
+        &self,
+        out: &mut std::fs::File,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let _exclusive = self
+            .gate
+            .exclusive_cancellable(stop)
+            .ok_or_else(snapshot_cancelled)?;
+        if stop.is_cancelled() {
+            return Err(snapshot_cancelled());
+        }
+        self.db.checkpoint()?;
+        let path = self.db_path();
+        let mut input = std::fs::File::open(path).map_err(|source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let mut buf = [0u8; 65536];
+        loop {
+            if stop.is_cancelled() {
+                return Err(snapshot_cancelled());
+            }
+            let n = std::io::Read::read(&mut input, &mut buf).map_err(|source| Error::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(out, &buf[..n]).map_err(|source| Error::Io {
+                path: "snapshot staging".into(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn db_path(&self) -> &Path {
+        &self.path
+    }
+
     /// A new connection. A `Connection` must not be shared across threads: call this once per
     /// thread (or per request). The returned guard keeps the store alive, so the cache will not
     /// evict (and release the file lock of) a store while a connection to it exists.
     pub fn connect(self: &Arc<Self>) -> Result<StoreConn> {
+        let permit = self.gate.enter();
         let conn = self.db.connect()?;
         Ok(StoreConn {
             conn,
+            _permit: permit,
             _store: self.clone(),
         })
     }
@@ -150,6 +272,7 @@ impl Store {
 pub struct StoreConn {
     // Declared first so it drops first: the connection goes before the store handle.
     conn: Connection,
+    _permit: ConnectionPermit,
     _store: Arc<Store>,
 }
 
@@ -187,6 +310,12 @@ pub struct StoreManager {
     closed: AtomicBool,
     quotas: std::sync::OnceLock<(usize, usize)>,
     admission: Mutex<()>,
+}
+
+/// Exclusive account fence held from deletion admission through auth and store cleanup.
+pub struct DeletionLease {
+    student: String,
+    file: std::fs::File,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -263,6 +392,395 @@ impl StoreManager {
         Ok(ids)
     }
 
+    /// Cross-manager lifecycle lock, separate from the Relate file so it stays held while the
+    /// database is closed and unlinked. Lock files are stable and must never be removed.
+    fn lifecycle_lock(&self, student: &str) -> Result<std::fs::File> {
+        validate_student_id(student)?;
+        let dir = self.dir.join(".lifecycle");
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        file.try_lock().map_err(|source| match source {
+            std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+            std::fs::TryLockError::Error(source) => io(source),
+        })?;
+        Ok(file)
+    }
+
+    /// Separate fence for filesystem readers such as snapshot copies. Store ownership continues
+    /// to use `.lifecycle`; this fence lets snapshots share access without changing the existing
+    /// one-manager-per-store admission behavior.
+    fn deletion_fence(&self, student: &str, exclusive: bool) -> Result<std::fs::File> {
+        validate_student_id(student)?;
+        let dir = self.dir.join(".deletion-fences");
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        if exclusive {
+            file.try_lock().map_err(|source| match source {
+                std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+                std::fs::TryLockError::Error(source) => io(source),
+            })?;
+        } else {
+            file.try_lock_shared().map_err(|source| match source {
+                std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+                std::fs::TryLockError::Error(source) => io(source),
+            })?;
+        }
+        Ok(file)
+    }
+
+    fn deletion_fence_wait(&self, student: &str) -> Result<std::fs::File> {
+        validate_student_id(student)?;
+        let dir = self.dir.join(".deletion-fences");
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        file.lock().map_err(io)?;
+        Ok(file)
+    }
+
+    fn deletion_dir(&self) -> PathBuf {
+        self.dir.join(".deletions")
+    }
+
+    fn snapshot_publication_lease(&self, exclusive: bool) -> Result<std::fs::File> {
+        let path = self.dir.join(".snapshot-publication");
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        if exclusive {
+            file.lock().map_err(io)?;
+        } else {
+            file.lock_shared().map_err(io)?;
+        }
+        Ok(file)
+    }
+
+    /// Shared guard held from account enumeration through snapshot manifest publication.
+    pub fn snapshot_publication_read_lease(&self) -> Result<std::fs::File> {
+        self.snapshot_publication_lease(false)
+    }
+
+    /// Cancellable form for snapshot workers waiting behind account deletion.
+    pub fn snapshot_publication_read_lease_cancellable(
+        &self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<std::fs::File> {
+        let path = self.dir.join(".snapshot-publication");
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        loop {
+            if stop.is_cancelled() {
+                return Err(Error::StoreManagerClosed);
+            }
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(source)) => return Err(io(source)),
+            }
+        }
+    }
+
+    /// Exclusive guard held from deletion admission through marker clear.
+    pub fn snapshot_publication_delete_lease(&self) -> Result<std::fs::File> {
+        let path = self.dir.join(".snapshot-publication");
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        file.try_lock().map_err(|source| match source {
+            std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+            std::fs::TryLockError::Error(source) => io(source),
+        })?;
+        Ok(file)
+    }
+
+    /// Whether a durable deletion marker exists. Invalid ids are never used as paths.
+    pub fn deletion_pending(&self, student: &str) -> Result<bool> {
+        validate_student_id(student)?;
+        match std::fs::symlink_metadata(self.deletion_dir().join(student)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(Error::Io {
+                path: self.deletion_dir().display().to_string(),
+                source,
+            }),
+        }
+    }
+
+    /// Durably blocks store admission before credentials are revoked. The slot lock orders this
+    /// marker against an open already in progress. A marker must remain until recovery completes.
+    pub fn begin_deletion(&self, student: &str) -> Result<DeletionLease> {
+        validate_student_id(student)?;
+        let fence = self.deletion_fence_wait(student)?;
+        self.write_deletion_marker(student)?;
+        Ok(DeletionLease {
+            student: student.to_string(),
+            file: fence,
+        })
+    }
+
+    pub fn acquire_deletion_lease(&self, student: &str) -> Result<DeletionLease> {
+        validate_student_id(student)?;
+        let fence = self.deletion_fence(student, true)?;
+        Ok(DeletionLease {
+            student: student.to_string(),
+            file: fence,
+        })
+    }
+
+    pub fn mark_deletion(&self, lease: &DeletionLease) -> Result<()> {
+        self.validate_deletion_lease(lease, false)?;
+        self.write_deletion_marker(&lease.student)
+    }
+
+    fn write_deletion_marker(&self, student: &str) -> Result<()> {
+        let slot = {
+            let mut inner = lock(&self.inner);
+            inner
+                .slots
+                .entry(student.to_string())
+                .or_insert_with(|| (Arc::default(), 0))
+                .0
+                .clone()
+        };
+        let _guard = lock(&slot.store);
+        let dir = self.deletion_dir();
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        let marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        marker.sync_all().map_err(io)?;
+        std::fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Close an idle cached store and remove its file and sidecars. Never unlink a store while
+    /// another handle is alive. On any error the marker remains for retry after restart.
+    pub fn remove_deleted_store(&self, student: &str) -> Result<()> {
+        let _fence = self.deletion_fence(student, true)?;
+        self.remove_deleted_store_inner(student)
+    }
+
+    /// Remove a store under the exclusive lease returned by [`Self::begin_deletion`].
+    pub fn remove_deleted_store_with_lease(&self, lease: &DeletionLease) -> Result<()> {
+        self.validate_deletion_lease(lease, true)?;
+        self.remove_deleted_store_inner(&lease.student)
+    }
+
+    fn remove_deleted_store_inner(&self, student: &str) -> Result<()> {
+        let path = self.path_for(student)?;
+        if !self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
+        let slot = {
+            let mut inner = lock(&self.inner);
+            inner
+                .slots
+                .entry(student.to_string())
+                .or_insert_with(|| (Arc::default(), 0))
+                .0
+                .clone()
+        };
+        let mut guard = lock(&slot.store);
+        if guard.as_ref().is_some_and(|s| Arc::strong_count(s) > 1) {
+            return Err(Error::StoreInUse);
+        }
+        *guard = None;
+        // The stable lifecycle lock excludes current StoreManagers. Relate's reset operation
+        // takes its own exclusive bundle lease, which also excludes owners that bypassed this
+        // manager (for example, an older Keystone binary), through the unlink itself.
+        let _lifecycle = self.lifecycle_lock(student)?;
+        relate_storage::reset_uri(path.to_string_lossy().as_ref(), None).map_err(|e| {
+            if matches!(e.unlocated(), relate::Error::Locked(_)) {
+                Error::StoreInUse
+            } else {
+                Error::Relate(e)
+            }
+        })?;
+        let io = |source| Error::Io {
+            path: self.dir.display().to_string(),
+            source,
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("validated id");
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let filename = entry.file_name();
+            let Some(n) = filename.to_str() else { continue };
+            // Relate reset_uri already removed the primary bundle while holding the exclusive
+            // Relate lease. Never sweep that name again: a legacy process may reopen it after
+            // the lease is released while Keystone removes its own sidecars.
+            if n == name
+                || (!n.starts_with(&format!("{name}-")) && !n.starts_with(&format!("{name}.")))
+            {
+                continue;
+            }
+            // reset_uri already removed the Relate bundle under its exclusive lease. Here only
+            // Keystone-owned sidecars and any Relate files it leaves beside a successful reset
+            // are removed. A failed unlink leaves the durable deletion marker for retry.
+            let ty = entry.file_type().map_err(io)?;
+            if ty.is_dir() {
+                std::fs::remove_dir_all(entry.path()).map_err(io)?;
+            } else {
+                std::fs::remove_file(entry.path()).map_err(io)?;
+            }
+        }
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Pending ids, for recovery before accepting requests.
+    pub fn pending_deletions(&self) -> Result<Vec<String>> {
+        let dir = self.deletion_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(source) => {
+                return Err(Error::Io {
+                    path: dir.display().to_string(),
+                    source,
+                });
+            }
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| Error::Io {
+                path: dir.display().to_string(),
+                source,
+            })?;
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(_) => {
+                    tracing::warn!(path = %entry.path().display(), "ignoring malformed account deletion marker name");
+                    continue;
+                }
+            };
+            if validate_student_id(&name).is_err() {
+                tracing::warn!(name, "ignoring malformed account deletion marker name");
+                continue;
+            }
+            ids.push(name);
+        }
+        Ok(ids)
+    }
+
+    /// Clear a completed marker only when no pre-deletion requests can exist (startup recovery).
+    pub fn clear_deletion(&self, student: &str) -> Result<()> {
+        validate_student_id(student)?;
+        let _lease = self.deletion_fence(student, true)?;
+        self.clear_deletion_marker(student)
+    }
+
+    /// Clear the marker while retaining the account's deletion fence.
+    pub fn clear_deletion_with_lease(&self, lease: DeletionLease) -> Result<()> {
+        self.validate_deletion_lease(&lease, true)?;
+        self.clear_deletion_marker(&lease.student)
+    }
+
+    fn validate_deletion_lease(&self, lease: &DeletionLease, require_marker: bool) -> Result<()> {
+        let _ = &lease.file;
+        if require_marker && !self.deletion_pending(&lease.student)? {
+            return Err(Error::AccountDeleting);
+        }
+        Ok(())
+    }
+
+    fn clear_deletion_marker(&self, student: &str) -> Result<()> {
+        let dir = self.deletion_dir();
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::remove_file(dir.join(student)).map_err(io)?;
+        std::fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Shared lease for an operation reading/copying an account's filesystem state. Deletion
+    /// waits for existing readers, then excludes new readers until the marker is cleared.
+    pub fn lifecycle_read_lease(&self, student: &str) -> Result<std::fs::File> {
+        self.deletion_fence(student, false)
+    }
+
+    /// Acquire a read lease for auth writes that are valid only while the account is not being
+    /// deleted. Callers must check `deletion_pending` while this lease is held.
+    pub fn account_admission_lease(&self, student: &str) -> Result<std::fs::File> {
+        self.lifecycle_read_lease(student)
+    }
+
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
     /// in-use stores cannot be evicted).
     pub fn cached(&self) -> usize {
@@ -317,6 +835,9 @@ impl StoreManager {
         config: &StoreConfig,
     ) -> Result<Option<Arc<Store>>> {
         let path = self.path_for(student)?;
+        if self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
         // Fast path for non-creating callers: return an already-cached store (bumping LRU), or
         // return None without inserting a slot or evicting anything when no regular file exists.
         if !create {
@@ -337,6 +858,9 @@ impl StoreManager {
             };
             if let Some(slot) = cached_slot {
                 let guard = lock(&slot.store);
+                if self.deletion_pending(student)? {
+                    return Err(Error::AccountDeleting);
+                }
                 if self.closed.load(Ordering::SeqCst) {
                     return Err(Error::StoreManagerClosed);
                 }
@@ -373,6 +897,9 @@ impl StoreManager {
             self.evict(&id, &victim);
         }
         let mut guard = lock(&slot.store);
+        if self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
         // Checked with the slot lock held. `shutdown` sets `closed` first and only then takes
         // each slot's lock to collect its store, so either we see `closed` here, or our open
         // finishes before `shutdown` can lock this slot and it collects (and checkpoints) the
@@ -403,6 +930,18 @@ impl StoreManager {
             self.forget_if_idle(student, &slot);
             return Err(Error::StoreQuota);
         }
+        let lifecycle = match self.lifecycle_lock(student) {
+            Ok(lock) => lock,
+            Err(error) => {
+                drop(guard);
+                self.forget_if_idle(student, &slot);
+                return Err(error);
+            }
+        };
+        // A different manager may have created the marker while we waited for admission.
+        if self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
         let existed = std::fs::symlink_metadata(&path).is_ok();
         let (db, meta) = match schema::open_with_limit(
             &path,
@@ -429,8 +968,11 @@ impl StoreManager {
         };
         let store = Arc::new(Store {
             id: student.to_string(),
+            path,
             db,
             meta,
+            gate: Arc::default(),
+            _lifecycle: lifecycle,
         });
         *guard = Some(store.clone());
         Ok(Some(store))

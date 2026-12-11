@@ -202,8 +202,21 @@ pub trait SignIn: Send + Sync + 'static {
     fn check_request(&self, _account: &str) -> std::result::Result<(), u64> {
         Ok(())
     }
+    /// Revalidates a request's session under the account deletion lease. Implementations that
+    /// do not expose account deletion may keep the default open admission.
+    fn account_admission<'a>(
+        &'a self,
+        _account: &'a str,
+        _headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = Option<std::fs::File>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
     /// Most event streams one account may hold open.
     fn streams_per_account(&self) -> usize;
+}
+
+tokio::task_local! {
+    static ACCOUNT_ADMISSION: Option<Arc<std::fs::File>>;
 }
 
 /// Open event streams per student (public mode's cap).
@@ -480,10 +493,21 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
         // not-found view for anyone else. Signed-out, `/operator` is the plain 404 below,
         // exactly like any other unknown path (never a sign-in redirect: it is not a page
         // route).
-        if is_api && let Err(wait) = sign_in.check_request(&viewer.student) {
-            return crate::mcp::auth::limits::too_many(wait, false);
+        req.extensions_mut().insert(viewer.clone());
+        if is_api {
+            if let Err(wait) = sign_in.check_request(&viewer.student) {
+                return crate::mcp::auth::limits::too_many(wait, false);
+            }
+            let Some(admission) = sign_in
+                .account_admission(&viewer.student, req.headers())
+                .await
+            else {
+                return ApiError::Unauthenticated.into_response();
+            };
+            return ACCOUNT_ADMISSION
+                .scope(Some(Arc::new(admission)), next.run(req))
+                .await;
         }
-        req.extensions_mut().insert(viewer);
         return next.run(req).await;
     }
     if is_api {
@@ -701,7 +725,9 @@ async fn read<T: Send + 'static>(
     require_student(&st.manager, &id)?;
     let manager = st.manager.clone();
     let missing = format!("no student `{id}`");
+    let admission = ACCOUNT_ADMISSION.try_with(Clone::clone).ok().flatten();
     let found = tokio::task::spawn_blocking(move || -> Result<Option<T>> {
+        let _admission = admission;
         // `existing_store` never creates: a file removed since the check above is a 404, not a
         // fresh empty store.
         let Some(store) = manager.existing_store(&id)? else {
@@ -720,6 +746,7 @@ async fn read<T: Send + 'static>(
 
 async fn students(State(st): State<AppState>, viewer: Option<Extension<Viewer>>) -> ApiResult {
     let manager = st.manager.clone();
+    let admission = ACCOUNT_ADMISSION.try_with(Clone::clone).ok().flatten();
     // Public mode: only the viewer, once their store exists — except the operator (#74), who
     // alone sees every student here (the `/operator` list). `None` below is the all-students
     // list, shared with local mode.
@@ -731,15 +758,18 @@ async fn students(State(st): State<AppState>, viewer: Option<Extension<Viewer>>)
             None => Some(String::new()),
         },
     };
-    let list = tokio::task::spawn_blocking(move || match only {
-        // Public mode, not the operator: only the viewer, and only once their store exists.
-        Some(only) => Ok(manager
-            .path_for(&only)
-            .is_ok_and(|p| crate::store::is_regular_file(&p))
-            .then_some(only)
-            .into_iter()
-            .collect()),
-        None => manager.students(),
+    let list = tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        match only {
+            // Public mode, not the operator: only the viewer, and only once their store exists.
+            Some(only) => Ok(manager
+                .path_for(&only)
+                .is_ok_and(|p| crate::store::is_regular_file(&p))
+                .then_some(only)
+                .into_iter()
+                .collect()),
+            None => manager.students(),
+        }
     })
     .await
     .map_err(|e| {

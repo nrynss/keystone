@@ -39,12 +39,16 @@
   // no sign-in — the heading is the student id the operator chose the page by.
   let displayName = $state<string | null>(null);
   let probeResolved = $state(false);
+  let isOwnPublicDashboard = $state(false);
   onMount(() => {
     const controller = new AbortController();
     void probeSessionFull(controller.signal).then((s) => {
       if (controller.signal.aborted) return;
       probeResolved = true;
-      if (s.kind === "in" && s.student === student) displayName = s.name;
+      if (s.kind === "in" && s.student === student) {
+        displayName = s.name;
+        isOwnPublicDashboard = true;
+      }
     });
     return () => controller.abort();
   });
@@ -541,6 +545,13 @@
       <QueryReveal {panels} names={["list_answers", "list_questions", "list_concepts"]} note="list_answers is newest first. The panel shows the latest 100 answers and reports the full count. It joins question prompts and concept names by ID from the other reads." />
       <QueryReveal {panels} names={["mastery_timeline", "meta_read"]} note="Convert each change timestamp to the student's study timezone, then group by local day. Count transitions to mastered except from due as gains, and transitions from mastered or due to slipped as losses." />
     {/if}
+  </section>
+{/if}
+
+{#if isOwnPublicDashboard}
+  <section class="panel" aria-labelledby="account-h">
+    <h2 id="account-h">Account</h2>
+    <a href="/auth/account/delete" data-sveltekit-reload>Delete my account</a>
   </section>
 {/if}
 

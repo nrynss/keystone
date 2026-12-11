@@ -49,6 +49,14 @@ use tools::{
     SubmitAnswerInput, WhyInput,
 };
 
+tokio::task_local! {
+    static MCP_ACCOUNT_ADMISSION: Option<Arc<std::fs::File>>;
+}
+
+pub(crate) fn current_account_admission() -> Option<Arc<std::fs::File>> {
+    MCP_ACCOUNT_ADMISSION.try_with(Clone::clone).ok().flatten()
+}
+
 /// What the server tells the client about itself (`initialize`'s `instructions`).
 ///
 /// The student-experience sentences here (the daily rhythm, the shared call to action, the
@@ -605,29 +613,72 @@ impl ServerHandler for StudyServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let bound = match self.bind(&context).await {
-            Ok(bound) => bound,
-            // No student is known to this session (no student in the URL, or the session is
-            // pinned to another student): the refusal carries no dashboard_url.
-            Err(e) => return Ok(CallToolResponse::Complete(to_call_result(Err(e), None))),
-        };
-        let server = bound.as_ref().unwrap_or(self);
-        let tcc = ToolCallContext::new(server, request, context);
-        match server.tool_router.call(tcc).await? {
-            CallToolResponse::Complete(r)
-                if r.is_error == Some(true) && r.structured_content.is_none() =>
-            {
-                let text: Vec<String> = r
-                    .content
-                    .iter()
-                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-                    .collect();
-                Ok(CallToolResponse::Complete(
-                    server.call_result(Err(ToolError::invalid(text.join(" ")))),
-                ))
+        // Public HTTP admission happened before rmcp parsed the request and selected its
+        // session. Recheck the exact bearer at tool dispatch so a token revoked while the
+        // transport was delayed cannot enter a long-running operation.
+        let route = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<http::StudentRoute>())
+            .cloned();
+        let _account_admission = if let Some(route) = route.as_ref()
+            && let Some(auth) = route.auth.as_ref()
+        {
+            let Some(parts) = context.extensions.get::<axum::http::request::Parts>() else {
+                return Ok(CallToolResponse::Complete(to_call_result(
+                    Err(ToolError::invalid("missing authenticated request context")),
+                    None,
+                )));
+            };
+            let admission = match auth.account_admission(&route.student) {
+                Ok(lease) => lease,
+                Err(_) => {
+                    return Ok(CallToolResponse::Complete(to_call_result(
+                        Err(ToolError::invalid("account deletion is in progress")),
+                        None,
+                    )));
+                }
+            };
+            match auth.authenticate(&parts.headers).await {
+                Ok(token) if token.account == route.student => {}
+                _ => {
+                    return Ok(CallToolResponse::Complete(to_call_result(
+                        Err(ToolError::invalid("the access token is no longer valid")),
+                        None,
+                    )));
+                }
             }
-            other => Ok(other),
-        }
+            admission
+        } else {
+            None
+        };
+        MCP_ACCOUNT_ADMISSION
+            .scope(_account_admission.map(Arc::new), async {
+                let bound = match self.bind(&context).await {
+                    Ok(bound) => bound,
+                    // No student is known to this session (no student in the URL, or the session is
+                    // pinned to another student): the refusal carries no dashboard_url.
+                    Err(e) => return Ok(CallToolResponse::Complete(to_call_result(Err(e), None))),
+                };
+                let server = bound.as_ref().unwrap_or(self);
+                let tcc = ToolCallContext::new(server, request, context);
+                match server.tool_router.call(tcc).await? {
+                    CallToolResponse::Complete(r)
+                        if r.is_error == Some(true) && r.structured_content.is_none() =>
+                    {
+                        let text: Vec<String> = r
+                            .content
+                            .iter()
+                            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                            .collect();
+                        Ok(CallToolResponse::Complete(
+                            server.call_result(Err(ToolError::invalid(text.join(" ")))),
+                        ))
+                    }
+                    other => Ok(other),
+                }
+            })
+            .await
     }
 
     /// The prompts of [`guide::PROMPTS`], for clients that present them in a menu. One

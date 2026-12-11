@@ -108,7 +108,7 @@ fn eviction_and_reopen_keep_data() {
     for (i, id) in ids.iter().enumerate().rev() {
         assert_eq!(count_probes(&m, id), (i % 3) as i64 + 1, "{id}");
     }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 50);
+    assert_eq!(m.students().unwrap().len(), 50);
 }
 
 #[test]
@@ -466,7 +466,15 @@ fn a_store_that_cannot_be_created_leaves_nothing_behind() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert!(left.is_empty(), "{left:?}");
+    // Lifecycle locks are stable empty coordination files, not student stores, and cannot
+    // be unlinked safely while another process might hold or wait on one.
+    assert_eq!(left, vec![std::ffi::OsString::from(".lifecycle")]);
+    assert_eq!(
+        std::fs::metadata(dir.path().join(".lifecycle/kol"))
+            .unwrap()
+            .len(),
+        0
+    );
     assert!(m.students().unwrap().is_empty());
     assert!(m.existing_store("kol").unwrap().is_none());
     assert_eq!(m.cached(), 0);
@@ -481,4 +489,77 @@ fn a_store_that_cannot_be_created_leaves_nothing_behind() {
     assert_eq!(good.students().unwrap(), vec!["kol".to_string()]);
     let z = good.store_in_zone("lee", Some("Asia/Kolkata")).unwrap();
     assert_eq!(z.meta().timezone, "Asia/Kolkata");
+}
+
+#[test]
+fn deletion_marker_blocks_reopen_and_keeps_open_store_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), 2);
+    let held = m.store("gh-1").unwrap();
+    m.store("gh-2").unwrap();
+    std::fs::write(dir.path().join("gh-1.rl.extra"), b"sidecar").unwrap();
+    m.begin_deletion("gh-1").unwrap();
+    assert!(matches!(
+        m.store("gh-1"),
+        Err(keystone::Error::AccountDeleting)
+    ));
+    assert!(matches!(
+        m.remove_deleted_store("gh-1"),
+        Err(keystone::Error::StoreInUse)
+    ));
+    assert!(dir.path().join("gh-1.rl").exists());
+    drop(held);
+    m.remove_deleted_store("gh-1").unwrap();
+    assert!(!dir.path().join("gh-1.rl").exists());
+    assert!(!dir.path().join("gh-1.rl.extra").exists());
+    assert!(dir.path().join("gh-2.rl").exists());
+    assert_eq!(m.pending_deletions().unwrap(), vec!["gh-1"]);
+    m.clear_deletion("gh-1").unwrap();
+    assert!(m.store("gh-1").is_ok());
+}
+
+#[test]
+fn deletion_refuses_store_open_in_another_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = manager(dir.path(), 2);
+    let held = owner.store("gh-3").unwrap();
+    let deleter = manager(dir.path(), 2);
+    deleter.begin_deletion("gh-3").unwrap();
+    assert!(matches!(
+        deleter.remove_deleted_store("gh-3"),
+        Err(keystone::Error::StoreInUse)
+    ));
+    assert!(dir.path().join("gh-3.rl").exists());
+    drop(held);
+    owner.shutdown().unwrap();
+    deleter.remove_deleted_store("gh-3").unwrap();
+    assert!(!dir.path().join("gh-3.rl").exists());
+}
+
+#[test]
+fn deletion_waits_for_shared_filesystem_read_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path(), 2);
+    let held = manager.store("gh-4").unwrap();
+    manager.begin_deletion("gh-4").unwrap();
+    let snapshot = manager.lifecycle_read_lease("gh-4").unwrap();
+    drop(held);
+    assert!(matches!(
+        manager.remove_deleted_store("gh-4"),
+        Err(keystone::Error::StoreInUse)
+    ));
+    assert!(dir.path().join("gh-4.rl").exists());
+    drop(snapshot);
+    manager.remove_deleted_store("gh-4").unwrap();
+    manager.clear_deletion("gh-4").unwrap();
+    assert!(!dir.path().join("gh-4.rl").exists());
+}
+
+#[test]
+fn malformed_deletion_marker_does_not_block_recovery_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path(), 2);
+    std::fs::create_dir_all(dir.path().join(".deletions")).unwrap();
+    std::fs::write(dir.path().join(".deletions/bad!"), b"").unwrap();
+    assert!(manager.pending_deletions().unwrap().is_empty());
 }

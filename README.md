@@ -63,7 +63,26 @@ synthetic algebra study and its answer keys. The walkthrough opens the copy at
 | Hosted public mode | A signed-in student can use MCP with their own guide and receives keys after answers are recorded. The operator and readers of the server's study files or backups can read the raw keys. |
 | Dashboard | The dashboard serves study data and answer history. Key access is through the raw file or MCP after an answer, as described above. |
 
-Hosted mode stores authentication data separately in `<data>/.auth/auth.rl` by default.
+The hosted service runs on a Hetzner server in Germany. Each student's study file contains topics,
+questions, answer keys, verbatim answers and progress. `<data>/.auth/auth.rl` stores authentication
+records, sessions, clients, grants and tokens; GitHub accounts include the login and profile name,
+while email accounts include the lower-cased address. Pending email-code records contain code hashes,
+not codes, and expire within about 20 minutes. Resend receives the address to deliver sign-in codes.
+The operator can read the raw files and backups. Email account IDs in logs are unsalted SHA-256
+hashes of lower-cased addresses, so someone who knows an address can match it to its log lines.
+
+From their dashboard, a hosted user can choose **Delete my account** and confirm. This removes their
+live study file and authentication records and signs them out. Internal usage-budget and lease records
+may remain. Older backups may retain deleted data until expiry, and restoring one may bring it back.
+Local snapshots require the operator's root-owned `BACKUP_ENABLED=1` configuration. Off-box copies
+also require the encrypted upload configuration and an enabled systemd timer; deployment installs
+the timer without activating it. When enabled, the server retains the newest complete snapshot for
+each of 14 UTC dates locally. Encrypted copies go to a private EU Cloudflare R2 bucket; its lifecycle
+deletes objects 14 days after upload. Hourly uploads skip snapshots older than 24 hours, so uploaded
+copies can remain up to about 15 days after capture. An off-box restore still needs verification on
+the hosted server. See the hosted
+[privacy page](https://keystone.nryn.dev/privacy).
+
 [Key access by mode](docs/graph-model.md#who-can-read-the-answer-keys) · [Hosted MCP setup](docs/mcp.md#hosted-public-mode)
 
 To share the sample without its stored keys, export a copy. The copy keeps the study history,

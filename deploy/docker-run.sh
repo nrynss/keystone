@@ -13,6 +13,8 @@
 #   CIMD_ORIGINS   space-separated --cimd-origin prefixes    (none: CIMD off, DCR only)
 #   DATA_DIR       store directory, mounted at /data         (/srv/keystone/data)
 #   ENV_FILE       container environment, mode 0600          (/etc/keystone/env)
+#   BACKUP_DIR     host snapshot directory                   (/srv/keystone/backups)
+#   BACKUP_CONFIG  opt-in and public recipient               (/etc/keystone/backup.conf)
 #   SECRETS_DIR    secret files, each mounted read-only      (/etc/keystone/secrets)
 #   MEMORY_LIMIT   memory cap, swap included                 (768m)
 #   NAME, NETWORK  container name and Docker network         (keystone, proxy)
@@ -33,6 +35,8 @@ EMAIL_FROM="${EMAIL_FROM:-Keystone <sign-in@send.nryn.dev>}"
 CIMD_ORIGINS="${CIMD_ORIGINS:-}"
 DATA_DIR="${DATA_DIR:-/srv/keystone/data}"
 ENV_FILE="${ENV_FILE:-/etc/keystone/env}"
+BACKUP_DIR="${BACKUP_DIR:-/srv/keystone/backups}"
+BACKUP_CONFIG="${BACKUP_CONFIG:-/etc/keystone/backup.conf}"
 SECRETS_DIR="${SECRETS_DIR:-/etc/keystone/secrets}"
 MEMORY_LIMIT="${MEMORY_LIMIT:-768m}"
 NAME="${NAME:-keystone}"
@@ -56,6 +60,58 @@ case "${mode}" in
   600|400) ;;
   *) echo "error: ${ENV_FILE} is mode ${mode}; want 600 (chmod 600 ${ENV_FILE})" >&2; exit 1 ;;
 esac
+
+# Pull before the capability probe, so a rollback can inspect its previous image too.
+if [[ "${IMAGE}" == */* ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+  docker pull --quiet "${IMAGE}" >/dev/null
+fi
+
+usage="$(timeout 10s docker run --rm --network none --read-only --entrypoint /usr/local/bin/keystone "${IMAGE}" serve --help 2>&1 || true)"
+image_supports_backup=0
+if [[ "${usage}" == *--backup-dir* && "${usage}" == *--backup-every* && "${usage}" == *--backup-keep* ]]; then
+  image_supports_backup=1
+fi
+
+has_pending_deletion_marker() {
+  local deletions_dir="${DATA_DIR}/.deletions" marker student
+  [[ -d "${deletions_dir}" && ! -L "${deletions_dir}" ]] || return 1
+  for marker in "${deletions_dir}"/*; do
+    [[ -e "${marker}" || -L "${marker}" ]] || continue
+    student="${marker##*/}"
+    if [[ "${student}" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ && -f "${marker}" && ! -L "${marker}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if (( ! image_supports_backup )) && has_pending_deletion_marker; then
+  echo "error: image lacks account-deletion support and ${DATA_DIR}/.deletions contains a pending deletion; deploy a deletion-aware image and let recovery finish before rollback" >&2
+  exit 1
+fi
+
+backup_enabled=0
+if [[ -e "${BACKUP_CONFIG}" || -L "${BACKUP_CONFIG}" ]]; then
+  [[ -f "${BACKUP_CONFIG}" && ! -L "${BACKUP_CONFIG}" ]] || { echo "error: backup config must be a regular file" >&2; exit 1; }
+  [[ "$(stat -c '%u' "${BACKUP_CONFIG}")" == 0 ]] || { echo "error: backup config must be owned by root" >&2; exit 1; }
+  case "$(stat -c '%a' "${BACKUP_CONFIG}")" in 400|600|644) ;; *) echo "error: backup config must not be group or world writable" >&2; exit 1 ;; esac
+  enabled_lines=$(grep -c '^BACKUP_ENABLED=' "${BACKUP_CONFIG}" || true)
+  [[ "${enabled_lines}" -le 1 ]] || { echo "error: duplicate BACKUP_ENABLED" >&2; exit 1; }
+  if grep -q '^BACKUP_DIR=' "${BACKUP_CONFIG}"; then
+    echo "error: BACKUP_DIR is fixed at /srv/keystone/backups in the upload service" >&2; exit 1
+  fi
+  if grep -qx 'BACKUP_ENABLED=1' "${BACKUP_CONFIG}"; then
+    if (( image_supports_backup )); then
+      backup_enabled=1
+      [[ ! -L "${BACKUP_DIR}" ]] || { echo "error: backup directory may not be a symlink" >&2; exit 1; }
+      mkdir -p "${BACKUP_DIR}"
+      chown 65532:65532 "${BACKUP_DIR}"
+      chmod 0700 "${BACKUP_DIR}"
+    else
+      echo "note: image lacks backup flags; starting it without snapshots" >&2
+    fi
+  fi
+fi
 
 # The data directory: the container runs as uid 65532 and writes its stores here.
 mkdir -p "${DATA_DIR}"
@@ -96,6 +152,11 @@ SERVE_ARGS=(
   --client-ip-header CF-Connecting-IP
 )
 
+if (( backup_enabled )); then
+  DOCKER_ARGS+=(-v "${BACKUP_DIR}:/backups")
+  SERVE_ARGS+=(--backup-dir /backups --backup-every 1d --backup-keep 14)
+fi
+
 github_secret="${SECRETS_DIR}/github-client-secret"
 if [[ -f "${github_secret}" ]]; then
   DOCKER_ARGS+=(-v "${github_secret}:${SECRETS_MOUNT}/github-client-secret:ro")
@@ -119,16 +180,23 @@ for origin in ${CIMD_ORIGINS}; do
   SERVE_ARGS+=(--cimd-origin "${origin}")
 done
 
-# Pull only when the image is not already here, so a rollback to the previous image works even
-# when the registry is unreachable.
-if [[ "${IMAGE}" == */* ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-  docker pull --quiet "${IMAGE}" >/dev/null
-fi
-
 if docker container inspect "${NAME}" >/dev/null 2>&1; then
   echo "Replacing the running ${NAME} container"
-  docker stop --time 30 "${NAME}" >/dev/null || true
+  if ! docker stop --time 30 "${NAME}" >/dev/null; then
+    echo "error: could not stop ${NAME}; keeping the existing container and aborting replacement" >&2
+    exit 1
+  fi
+  if (( ! image_supports_backup )) && has_pending_deletion_marker; then
+    echo "error: a deletion marker appeared while stopping ${NAME}; keeping and restarting the existing deletion-aware container" >&2
+    docker start "${NAME}" >/dev/null || echo "error: could not restart ${NAME}; it remains available for manual recovery" >&2
+    exit 1
+  fi
   docker rm -f "${NAME}" >/dev/null
+fi
+
+if (( ! image_supports_backup )) && has_pending_deletion_marker; then
+  echo "error: a pending deletion appeared before starting an image without account-deletion support" >&2
+  exit 1
 fi
 
 echo "Starting ${NAME} from ${IMAGE}"

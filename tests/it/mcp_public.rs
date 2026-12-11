@@ -3444,6 +3444,7 @@ struct FakeResend {
     sent: Mutex<Vec<Json>>,
     /// How long each send takes, in milliseconds.
     delay_ms: AtomicU64,
+    fail: std::sync::atomic::AtomicBool,
 }
 
 async fn resend_emails(
@@ -3459,6 +3460,9 @@ async fn resend_emails(
             axum::Json(json!({"statusCode": 401, "name": "missing_api_key", "message": "no"})),
         )
             .into_response();
+    }
+    if r.fail.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let delay = r.delay_ms.load(Ordering::SeqCst);
     if delay > 0 {
@@ -3616,6 +3620,32 @@ async fn email_leg(
 
 fn em(address: &str) -> String {
     keystone::mcp::auth::email::store_id(&keystone::mcp::auth::email::normalize(address).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_email_send_is_visible_on_healthz() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, resend) = start_email(dir.path(), |_| {}).await;
+    resend.fail.store(true, Ordering::SeqCst);
+    let login = format!("{}/auth/login", p.base);
+    let (_, response) = ask_code(&p, &Browser::new(&p), &login, "failure@uni.example").await;
+    assert_eq!(response.status(), 200);
+    for _ in 0..100 {
+        let health: Json = p
+            .http
+            .get(format!("{}/healthz", p.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if health["email_send_failures"] == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("failed email send was not counted");
 }
 
 /// Done when: an email sign-in completes end to end through rmcp's OAuth client and lands in
@@ -4592,5 +4622,335 @@ async fn auth_config_reports_the_configured_methods() {
         .await
         .unwrap();
     assert_eq!(cfg, json!({"github": true, "email": true}));
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_restores_auth_store_and_live_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom_auth = dir.path().join(".private-auth").join("shared-auth.rl");
+    let backup_dir = dir.path().join("backups");
+    let p = start_with(dir.path(), HOST, move |cfg, _| {
+        cfg.backup_dir = Some(backup_dir);
+        cfg.public.as_mut().unwrap().auth_store = Some(custom_auth);
+    })
+    .await;
+    let auth = p.server.auth().unwrap();
+    auth.store()
+        .upsert_account("gh-42", 42, "test-user", None, 10)
+        .unwrap();
+    let (token, _) = auth.store().create_session("gh-42", 1000, 10, 0).unwrap();
+    let snapshot = keystone::backup::snapshot(
+        p.server.manager(),
+        Some(auth),
+        &dir.path().join("manual-backups"),
+        14,
+    )
+    .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(snapshot.join("manifest.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == ".auth/auth.rl")
+    );
+    let restored = dir.path().join("restored");
+    keystone::backup::restore(&snapshot, &restored).unwrap();
+    let restored_auth =
+        keystone::mcp::auth::store::AuthStore::open(restored.join(".auth/auth.rl"), 10).unwrap();
+    assert_eq!(
+        restored_auth.session(&token, 11).unwrap().unwrap().0,
+        "gh-42"
+    );
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_skips_pending_store_only_after_auth_revocation_is_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path()).await;
+    let auth = p.server.auth().unwrap();
+    auth.store()
+        .upsert_account("gh-42", 42, "test-user", None, 10)
+        .unwrap();
+    let (token, _) = auth.store().create_session("gh-42", 1000, 10, 0).unwrap();
+    p.server.manager().store("ann").unwrap();
+    p.server.manager().store("gh-42").unwrap();
+
+    // A durable marker by itself is not proof that credentials were revoked. Keep failing
+    // closed until account deletion's auth transaction has completed.
+    let deletion_lease = p.server.manager().begin_deletion("gh-42").unwrap();
+    drop(deletion_lease);
+    let root = dir.path().join("backups");
+    assert!(keystone::backup::snapshot(p.server.manager(), Some(auth), &root, 14).is_err());
+
+    auth.store().delete_account("gh-42").unwrap();
+    auth.store().checkpoint().unwrap();
+    let snapshot = keystone::backup::snapshot(p.server.manager(), Some(auth), &root, 14).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(snapshot.join("manifest.json")).unwrap())
+            .unwrap();
+    let paths: Vec<_> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"ann.rl"));
+    assert!(!paths.contains(&"gh-42.rl"));
+    assert!(paths.contains(&".auth/auth.rl"));
+
+    let restored = dir.path().join("restored");
+    keystone::backup::restore(&snapshot, &restored).unwrap();
+    let restored_manager =
+        keystone::store::StoreManager::new(&restored, 1, keystone::schema::StoreConfig::default())
+            .unwrap();
+    assert_eq!(restored_manager.students().unwrap(), vec!["ann"]);
+    let restored_auth =
+        keystone::mcp::auth::store::AuthStore::open(restored.join(".auth/auth.rl"), 10).unwrap();
+    assert!(restored_auth.session(&token, 11).unwrap().is_none());
+    p.server.shutdown().await.unwrap();
+}
+
+#[test]
+fn delete_account_credentials_are_isolated_and_atomic() {
+    use auth::store::{ClientInfo, CodeGrant, Redeem, TokenTtl};
+    let dir = tempfile::tempdir().unwrap();
+    let store = AuthStore::open(dir.path().join("auth.rl"), 1000).unwrap();
+    for (id, n) in [("gh-1", 1), ("gh-2", 2)] {
+        store.upsert_account(id, n, id, None, 1000).unwrap();
+    }
+    store
+        .create_client(
+            &ClientInfo {
+                id: "kc_1".into(),
+                name: "c".into(),
+                redirect_uris: vec![CALLBACK.into()],
+                kind: "dcr".into(),
+            },
+            1000,
+            10,
+        )
+        .unwrap();
+    let v = verifier();
+    let make_code = |account: &str| {
+        store
+            .create_code(
+                &CodeGrant {
+                    client: "kc_1".into(),
+                    redirect_uri: CALLBACK.into(),
+                    challenge: s256(&v),
+                    resource: "https://k.example/mcp".into(),
+                    scope: "keystone".into(),
+                    account: account.into(),
+                    tz: None,
+                },
+                2000,
+            )
+            .unwrap()
+    };
+    let ttl = TokenTtl {
+        access: 3600,
+        refresh: 86400,
+        grant: 86400,
+        grace: 0,
+        max_grants: 0,
+    };
+    let redeem = Redeem {
+        client: "kc_1",
+        redirect_uri: CALLBACK,
+        verifier: &v,
+        resource: Some("https://k.example/mcp"),
+    };
+    let token1 = store
+        .redeem_code(&make_code("gh-1"), &redeem, ttl, 1010)
+        .unwrap();
+    let token2 = store
+        .redeem_code(&make_code("gh-2"), &redeem, ttl, 1010)
+        .unwrap();
+    let pending = make_code("gh-1");
+    let (session1, _) = store.create_session("gh-1", 2000, 1000, 0).unwrap();
+    let (session2, _) = store.create_session("gh-2", 2000, 1000, 0).unwrap();
+    store
+        .put_email_code("flow1", "gh-1", "hash1", 2000, 1000)
+        .unwrap();
+    store
+        .put_email_code("flow2", "gh-2", "hash2", 2000, 1000)
+        .unwrap();
+    store.delete_account("gh-1").unwrap();
+    assert_eq!(
+        store
+            .check_email_code("flow1", "gh-1", "hash1", 5, 1011)
+            .unwrap(),
+        auth::store::EmailCheck::NoCode
+    );
+    assert_eq!(
+        store
+            .check_email_code("flow2", "gh-2", "hash2", 5, 1011)
+            .unwrap(),
+        auth::store::EmailCheck::Ok
+    );
+    assert!(store.session(&session1, 1011).unwrap().is_none());
+    assert!(store.access(&token1.access, 1011).unwrap().is_none());
+    assert!(
+        store
+            .refresh(&token1.refresh, "kc_1", None, ttl, 1011)
+            .is_err()
+    );
+    assert!(store.redeem_code(&pending, &redeem, ttl, 1011).is_err());
+    assert!(store.session(&session2, 1011).unwrap().is_some());
+    assert!(store.access(&token2.access, 1011).unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_delete_requires_session_csrf_and_exact_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |_, _| {}).await;
+    let b = Browser::new(&p);
+    let url = format!("{}/auth/account/delete", p.base);
+    assert_eq!(b.post_form(&url, &[], Some(&p.base)).await.status(), 401);
+    let cookie = dashboard_login(&p, &b, (101, "alice")).await;
+    let other = Browser::new(&p);
+    dashboard_login(&p, &other, (102, "bob")).await;
+    let client = register(&p, CALLBACK).await;
+    let stale_access = sign_in(&p, &client, (101, "alice")).await.access;
+    let opened = post_mcp(&p, &[("authorization", &format!("Bearer {stale_access}"))]).await;
+    assert!(opened.status().is_success(), "{}", opened.status());
+    let old_mcp_session = opened
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    p.server.manager().store("gh-101").unwrap();
+    p.server.manager().store("gh-102").unwrap();
+    let me: Json = b
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let csrf = me["csrf"].as_str().unwrap();
+    assert_eq!(b.get(&url).await.status(), 200);
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", "bad"), ("confirmation", "alice")],
+            Some(&p.base)
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", csrf), ("confirmation", "Alice")],
+            Some(&p.base)
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        b.post_form(
+            &url,
+            &[("csrf", csrf), ("confirmation", "alice")],
+            Some("https://evil.example")
+        )
+        .await
+        .status(),
+        403
+    );
+    let deleted = b
+        .post_form(
+            &url,
+            &[("csrf", csrf), ("confirmation", "alice")],
+            Some(&p.base),
+        )
+        .await;
+    assert_eq!(deleted.status(), 200);
+    assert!(
+        deleted
+            .text()
+            .await
+            .unwrap()
+            .contains("14 days after upload")
+    );
+    assert!(!dir.path().join("gh-101.rl").exists());
+    assert!(dir.path().join("gh-102.rl").exists());
+    assert_eq!(
+        other.get(&format!("{}/auth/me", p.base)).await.status(),
+        200
+    );
+    let stale = p
+        .http
+        .get(format!("{}/auth/me", p.base))
+        .header("cookie", format!("{}={cookie}", auth::SESSION_COOKIE))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 401);
+    assert!(!dir.path().join(".deletions/gh-101").exists());
+    assert_eq!(status_with_token(&p, &stale_access).await.0, 401);
+    // The deleted account can sign in again immediately, in the same process, with a new
+    // session and an empty study store.
+    let fresh_access = sign_in(&p, &client, (101, "alice")).await.access;
+    let old_session = post_mcp(
+        &p,
+        &[
+            ("authorization", &format!("Bearer {fresh_access}")),
+            ("mcp-session-id", &old_mcp_session),
+            ("mcp-protocol-version", "2025-06-18"),
+        ],
+    )
+    .await;
+    assert_eq!(old_session.status(), StatusCode::NOT_FOUND);
+    assert!(!dir.path().join("gh-101.rl").exists());
+    let fresh_mcp = mcp(&p, &fresh_access).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let fresh_progress = call_raw(&fresh_mcp, "progress", json!({})).await;
+    assert_ne!(fresh_progress.is_error, Some(true));
+    let fresh = Browser::new(&p);
+    dashboard_login(&p, &fresh, (101, "alice")).await;
+    assert_eq!(
+        fresh.get(&format!("{}/auth/me", p.base)).await.status(),
+        200
+    );
+    assert!(dir.path().join("gh-101.rl").exists());
+    p.server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_delete_refuses_an_expired_cookie() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |_, _| {}).await;
+    let browser = Browser::new(&p);
+    dashboard_login(&p, &browser, (111, "expired")).await;
+    p.server.manager().store("gh-111").unwrap();
+    let me: Json = browser
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    p.advance(7 * 86_400 + 1);
+    let response = browser
+        .post_form(
+            &format!("{}/auth/account/delete", p.base),
+            &[
+                ("csrf", me["csrf"].as_str().unwrap()),
+                ("confirmation", "expired"),
+            ],
+            Some(&p.base),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join(".deletions/gh-111").exists());
+    assert!(dir.path().join("gh-111.rl").exists());
     p.server.shutdown().await.unwrap();
 }

@@ -9,8 +9,10 @@
 //! refused (`shutting_down`) and running ones finish their store work ([`Tools::drain`]), their
 //! responses are written ([`McpHttp::wait_responses`]), the MCP sessions end, the dashboard ends
 //! its SSE streams, the HTTP server stops, the background embedding sync stops, and
-//! [`StoreManager::shutdown`] checkpoints every open store and releases its lock. Each stage
-//! waits at most 10 s.
+//! [`StoreManager::shutdown`] checkpoints every open store and releases its lock. Snapshot work
+//! is cancelled before request draining; copy and connection-gate waits cooperate. A Relate
+//! checkpoint or filesystem sync already in progress cannot be interrupted, so shutdown joins
+//! that worker before closing stores rather than detaching a blocking capture.
 //!
 //! **Public mode** ([`HttpConfig::public`], `--public-host`): any listen address, the public
 //! host only, OAuth sign-in ([`crate::mcp::auth`]), MCP at `/mcp` with the student from the
@@ -51,6 +53,9 @@ pub struct HttpConfig {
     pub http: HttpOptions,
     /// Public mode (off by default): see the module docs.
     pub public: Option<PublicConfig>,
+    pub backup_dir: Option<PathBuf>,
+    pub backup_every: std::time::Duration,
+    pub backup_keep: usize,
 }
 
 impl HttpConfig {
@@ -64,6 +69,9 @@ impl HttpConfig {
             timezone: "UTC".into(),
             http: HttpOptions::default(),
             public: None,
+            backup_dir: None,
+            backup_every: std::time::Duration::from_secs(86400),
+            backup_keep: 14,
         }
     }
 }
@@ -79,6 +87,7 @@ pub struct HttpServer {
     stop_http: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
     auth: Option<Arc<Auth>>,
+    backup: Option<crate::backup::Scheduler>,
 }
 
 /// Runs until SIGTERM or Ctrl-C, then shuts down cleanly (module docs).
@@ -93,6 +102,22 @@ pub async fn run(cfg: HttpConfig) -> Result<(), BoxError> {
 pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     if cfg.public.is_none() {
         dashboard::check_listen_addr(cfg.addr)?;
+    }
+    if cfg.backup_dir.is_some() && (cfg.backup_every.is_zero() || cfg.backup_keep == 0) {
+        return Err("backup interval and retention must be positive".into());
+    }
+    if cfg.backup_dir.is_some()
+        && let Some(path) = cfg.public.as_ref().and_then(|p| p.auth_store.as_ref())
+    {
+        if path.extension().is_none_or(|ext| ext != "rl") {
+            return Err("backups require a single-file .rl auth store; directory auth stores cannot be backed up".into());
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => return Err("backups require the configured .rl auth store to be a regular file, not a directory or symlink".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect configured auth store {}: {error}", path.display()).into()),
+        }
     }
     if cfg.http.max_sessions == 0 {
         return Err("--max-sessions must be at least 1".into());
@@ -112,13 +137,20 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
     let manager = Arc::new(StoreManager::new(&cfg.data, cfg.capacity, config)?);
     // Public mode checks its sign-in before anything listens: it never serves unauthenticated.
     let auth = match &cfg.public {
-        Some(public) => match Auth::start(public, &cfg.data, &cfg.timezone) {
-            Ok(auth) => Some(auth),
-            Err(e) => {
-                let _ = manager.shutdown();
-                return Err(e.into());
+        Some(public) => {
+            let mut public = public.clone();
+            public.local_backup_keep = cfg.backup_dir.as_ref().map(|_| cfg.backup_keep);
+            match Auth::start(&public, &cfg.data, &cfg.timezone) {
+                Ok(auth) => {
+                    auth.configure_deletions(manager.clone())?;
+                    Some(auth)
+                }
+                Err(e) => {
+                    let _ = manager.shutdown();
+                    return Err(e.into());
+                }
             }
-        },
+        }
         None => None,
     };
     if cfg.embedder == EmbedderChoice::Hash {
@@ -234,7 +266,21 @@ pub async fn start(cfg: HttpConfig) -> Result<HttpServer, BoxError> {
             auth.store().path().display()
         ),
     }
+    let backup = cfg.backup_dir.map(|root| {
+        let status = auth
+            .as_ref()
+            .map_or_else(Default::default, |auth| auth.backup_status());
+        crate::backup::Scheduler::start(
+            manager.clone(),
+            auth.clone(),
+            root,
+            cfg.backup_every,
+            cfg.backup_keep,
+            status,
+        )
+    });
     Ok(HttpServer {
+        backup,
         addr: local,
         manager,
         tools,
@@ -277,6 +323,10 @@ impl HttpServer {
 
     /// Drains and stops everything, then checkpoints and closes the stores (module docs).
     pub async fn shutdown(self) -> Result<(), BoxError> {
+        if let Some(backup) = &self.backup {
+            // Free snapshot/deletion ordering and connection gates before draining requests.
+            backup.request_stop();
+        }
         if let Some(auth) = &self.auth {
             // Requests still sending their head or an auth body are abandoned now, not waited on.
             auth.begin_shutdown();
@@ -290,6 +340,7 @@ impl HttpServer {
             tracing::warn!("MCP responses still being written after {STAGE_TIMEOUT:?}");
         }
         self.mcp.close();
+        self.mcp.wait_deletion_listener().await;
         self.dashboard.trigger();
         let _ = self.stop_http.send(());
         match tokio::time::timeout(STAGE_TIMEOUT, self.task).await {
@@ -297,6 +348,9 @@ impl HttpServer {
             Ok(Ok(Err(e))) => tracing::warn!(error = %e, "HTTP server stopped with an error"),
             Ok(Err(e)) => tracing::warn!(error = %e, "HTTP server task failed"),
             Err(_) => tracing::warn!("HTTP server did not stop within {STAGE_TIMEOUT:?}"),
+        }
+        if let Some(backup) = self.backup {
+            backup.stop().await;
         }
         self.syncer.stop(STAGE_TIMEOUT).await;
         if let Some(auth) = &self.auth {

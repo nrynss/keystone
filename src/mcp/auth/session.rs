@@ -80,13 +80,19 @@ pub async fn login(
 }
 
 /// Starts a session for `account` (after the GitHub callback) and redirects to `next`.
-pub(super) async fn start_session(auth: &Auth, account: &str, next: &str) -> Response {
+pub(super) async fn start_session(
+    auth: &Auth,
+    account: &str,
+    next: &str,
+    admission: Option<std::fs::File>,
+) -> Response {
     let now = auth.now();
     let ttl = auth.settings.lifetimes.session;
     let store = auth.store.clone();
     let account = account.to_string();
     let max = auth.limits.sessions_per_account;
     let value = match tokio::task::spawn_blocking(move || {
+        let _admission = admission;
         store.create_session(&account, now + ttl, now, max)
     })
     .await
@@ -247,6 +253,126 @@ pub async fn logout(
     res
 }
 
+/// Confirmation page for deletion of the currently signed-in account.
+pub async fn delete_page(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    match auth.viewer_of(&headers).await {
+        Some((_, _, Some(name), value)) => {
+            pages::delete_account(&auth.settings, &name, &csrf_token(&value))
+        }
+        _ => unauthenticated(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeleteForm {
+    csrf: String,
+    confirmation: String,
+}
+
+/// Mark first, revoke credentials, then remove the closed store. A marker remains until startup
+/// recovery so a request authenticated before deletion cannot recreate the store.
+pub async fn delete_account(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<DeleteForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    if !auth.settings.origin_allowed(&headers) {
+        return pages::error(StatusCode::FORBIDDEN, "cross-site form submission refused");
+    }
+    let Some((account, _, Some(name), value)) = auth.viewer_of(&headers).await else {
+        return unauthenticated();
+    };
+    let Ok(Form(form)) = form else {
+        return pages::error(StatusCode::BAD_REQUEST, "malformed deletion form");
+    };
+    if !ct_eq(&form.csrf, &csrf_token(&value)) {
+        return pages::error(
+            StatusCode::FORBIDDEN,
+            "the deletion form is stale; reload it",
+        );
+    }
+    if form.confirmation != name {
+        return pages::error(StatusCode::BAD_REQUEST, "the name or email did not match");
+    }
+    let Some(manager) = auth.deletion_manager.get().cloned() else {
+        return pages::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "account deletion is unavailable",
+        );
+    };
+    let store = auth.store.clone();
+    let publication_manager = manager.clone();
+    let manager_for_status = manager.clone();
+    let account_for_status = account.clone();
+    let auth_for_flows = auth.clone();
+    let session_value = value.clone();
+    let result = tokio::task::spawn_blocking(move || -> crate::Result<Vec<String>> {
+        let _publication = publication_manager.snapshot_publication_delete_lease()?;
+        let lease = manager.acquire_deletion_lease(&account)?;
+        let session_now = auth_for_flows.now();
+        if !store
+            .session(&session_value, session_now)?
+            .is_some_and(|(owner, _, _)| owner == account)
+        {
+            return Err(crate::Error::AccountDeleting);
+        }
+        manager.mark_deletion(&lease)?;
+        // Upstream callbacks may not have revealed their account yet, so these in-flight
+        // proofs cannot be safely selected by account. Existing authenticated sessions are
+        // untouched; browsers with a pending sign-in simply start that sign-in again.
+        auth_for_flows.flows.clear();
+        let hashes = store.delete_account(&account)?;
+        store.checkpoint()?;
+        let invalidated_generation = auth_for_flows.invalidate_account_sessions(&account);
+        manager.remove_deleted_store_with_lease(&lease)?;
+        manager.clear_deletion_with_lease(lease)?;
+        let _ = auth_for_flows
+            .account_deletions
+            .send((account.clone(), invalidated_generation));
+        Ok(hashes)
+    })
+    .await;
+    match result {
+        Ok(Ok(hashes)) => {
+            for h in hashes {
+                let _ = auth.logouts.send(h);
+            }
+            let mut response = pages::account_deleted(&auth.settings);
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0));
+            response
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "account deletion pending recovery");
+            if matches!(e, crate::Error::AccountDeleting) {
+                return unauthenticated();
+            }
+            if matches!(e, crate::Error::StoreInUse)
+                && manager_for_status
+                    .deletion_pending(&account_for_status)
+                    .is_ok_and(|pending| !pending)
+            {
+                return pages::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Deletion is busy. Please retry shortly.",
+                );
+            }
+            pages::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Deletion is pending. Please contact the operator if it does not complete.",
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "account deletion task failed");
+            pages::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Deletion is pending. Please contact the operator if it does not complete.",
+            )
+        }
+    }
+}
+
 impl SignIn for Auth {
     fn host_allowed(&self, req: &Request) -> bool {
         self.settings.host_allowed(req)
@@ -306,6 +432,41 @@ impl SignIn for Auth {
 
     fn check_request(&self, account: &str) -> Result<(), u64> {
         self.check_account_request(account)
+    }
+
+    fn account_admission<'a>(
+        &'a self,
+        account: &'a str,
+        headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = Option<std::fs::File>> + Send + 'a>> {
+        Box::pin(async move {
+            let value = cookie(headers, SESSION_COOKIE)?;
+            if value.is_empty() || value.len() > 128 {
+                return None;
+            }
+            let manager = self.deletion_manager.get()?.clone();
+            let store = self.store.clone();
+            let account = account.to_string();
+            let expected_account = account.clone();
+            let admitted_account = account.clone();
+            let now = self.now();
+            let found = tokio::task::spawn_blocking(move || {
+                let lease = manager.account_admission_lease(&admitted_account).ok()?;
+                if manager.deletion_pending(&admitted_account).ok()? {
+                    return None;
+                }
+                let (owner, login, _) = store.session(&value, now).ok()??;
+                (owner == expected_account).then_some((lease, login))
+            })
+            .await
+            .ok()??;
+            let (lease, login) = found;
+            if self.account_allowed(&account, login.as_deref()) {
+                Some(lease)
+            } else {
+                None
+            }
+        })
     }
 
     fn streams_per_account(&self) -> usize {

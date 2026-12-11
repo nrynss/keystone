@@ -6,6 +6,7 @@
 //! the dashboard ([`dashboard`]) and the MCP server ([`mcp`]); [`serve`] runs MCP over streamable
 //! HTTP with the dashboard.
 
+pub mod backup;
 pub mod bench;
 pub mod dashboard;
 pub mod embed;
@@ -38,6 +39,8 @@ pub enum Error {
     BadStudentId { id: String, why: &'static str },
     #[error("the store manager has been shut down")]
     StoreManagerClosed,
+    #[error("account deletion is in progress")]
+    AccountDeleting,
     #[error("the server has reached its store quota")]
     StoreQuota,
     /// Relate refused to open the student's `.rl` file because another `Database` holds its

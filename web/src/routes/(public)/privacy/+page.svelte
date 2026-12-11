@@ -33,23 +33,22 @@
   <p>
     One graph file (<span class="num">.rl</span>) per student, holding your topics, questions, your
     answers exactly as you gave them, and the mastery changes they caused. Questions carry their
-    answer keys in the same file, fixed when the question is made: a key is shown to you only
-    after that question has an answer, and the raw file itself is readable by whoever operates the
-    server (and by anyone who can open a shared copy of the file — use the keyless export to share
-    a guide safely). Your record is never shared with another student: a signed-in student can
-    only ever open their own.
+    answer keys in the same file, fixed when the question is made. Keystone returns a key through
+    MCP to you and the connected AI only after that question has an answer. The raw file itself is
+    readable by whoever operates the server (and by anyone who can open a shared copy of the file —
+    use the keyless export to share a guide safely). Your record is never shared with another
+    student: a signed-in student can only ever open their own.
   </p>
 
   <h3>Your sign-in record</h3>
   <p>
     Stored separately from study records.{#if config.github}{' '}For a GitHub account: GitHub's numeric user id (which
     never changes), your latest GitHub login and profile name, and your first and last sign-in.{/if}{#if config.email}{' '}For an email account: your normalised address (lower-cased; the email itself is sent to the address as you
-    typed it), and your first and last sign-in. The address is kept so that a deletion
-    confirmation can be sent to it; it is not used for anything else, and no mailing is ever sent.
+    typed it), and your first and last sign-in. The address is kept for account identification and deletion confirmation.
     An address that asks for a code but never completes a sign-in is not stored: only a record
     keyed by a hash of that sign-in attempt is kept, holding a hash of the code and your account
     id (which is itself a hash of the address) — never the address itself in that record — and it
-    expires.{/if}
+    expires within about 20 minutes.{/if}
   </p>
   {#if config.email}
     <p>
@@ -69,7 +68,9 @@
 
   <h3>Logs</h3>
   <p>
-    The server logs to its own console (start-up lines, errors, and refused requests). At the
+    The server logs to its own console (start-up lines, errors, and refused requests). Email account
+    IDs in logs are unsalted SHA-256 hashes of lower-cased addresses: someone who knows an address
+    can match it to its log lines. At the
     default log level, logs never carry answer keys. Protocol-level debug logging is off unless
     whoever runs the server turns it on deliberately; it can include your answers.
   </p>
@@ -78,9 +79,11 @@
 <section aria-labelledby="where-h">
   <h2 id="where-h">Where it lives</h2>
   <p>
-    On the hosted server, study files live in the operator's data directory (one
+    The hosted server runs on a Hetzner server in Germany. The operator can read the raw study
+    and sign-in files and any backups, including answer keys. Study files live in the operator's data directory (one
     <span class="num">&lt;student-id&gt;.rl</span> file per student), and sign-in data in its own
-    separate file in the same directory tree. On your own machine, the same files are in the
+    separate <span class="num">.auth/auth.rl</span> file in the same directory tree, along with
+    sessions, clients, grants, tokens and pending email-code hashes. On your own machine, the same files are in the
     <span class="num">--data</span> directory you chose (by default <span class="num">data/</span>) —
     the file is the record, and it can be moved or inspected with the Relate command line.
   </p>
@@ -95,22 +98,31 @@
     after registering — or sooner if the cap on unused clients needs the space.
   </p>
   <p>
-    <em>
-      The backup schedule and restore testing are being finalised; until they are published, treat
-      the operator's copies of the data directory (including any backups) as able to read the raw
-      files, answer keys included.
-    </em>
+    Local backups require the operator's root-owned <span class="num">BACKUP_ENABLED=1</span>
+    configuration. Off-box uploads also require the encrypted upload configuration and the systemd
+    timer to be enabled; deployment installs that timer but does not activate it. When enabled, the
+    server takes daily snapshots and retains the newest complete snapshot for each of
+    14 UTC dates locally. This is a date-count limit rather than a strict age limit, so a missed
+    snapshot can leave an older complete copy on disk. Encrypted copies are uploaded to a private Cloudflare R2 bucket in the EU;
+    the bucket lifecycle deletes objects 14 days after upload. The uploader runs hourly and skips
+    snapshots at least 24 hours old, so an uploaded copy can remain up to about 15 days after
+    capture. These limits come from local date-based pruning, the upload age limit, and the bucket's
+    upload-based lifecycle. The hosted restore process has not yet been verified, so backups should
+    not be relied on as a complete recovery guarantee. Backups include personal data and answer keys.
   </p>
 </section>
 
 <section aria-labelledby="deletion-h">
   <h2 id="deletion-h">Deleting your data</h2>
   <p>
-    There is no self-serve account deletion yet. To have your sign-in record and study file
-    deleted, contact the operator of the server you use — for the hosted server, that is whoever
-    runs keystone.nryn.dev (reach them through the <a href={REPO_URL}>project repository</a>). On a
-    server you run yourself, stop Keystone and delete the files in its data directory; that is the
-    whole record.
+    On the hosted server, choose “Delete my account” at the bottom of your dashboard and confirm
+    your identity as shown. This removes your study file and account, sessions, grants, tokens and
+    pending email codes from the live data, and signs you out. A later sign-in starts a fresh record.
+    Some internal usage-budget and lease records may remain after deletion. A retained backup may
+    still contain deleted data; restoring it can bring that data back. When backups are enabled,
+    local snapshots retain the newest complete copy for up to 14 UTC dates, while uploaded copies
+    are scheduled for deletion 14 days after upload.
+    On a server you run yourself, stop Keystone and delete the files in its data directory.
   </p>
   <p>
     Deleting an exported copy is the same either way: it is a file, and deleting the file deletes

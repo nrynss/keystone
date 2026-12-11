@@ -313,6 +313,11 @@ gh workflow run deploy.yml -f digest=<older digest>
 migrated down, so an image older than a schema change may refuse the stores. Read the logs if
 the rollback's health check fails.
 
+Do not roll back to a pre-#32 image while `/srv/keystone/data/.deletions` contains a valid
+account marker. Those images ignore pending deletion markers. Keep a deletion-aware image
+running until recovery finishes and clears the marker; `docker-run.sh` checks this before
+stopping the active container when the selected image lacks deletion support.
+
 ### Back up `/srv/keystone/data`
 
 The directory holds one Relate store per student (`*.rl`) and the auth store
@@ -331,6 +336,80 @@ docker start keystone
 encrypt it, because the auth store holds token hashes and account emails. To restore, stop the
 container, replace `/srv/keystone/data` with the archive's `data/`, run
 `chown -R 65532:65532 /srv/keystone/data`, and start the container.
+
+### Server snapshots and restore (staged)
+
+HTTP mode can be configured with `--backup-dir DIR --backup-every 1d --backup-keep 14`.
+The interval accepts positive integer `s`, `m`, `h` or `d` units; the defaults are one day
+and 14 UTC dates. Retention keeps the newest complete snapshot for each date, so restarts
+do not shorten the window. Backups are off unless a directory is specified. The server
+snapshots on startup and then at the interval; writes to each store wait while its snapshot
+is copied. Each snapshot contains `manifest.json` with SHA-256 hashes and sizes. Incomplete
+snapshots have no manifest and are removed at the next snapshot start; failed runs also remove
+their private plaintext staging directory. Public `/healthz` reports the
+last successful snapshot time and a failure counter; details are in server logs. These
+snapshots are per-file consistent, not a single simultaneous transaction across stores.
+On shutdown, the server requests snapshot cancellation before draining requests. Connection-gate
+waits and file copies stop cooperatively; a Relate checkpoint or filesystem sync already underway
+cannot be interrupted. Keystone joins that capture before closing stores, so an unusually slow
+checkpoint or sync can delay shutdown.
+
+Restore into a new, non-existing directory with `scripts/restore.sh SNAPSHOT DIR`, with
+`KEYSTONE_BIN` set to the binary if it is not on PATH. To restore an encrypted archive,
+set `AGE_IDENTITY` to the private identity file on the recovery machine and give the
+`.tar.age` file as SNAPSHOT. The restore verifies the manifest before writing the new data
+directory atomically after validation. Restore refuses an existing target. Treat both scratch
+data and temporary decrypted archives as sensitive. The off-box restore path has not yet been
+verified on the hosted server. When backups are enabled in public mode, the default
+`--data/.auth/auth.rl` auth store is included as `.auth/auth.rl` in the snapshot. A custom auth
+store is supported when it is a regular single-file path ending in `.rl`; backup restore places
+that file at the default `.auth/auth.rl` location. Directory-based auth stores are refused when
+backups are enabled.
+
+### Staged off-box uploader
+
+`deploy/backup-upload.sh` and `deploy/keystone-backup.{service,timer}` are installed by
+deployment, but deployment does not enable or start the timer. The configured private EU R2
+bucket lifecycle deletes objects 14 days after upload. End-to-end hosted restore has not yet
+been demonstrated.
+
+The host needs `age`, `curl` with AWS SigV4 support, `tar` and util-linux `setpriv` at
+`/usr/bin/setpriv`. The service switches to uid/gid 65532 with `setpriv`, so no matching host
+account or NSS entry is needed. It reads the R2
+credentials and EU endpoint from `/etc/keystone/secrets/r2-backup` and the public recipient
+from `/etc/keystone/backup.conf`:
+
+```ini
+BACKUP_ENABLED=1
+AGE_RECIPIENT=age1...public-key...
+```
+
+Install this public configuration as a root-owned regular `/etc/keystone/backup.conf`, mode
+0644 or 0600. Without the explicit `BACKUP_ENABLED=1`, neither the server nor uploader
+starts backup work. On the next deploy, the server uses `/srv/keystone/backups` (created
+mode 0700, owned by 65532) and takes snapshots with a daily interval and 14-date retention.
+The uploader reads the same directory. After review, install `age` and explicitly enable
+the already-installed timer with `systemctl enable --now keystone-backup.timer`. Disabling
+backups requires setting `BACKUP_ENABLED=0`, redeploying the container, and stopping the timer;
+the uploader also refuses to run while disabled. Rollback to an older image probes its CLI
+and starts it without backup flags when unsupported, so local snapshots pause during rollback.
+The opt-in file contains only public configuration; keep R2 credentials in their separate
+mode-0400 secrets file.
+
+The packaged host age 1.2.1 supports classic X25519 recipients; generate the identity
+on the recovery machine with a compatible `age-keygen` (with age 1.4, use
+`age-keygen -pq=false`). Keep the age private identity off the server. The service runs as uid/gid 65532, which must
+be able to read both configuration files and snapshots. It uploads only timestamp-named
+snapshot directories containing `manifest.json`; it does not overwrite existing R2 objects,
+so retries do not extend their lifecycle. It uses R2's conditional `If-None-Match: *` create; a
+concurrent uploader that loses the race treats HTTP 412 as already uploaded. A shared `.snapshot.lock`
+lease protects the local tar read from retention pruning, then releases before network upload. The
+timer runs hourly and uploads only snapshots younger
+than 24 hours, preventing a long outage from backfilling older personal data. R2 expiry runs from
+upload, so an uploaded object expires after 14 days and may remain about 15 days after capture. It
+streams the archive into age and uploads the
+encrypted file. Each R2 request has a finite connection and total deadline. Check
+`journalctl -u keystone-backup.service` for errors.
 
 ### Logs
 

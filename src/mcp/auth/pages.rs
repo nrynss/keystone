@@ -425,6 +425,39 @@ pub fn consent(
 }
 
 /// The sign-out page (a form, so signing out is a POST with a CSRF token).
+pub fn delete_account(settings: &Settings, name: &str, csrf: &str) -> Response {
+    let retention = deletion_retention(settings);
+    let body = format!(
+        "<h1>Delete my account</h1><p>This removes your account and study data. {retention} See the <a href=\"/privacy\">privacy page</a> for details.</p><p>Type <strong>{}</strong> exactly to confirm.</p><form method=\"post\" action=\"{}/auth/account/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label for=\"confirmation\">Name or email</label><input id=\"confirmation\" name=\"confirmation\" required><div class=\"actions\"><button class=\"primary\" type=\"submit\">Delete my account</button></div></form>",
+        esc(name),
+        esc(&settings.base),
+        esc(csrf)
+    );
+    page(StatusCode::OK, "Delete my account", &body, "'self'")
+}
+
+pub fn account_deleted(settings: &Settings) -> Response {
+    let retention = deletion_retention(settings);
+    page(
+        StatusCode::OK,
+        "Account deleted",
+        &format!(
+            "<h1>Account deleted</h1><p>Your account and study data have been removed. {retention}</p>"
+        ),
+        "'self'",
+    )
+}
+
+fn deletion_retention(settings: &Settings) -> String {
+    let local = match settings.local_backup_keep {
+        Some(days) => format!(
+            "This server keeps up to one complete local snapshot for each of its {days} newest UTC dates; its newest complete snapshot remains available if a later run fails. "
+        ),
+        None => "Local snapshots are not configured on this server. ".to_string(),
+    };
+    format!("{local}Hosted encrypted Cloudflare R2 copies are removed 14 days after upload.")
+}
+
 pub fn logout(settings: &Settings, login: Option<&str>, csrf: &str) -> Response {
     // A GitHub login is shown as `@login`, an email account's label (its address) as it is.
     let who = login
@@ -478,7 +511,22 @@ mod tests {
             resource: "https://keystone.example/mcp".into(),
             operator: None,
             lifetimes: Lifetimes::default(),
+            local_backup_keep: None,
         }
+    }
+
+    #[test]
+    fn deletion_retention_reports_configured_local_count_and_r2_expiry() {
+        let mut settings = settings();
+        settings.local_backup_keep = Some(3);
+        let retention = deletion_retention(&settings);
+        assert!(
+            retention.contains("one complete local snapshot for each of its 3 newest UTC dates")
+        );
+        assert!(retention.contains("14 days after upload"));
+
+        settings.local_backup_keep = None;
+        assert!(deletion_retention(&settings).contains("Local snapshots are not configured"));
     }
 
     fn request(name: &str, kind: &str, id: &str, redirect_uri: &str) -> AuthzRequest {

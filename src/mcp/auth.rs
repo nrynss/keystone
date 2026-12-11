@@ -573,6 +573,8 @@ pub struct PublicConfig {
     pub clock: AuthClock,
     /// How often expired codes, tokens, sessions and unused clients are removed.
     pub cleanup_every: Duration,
+    /// Number of UTC dates of complete local snapshots retained when local backups are enabled.
+    pub local_backup_keep: Option<usize>,
     /// How often an open dashboard event stream checks that its session is still live (a
     /// sign-out ends it at once).
     pub session_recheck: Duration,
@@ -594,6 +596,7 @@ impl PublicConfig {
             lifetimes: Lifetimes::default(),
             clock: AuthClock::system(),
             cleanup_every: Duration::from_secs(600),
+            local_backup_keep: None,
             session_recheck: Duration::from_secs(30),
         }
     }
@@ -641,6 +644,8 @@ pub struct Settings {
     /// open `/operator`.
     pub operator: Option<String>,
     pub lifetimes: Lifetimes,
+    /// Local snapshot retention passed by the hosting server, if enabled.
+    pub local_backup_keep: Option<usize>,
 }
 
 impl Settings {
@@ -684,6 +689,7 @@ impl Settings {
             base_url,
             operator,
             lifetimes: cfg.lifetimes,
+            local_backup_keep: cfg.local_backup_keep,
         })
     }
 
@@ -1015,6 +1021,12 @@ impl Flows {
         self.lock().map.remove(&hash(id))
     }
 
+    /// Deletion invalidates every in-flight upstream proof. Some flows do not know their
+    /// account until the delayed callback or code check completes.
+    fn clear(&self) {
+        self.lock().map.clear();
+    }
+
     fn purge(&self, now_s: i64) {
         self.lock().map.retain(|_, f| f.expires_s > now_s);
     }
@@ -1045,7 +1057,7 @@ pub struct Auth {
     /// Email sign-in (`None`: off).
     resend: Option<Arc<email::Resend>>,
     cimd: cimd::Cimd,
-    flows: Flows,
+    flows: Arc<Flows>,
     clock: AuthClock,
     /// The server default zone (for the consent page's zone field).
     default_tz: String,
@@ -1063,9 +1075,17 @@ pub struct Auth {
     email_check_ip_limit: Limiter,
     email_check_flow_limit: Limiter<String>,
     email_daily: email::DailyCount,
+    email_send_failures: std::sync::atomic::AtomicU64,
+    backup_status: crate::backup::SharedStatus,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
+    /// MCP transports opened under an account must end when that account is deleted.
+    account_deletions: tokio::sync::broadcast::Sender<(String, u64)>,
+    /// In-memory generation bound to each public MCP transport. A deletion makes every old
+    /// transport stale even after the same account signs in again.
+    session_generations: Mutex<HashMap<String, u64>>,
     session_recheck: Duration,
+    deletion_manager: std::sync::OnceLock<Arc<crate::store::StoreManager>>,
     /// Shutdown has begun: idle connections close and auth bodies still arriving are dropped.
     closing: CancellationToken,
     stop: CancellationToken,
@@ -1150,7 +1170,7 @@ impl Auth {
             github,
             resend,
             cimd: cimd::Cimd::new(origins)?,
-            flows: Flows::default(),
+            flows: Arc::default(),
             clock: cfg.clock.clone(),
             default_tz: default_tz.to_string(),
             allow: cfg.allow.clone(),
@@ -1167,8 +1187,13 @@ impl Auth {
             email_check_ip_limit: Limiter::new(cfg.limits.clamped().email_checks),
             email_check_flow_limit: Limiter::new(cfg.limits.clamped().email_checks_per_flow),
             email_daily: email::DailyCount::default(),
+            email_send_failures: std::sync::atomic::AtomicU64::new(0),
+            backup_status: Default::default(),
             logouts: tokio::sync::broadcast::channel(1024).0,
+            account_deletions: tokio::sync::broadcast::channel(128).0,
+            session_generations: Mutex::default(),
             session_recheck: cfg.session_recheck,
+            deletion_manager: std::sync::OnceLock::new(),
             closing: CancellationToken::new(),
             stop: CancellationToken::new(),
             cleaner: Mutex::new(None),
@@ -1180,6 +1205,10 @@ impl Auth {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub(crate) fn backup_status(&self) -> crate::backup::SharedStatus {
+        self.backup_status.clone()
     }
 
     pub fn store(&self) -> &Arc<AuthStore> {
@@ -1209,6 +1238,44 @@ impl Auth {
         self.flows.len()
     }
 
+    pub(crate) fn subscribe_account_deletions(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(String, u64)> {
+        self.account_deletions.subscribe()
+    }
+
+    pub(crate) fn session_generation(&self, account: &str) -> u64 {
+        self.session_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(account)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn invalidate_account_sessions(&self, account: &str) -> u64 {
+        let mut generations = self
+            .session_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let generation = generations.entry(account.to_string()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    /// Lease an account's identity write against deletion. A flow reaching this point while
+    /// deletion owns the account fence is refused; it must start again after deletion completes.
+    pub(crate) fn account_admission(&self, account: &str) -> crate::Result<Option<std::fs::File>> {
+        let Some(manager) = self.deletion_manager.get() else {
+            return Ok(None);
+        };
+        let lease = manager.account_admission_lease(account)?;
+        if manager.deletion_pending(account)? {
+            return Err(crate::Error::AccountDeleting);
+        }
+        Ok(Some(lease))
+    }
+
     /// Whether a GitHub account may sign in (the allowlist; everyone when it is empty).
     pub fn allows(&self, user: &GithubUser) -> bool {
         self.allow.allows(user.id, Some(&user.login))
@@ -1218,6 +1285,13 @@ impl Auth {
     /// earlier is still allowed: an allowlist changed by a restart applies to tokens and
     /// sessions issued before it.
     fn account_allowed(&self, account: &str, login: Option<&str>) -> bool {
+        if self
+            .deletion_manager
+            .get()
+            .is_some_and(|m| m.deletion_pending(account).unwrap_or(true))
+        {
+            return false;
+        }
         if self.allow.is_empty() {
             return true;
         }
@@ -1228,6 +1302,33 @@ impl Auth {
             .strip_prefix("gh-")
             .and_then(|id| id.parse::<u64>().ok())
             .is_some_and(|id| self.allow.allows(id, login))
+    }
+
+    /// Recover interrupted deletions before the public server accepts requests.
+    pub fn configure_deletions(
+        &self,
+        manager: Arc<crate::store::StoreManager>,
+    ) -> crate::Result<()> {
+        for id in manager.pending_deletions()? {
+            // A single damaged or temporarily locked account must not prevent unrelated
+            // accounts from authenticating. The marker is intentionally retained on every
+            // failure so this account remains quarantined and is retried on the next startup.
+            let recovered = (|| -> crate::Result<()> {
+                let _publication = manager.snapshot_publication_delete_lease()?;
+                let lease = manager.begin_deletion(&id)?;
+                self.store.delete_account(&id)?;
+                self.store.checkpoint()?;
+                manager.remove_deleted_store_with_lease(&lease)?;
+                manager.clear_deletion_with_lease(lease)
+            })();
+            if let Err(error) = recovered {
+                tracing::error!(account = %id, error = %error, "account deletion recovery pending");
+            }
+        }
+        self.deletion_manager
+            .set(manager)
+            .map_err(|_| crate::Error::StoreManagerClosed)?;
+        Ok(())
     }
 
     /// Runs one cleanup now (the task runs it every `cleanup_every`).
@@ -1302,6 +1403,10 @@ impl Auth {
             .route(
                 "/auth/logout",
                 get(session::logout_page).post(session::logout),
+            )
+            .route(
+                "/auth/account/delete",
+                get(session::delete_page).post(session::delete_account),
             )
             .route("/auth/me", get(session::me))
             .route("/auth/config", get(session::config))
@@ -1562,11 +1667,18 @@ async fn limited(auth: &Auth, mut req: Request, next: Next) -> Response {
 }
 
 /// `GET /healthz`: `{"status": "ok", "version", "commit"}`.
-async fn healthz() -> Response {
+async fn healthz(State(auth): State<Arc<Auth>>) -> Response {
+    let status = auth
+        .backup_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     axum::Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "commit": COMMIT,
+        "email_send_failures": auth.email_send_failures.load(std::sync::atomic::Ordering::Relaxed),
+        "backup": { "last_success": status.last_success, "failures": status.failures, "last_error": status.last_error.as_ref().map(|_| "snapshot failed; see server logs") },
     }))
     .into_response()
 }
