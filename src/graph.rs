@@ -410,6 +410,16 @@ pub fn concept_subject(conn: &mut Connection, concept_id: &str) -> Result<Option
     }
 }
 
+/// Every stored material's `(id, title)`, ordered by id (`list_materials`).
+fn material_titles(conn: &mut Connection) -> Result<Vec<(String, String)>> {
+    let r = queries::LIST_MATERIALS.run(conn, Default::default())?;
+    let mut out = Vec::with_capacity(r.rows.len());
+    for row in 0..r.rows.len() {
+        out.push((string_col(&r, row, "id")?, string_col(&r, row, "title")?));
+    }
+    Ok(out)
+}
+
 /// The subject a call's concepts belong to (#59), found or created in the caller's
 /// transaction. See [`add_concepts`] for the `None` resolution.
 fn resolve_subject_in_tx(
@@ -429,17 +439,32 @@ fn resolve_subject_in_tx(
     let subjects = list_subjects(conn)?;
     match subjects.len() {
         0 => {
-            // Named from the first material (in concept, then material order) the call's
-            // concepts link to and this call carries; else the fallback name.
-            let mut name = DEFAULT_SUBJECT_NAME.to_string();
+            // Named from the first material (in concept, then material order as given) the
+            // batch's concepts link to: stored titles first (the tool path passes no
+            // materials of its own — they were added earlier with add_material), then this
+            // call's materials. Batch order is the add-path analogue of the migration's
+            // earliest-created concept. Else the fallback name.
+            let stored = material_titles(conn)?;
+            let mut name = None;
             'outer: for c in concepts {
                 for mid in &c.materials {
-                    if let Some(m) = materials.iter().find(|m| &m.id == mid) {
-                        name = m.title.clone();
+                    if let Some((_, title)) = stored.iter().find(|(id, _)| id == mid) {
+                        name = Some(title.clone());
                         break 'outer;
                     }
                 }
             }
+            if name.is_none() {
+                'outer2: for c in concepts {
+                    for mid in &c.materials {
+                        if let Some(m) = materials.iter().find(|m| &m.id == mid) {
+                            name = Some(m.title.clone());
+                            break 'outer2;
+                        }
+                    }
+                }
+            }
+            let name = name.unwrap_or_else(|| DEFAULT_SUBJECT_NAME.to_string());
             let normalized = truncate_name(&normalize_subject_name(&name));
             let normalized = if normalized.is_empty() {
                 DEFAULT_SUBJECT_NAME.to_string()

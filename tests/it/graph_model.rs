@@ -1014,6 +1014,9 @@ fn open_reopen_and_run_every_query_on_fixture_graph() {
         assert_eq!(col(&subs, 0, "concepts"), &Value::Int(5));
         let fm = r.run(queries::SUBJECT_FIRST_MATERIAL, Params::new());
         assert_eq!(col(&fm, 0, "title"), &s("Chapter 3: Ratios"));
+        let mats = r.run(queries::LIST_MATERIALS, Params::new());
+        assert_eq!(mats.rows.len(), 1);
+        assert_eq!(col(&mats, 0, "title"), &s("Chapter 3: Ratios"));
         let subj = r.run(queries::CONCEPT_SUBJECT, params([("id", s("rates"))]));
         assert_eq!(col(&subj, 0, "subject_id"), &s("chapter-3-ratios"));
         let qc = r.run(

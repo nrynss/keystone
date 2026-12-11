@@ -469,6 +469,7 @@ queries! {
     // Reads.
     READ_CONCEPT => "read_concept",
     LIST_SUBJECTS => "list_subjects",
+    LIST_MATERIALS => "list_materials",
     CONCEPT_SUBJECT => "concept_subject",
     SUBJECT_FIRST_MATERIAL => "subject_first_material",
     COUNT_QUESTIONS_IN_SUBJECT => "count_questions_in_subject",

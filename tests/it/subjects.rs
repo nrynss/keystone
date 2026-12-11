@@ -11,8 +11,8 @@ use keystone::grade::{self, Key, NewQuestion};
 use keystone::graph::{self, NewConcept, NewMaterial};
 use keystone::mastery::{self, Status};
 use keystone::mcp::tools::{
-    AddConceptsInput, AddSubjectInput, ConceptInput, ListInput, ListSubjectsInput,
-    NextToStudyInput, ProgressInput, RecallInput, Tools,
+    AddConceptsInput, AddMaterialInput, AddSubjectInput, ConceptInput, ListInput,
+    ListSubjectsInput, NextToStudyInput, ProgressInput, RecallInput, Tools,
 };
 use keystone::mcp::{Ids, Syncer};
 use keystone::queries::{self, params, s};
@@ -438,6 +438,143 @@ fn tool_concept(id: &str, prerequisites: &[&str]) -> ConceptInput {
         prerequisites: prerequisites.iter().map(|p| p.to_string()).collect(),
         materials: vec![],
     }
+}
+
+fn disabled_tools(dir: &std::path::Path) -> (Arc<Tools>, Arc<StoreManager>) {
+    let manager = Arc::new(StoreManager::new(dir, 4, StoreConfig::default()).unwrap());
+    let tools = Arc::new(Tools::new(
+        manager.clone(),
+        keystone::dashboard::ChangeFeed::new(),
+        TestClock::new(NOW).clock(),
+        Ids::new("t"),
+        None,
+        Syncer::disabled(),
+    ));
+    (tools, manager)
+}
+
+/// Review Finding 1: the tool path passes no materials of its own, so the omitted-subject
+/// default must be named from the **stored** material added earlier, not "First subject".
+#[tokio::test]
+async fn omitted_subject_default_is_named_from_the_stored_material() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, _manager) = disabled_tools(dir.path());
+    tools
+        .add_material(
+            "ann",
+            AddMaterialInput {
+                id: "ch1".into(),
+                title: "Kannada basics".into(),
+                source: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let added = tools
+        .add_concepts(
+            "ann",
+            AddConceptsInput {
+                concepts: vec![ConceptInput {
+                    materials: vec!["ch1".into()],
+                    ..tool_concept("letters", &[])
+                }],
+                subject: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(added["subject"]["name"], "Kannada basics", "{added}");
+    assert_eq!(added["subject"]["id"], "kannada-basics");
+    assert_eq!(added["subject"]["created"], true);
+    let listed = tools
+        .list_subjects("ann", ListSubjectsInput {})
+        .await
+        .unwrap();
+    assert_eq!(listed["subjects"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["subjects"][0]["name"], "Kannada basics");
+    assert_eq!(listed["subjects"][0]["concepts"], 1);
+}
+
+/// Review Finding 6: `progress`'s getting_started scope is exactly `next_to_study`'s and
+/// `due_for_review`'s — no live topics in the requested scope (whole record, or the
+/// filtered subject), an existing-but-empty subject included.
+#[tokio::test]
+async fn progress_getting_started_follows_the_requested_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, manager) = disabled_tools(dir.path());
+    let has_gs = |v: &serde_json::Value| v.get("getting_started").is_some();
+
+    // Empty record: present.
+    let v = tools
+        .progress("ann", ProgressInput::default())
+        .await
+        .unwrap();
+    assert!(has_gs(&v), "{v}");
+
+    // Retired-only record: still present (no live topics store-wide).
+    manager
+        .with_connection("ann", |conn| {
+            graph::add_concepts(conn, &[], &[concept("gone", "Gone", &[])], NOW)?;
+            graph::retire_concept(conn, "gone", NOW)?;
+            Ok(())
+        })
+        .unwrap();
+    let v = tools
+        .progress("ann", ProgressInput::default())
+        .await
+        .unwrap();
+    assert!(has_gs(&v), "retired-only: {v}");
+
+    // A live topic in Alpha: absent store-wide and for Alpha.
+    tools
+        .add_concepts(
+            "ann",
+            AddConceptsInput {
+                concepts: vec![tool_concept("live", &[])],
+                subject: Some("Alpha".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let v = tools
+        .progress("ann", ProgressInput::default())
+        .await
+        .unwrap();
+    assert!(!has_gs(&v), "live store-wide: {v}");
+    let v = tools
+        .progress(
+            "ann",
+            ProgressInput {
+                subject: Some("Alpha".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!has_gs(&v), "live in Alpha: {v}");
+
+    // An existing-but-empty subject: present, with the subject echo and zero counts.
+    tools
+        .add_subject(
+            "ann",
+            AddSubjectInput {
+                name: "Empty".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let v = tools
+        .progress(
+            "ann",
+            ProgressInput {
+                subject: Some("Empty".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(has_gs(&v), "empty subject: {v}");
+    assert_eq!(v["subject"]["id"], "empty");
+    assert_eq!(v["subject"]["name"], "Empty");
+    assert_eq!(v["concepts"]["total"], 0);
 }
 
 #[tokio::test]

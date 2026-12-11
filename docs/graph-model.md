@@ -401,7 +401,10 @@ counting in no subject's live counts.
   A subject started two months after another masters on the same 3-day spread as day one
   instead of waiting out the other subject's 14-day cap. On a pre-subject store opened
   read-only (no `IN_SUBJECT` edges) the concept has no subject and the start falls back to
-  the earliest live answer store-wide — the pre-#59 behaviour.
+  the earliest live answer store-wide — the pre-#59 behaviour. Retired concepts never
+  anchor their subject's start either, so a retired concept's historical gates (as `why`
+  reports them) are measured against its subject's *live* start — and read span 0, with
+  `spread_met` following from its own span alone, when the subject has no live answers.
 - **Filtering.** The study queries take `$subject_id` (null: all subjects, the default) and
   return `subject_id`/`subject_name`: `next_to_study`, `next_to_study_projected`,
   `due_for_review`, plus `subject_id`/`subject_name` columns on `list_concepts`,
@@ -417,13 +420,18 @@ counting in no subject's live counts.
   with only retired concepts still appear, at zero).
 - **Migration.** `schema::apply` (every writable open) runs `graph::migrate_subjects`: when
   a store has concepts but no `Subject` nodes, it creates one subject named from the
-  material of the earliest-created concept that has one (ties by concept id; else
-  `First subject`) and links *every* concept, live or retired, to it. It is idempotent (a
-  store with any subject is left alone) and additive-only, so the schema version stays 5.
-  Read-only opens (`schema::open_read_only`, the Relate CLI contexts, the committed
-  `samples/algebra.rl`) write nothing and simply see no subjects: every subject-aware read
-  uses `OPTIONAL MATCH` and treats the missing subject as `None`, with the spread fallback
-  above. The sample guide served by the dashboard is a writable copy, so its copy migrates.
+  material of the earliest-created concept that has one (ties by concept id, then material
+  title and id; else `First subject`) and links *every* concept, live or retired, to it. It
+  is idempotent (a store with any subject is left alone) and additive-only, so the schema
+  version stays 5. Read-only opens (`schema::open_read_only`, the Relate CLI contexts, the
+  committed `samples/algebra.rl`) write nothing and simply see no subjects: every
+  subject-aware read uses `OPTIONAL MATCH` and treats the missing subject as `None`, with
+  the spread fallback above. The sample guide served by the dashboard is a writable copy, so
+  its copy migrates. Caveat: a concept written outside Keystone's write paths (raw Cypher)
+  into a store that already has subjects is not auto-linked — it stays subject-less (out of
+  filtered queues and counts, in All-subjects views only, spread measured store-wide) until
+  it is re-added through `add_concepts`, which links it (unless that call is refused for an
+  omitted subject with several subjects present).
 
 ## Concept-graph writes
 

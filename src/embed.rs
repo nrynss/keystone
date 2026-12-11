@@ -644,12 +644,15 @@ pub fn search_concepts<E: Embedder + ?Sized>(
 
 /// Finds advisory duplicates from a single current snapshot. The query vectors were embedded
 /// outside the store. Only unchanged source concepts and current vectors outside this batch
-/// participate; every eligible vector is ranked before truncation.
+/// participate; every eligible vector is ranked before truncation. When `subject_id` is
+/// given (#59), only candidates in that subject are proposed — a cross-subject merge would
+/// be refused, so a cross-subject candidate is noise. `None` proposes from every subject.
 pub fn duplicate_matches(
     conn: &mut Connection,
     new_ids: &std::collections::BTreeSet<String>,
     sources: &[NewConcept],
     vectors: &[Vec<f32>],
+    subject_id: Option<&str>,
 ) -> Result<Vec<(String, String, String, f64)>> {
     let state = queries::DUPLICATE_VECTOR_STATE.run(conn, Default::default())?;
     let mut current = std::collections::BTreeMap::new();
@@ -661,6 +664,11 @@ pub fn duplicate_matches(
             let text = concept_text(name, desc);
             current.insert(id.to_string(), text.clone());
             if new_ids.contains(id.as_ref()) {
+                continue;
+            }
+            if let Some(want) = subject_id
+                && !matches!(&row[5], Value::String(got) if got.as_ref() == want)
+            {
                 continue;
             }
             if let (Value::String(indexed), Value::Vector { coords, .. }) = (&row[3], &row[4])

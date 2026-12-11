@@ -2910,6 +2910,36 @@ async fn add_concepts_suggests_duplicates_without_merging() {
     );
 }
 
+/// Review Finding 5 (#59): duplicate candidates stay inside the new concepts' subject —
+/// a cross-subject "duplicate" could never be merged, so it is not proposed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_candidates_stay_within_the_new_concepts_subject() {
+    let fx = fixture_with(hash_opts()).await;
+    let dup = |id: &str, subject: &str| json!({"subject": subject, "concepts":[{"id":id, "name":"Equivalent fractions", "description":"Parts of a whole"}]});
+    ok(&fx, "add_concepts", dup("a", "Alpha")).await;
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    // The identical concept in Beta: the Alpha original is not proposed.
+    let in_beta = ok(&fx, "add_concepts", dup("b", "Beta")).await;
+    assert_eq!(in_beta["duplicate_search"], "available");
+    assert_eq!(in_beta["duplicate_candidates"], json!([]), "{in_beta}");
+    tokio::time::timeout(Duration::from_secs(10), fx.tools.syncer().wait_idle())
+        .await
+        .unwrap();
+    // The identical concept in Alpha: the Alpha original still is.
+    let in_alpha = ok(&fx, "add_concepts", dup("c", "Alpha")).await;
+    assert_eq!(in_alpha["duplicate_search"], "available");
+    assert!(
+        in_alpha["duplicate_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["concept_id"] == "c" && c["candidate_id"] == "a"),
+        "{in_alpha}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn candidate_lookup_does_not_block_committed_add_when_model_stalls() {
     let hash = HashEmbedder::new(HASH_DIM);

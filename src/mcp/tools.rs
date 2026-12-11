@@ -914,6 +914,7 @@ impl Tools {
                 student,
                 candidate_inputs,
                 added.new_concepts.iter().cloned().collect(),
+                added.subject.as_ref().map(|s| s.id.clone()),
             )
             .await;
         let concept =
@@ -940,11 +941,14 @@ impl Tools {
     }
 
     /// Advisory vector matches: one bounded lookup at a time, with no store held during inference.
+    /// `subject_id` is the new concepts' subject (#59): candidates outside it are never
+    /// proposed, because merging across subjects is refused.
     async fn duplicate_candidates(
         &self,
         student: &str,
         candidate_inputs: Vec<NewConcept>,
         new_ids: BTreeSet<String>,
+        subject_id: Option<String>,
     ) -> (Vec<Json>, &'static str) {
         let embedder = self.syncer.embedder();
         if new_ids.is_empty() {
@@ -959,6 +963,7 @@ impl Tools {
                 let ids = new_ids.clone();
                 let check_embedder = embedder.clone();
                 let check_permit = permit.clone();
+                let check_subject = subject_id.clone();
                 let eligible = self.with_store(student, move |conn| {
                     let _permit = check_permit;
                     crate::embed::check_contract(conn, &*check_embedder)?;
@@ -966,11 +971,12 @@ impl Tools {
                     // only embedded concepts are retired is not eligible (and no vector is
                     // wasted embedding the new concepts). Its last column is the embedding
                     // itself (a vector here, null when none), where vector_embedding_state
-                    // had a boolean.
+                    // had a boolean; the subject column (sixth) scopes eligibility too (#59).
                     let state = queries::DUPLICATE_VECTOR_STATE.run(conn, Default::default())?;
-                    Ok(state.rows.iter().any(|row| match (&row[0], &row[1], &row[2], &row[3], &row[4]) {
-                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Vector { .. }) =>
-                            !ids.contains(id.as_ref()) && text.as_ref() == crate::embed::concept_text(name, desc),
+                    Ok(state.rows.iter().any(|row| match (&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]) {
+                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Vector { .. }, relate::Value::String(subj)) =>
+                            !ids.contains(id.as_ref()) && text.as_ref() == crate::embed::concept_text(name, desc)
+                                && check_subject.as_deref().is_none_or(|want| want == subj.as_ref()),
                         _ => false,
                     }))
                 }).await?;
@@ -985,7 +991,7 @@ impl Tools {
                 let snapshot_permit = permit.clone();
                 self.with_store(student, move |conn| {
                     let _permit = snapshot_permit;
-                    Ok(crate::embed::duplicate_matches(conn, &new_ids, &selected, &vectors)?
+                    Ok(crate::embed::duplicate_matches(conn, &new_ids, &selected, &vectors, subject_id.as_deref())?
                         .into_iter().map(|(concept_id, candidate_id, name, similarity)|
                             json!({"concept_id": concept_id, "candidate_id": candidate_id, "name": name, "similarity": similarity})
                         ).collect())
@@ -1906,7 +1912,7 @@ impl Tools {
     pub async fn progress(&self, student: &str, input: ProgressInput) -> ToolResult {
         let filter = checked_subject_filter(&input.subject)?;
         let now = self.now()?;
-        let (concepts, retired, answers, questions, pending, subj) = self
+        let (concepts, retired, answers, questions, pending, subj, empty) = self
             .with_store(student, move |conn| {
                 let subj = resolve_subject_filter(conn, &filter)?;
                 let sid = subj.as_ref().map(|s| s.id.clone());
@@ -1965,7 +1971,11 @@ impl Tools {
                 };
                 let pending =
                     mastery::list_due_for_review_subject(conn, &now, sid.as_deref())?.len();
-                Ok((concepts, retired, answers, questions, pending, subj))
+                // The getting_started scope is exactly next_to_study/due_for_review's (#59
+                // review): no live concepts in the requested scope (the whole record, or
+                // the filtered subject), retired-only scopes included.
+                let empty = subject_is_empty(conn, sid.as_deref())?;
+                Ok((concepts, retired, answers, questions, pending, subj, empty))
             })
             .await?;
         let mut by_status: BTreeMap<&str, usize> = [
@@ -2025,7 +2035,6 @@ impl Tools {
         if subj.is_some() {
             out["subject"] = subject_echo(&subj);
         }
-        let empty = concepts.is_empty();
         Ok(self.with_links(
             self.with_getting_started(student, out, empty),
             self.student_links(student),
