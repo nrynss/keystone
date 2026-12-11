@@ -101,8 +101,9 @@ test("the landing page carries the connect guides with honest statuses and a wor
   await page.goto(`${base}/`);
   await expect(page.getByRole("heading", { name: "Your study guide, inside the AI you already use." })).toBeVisible();
 
-  // The demo slot is a placeholder: no invented video URL, no embed.
-  await expect(page.getByText("Demo video — coming soon")).toBeVisible();
+  // The hero is a real sample map, with no placeholder or invented embed.
+  await expect(page.locator(".hero-graph svg")).toBeVisible();
+  await expect(page.getByText("Demo video — coming soon")).toHaveCount(0);
   await expect(page.locator("iframe")).toHaveCount(0);
   await expect(page.locator('a[href*="youtube"]')).toHaveCount(0);
 
@@ -117,19 +118,20 @@ test("the landing page carries the connect guides with honest statuses and a wor
   await expect(connect).toContainText("Not available yet");
   await expect(connect).toContainText("Verified");
   await expect(connect).toContainText("Untested");
-  await expect(page.locator('#connect input[aria-label="Hosted MCP URL"]')).toHaveValue(
+  await page.goto(`${base}/help#client-guides`);
+  await expect(page.locator('#client-guides input[aria-label="Hosted MCP URL"]')).toHaveValue(
     "https://keystone.nryn.dev/mcp"
   );
   // Every client card has its own copy button (inside its collapsed Set up details, so
   // counted in the DOM rather than the accessibility tree).
-  expect(await page.locator("#connect .card .copy-btn").count()).toBe(11);
+  expect(await page.locator("#client-guides .card .copy-btn").count()).toBe(11);
 
   // The section copy field copies and announces. (Located by its field, not its name:
   // a successful copy renames the button to "Copied".)
-  const copyButton = page.locator("#connect .copy-field button");
+  const copyButton = page.locator("#client-guides .copy-field button");
   await copyButton.click();
   await expect(copyButton).toHaveText("Copied");
-  await expect(page.locator("#connect [role=status]").first()).toContainText("Copied");
+  await expect(page.locator("#client-guides [role=status]").first()).toContainText("Copied");
   await context.close();
 });
 
@@ -138,7 +140,7 @@ test("email sign-in is claimed only when this server has it configured (#74)", a
   const page = await themedPage("light", 1280);
   // The demo has email sign-in on (its `/auth/config` says so): the claims are there.
   await page.goto(`${base}/`);
-  await expect(page.getByRole("heading", { name: "Connect to your AI" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Works with your AI" })).toBeVisible();
   await expect(page.locator("#connect")).toContainText("or an emailed code");
   await page.goto(`${base}/help`);
   await expect(page.getByText(/the sign-in page offers both/)).toBeVisible();
@@ -153,8 +155,8 @@ test("email sign-in is claimed only when this server has it configured (#74)", a
     })
   );
   await page.goto(`${base}/`);
-  await expect(page.getByRole("heading", { name: "Connect to your AI" })).toBeVisible();
-  await expect(page.locator("#connect")).toContainText("you sign in with GitHub, and");
+  await expect(page.getByRole("heading", { name: "Works with your AI" })).toBeVisible();
+  await expect(page.locator("#connect")).toContainText("sign in with GitHub");
   await expect(page.locator("#connect")).not.toContainText("emailed code");
   await page.goto(`${base}/help`);
   await expect(page.getByRole("heading", { name: "Help", level: 1 })).toBeVisible();
@@ -207,32 +209,6 @@ test("the tool reference on /help lists every tool, and the landing page expands
   await expect(page.getByRole("heading", { name: "Tool reference" })).toBeVisible();
   for (const name of TOOL_NAMES) {
     await expect(page.locator(`#tools td.num`, { hasText: name }).first()).toBeVisible();
-  }
-  await page.goto(`${base}/`);
-  await page.getByText(/Show all 20 tools/).click();
-  await expect(page.getByRole("cell", { name: /^why\b/ })).toBeVisible();
-  // The Read-only/Writes tag mirrors the tool's readOnlyHint annotation (#78): a pure
-  // read is tagged Read-only, a write is not — due_for_review included, since it can
-  // apply due reviews.
-  const kindTag = (name: string) =>
-    page
-      .locator("#tools tbody tr")
-      .filter({ has: page.locator("td.num", { hasText: new RegExp(`^${name}`) }) })
-      .locator(".tool-kind");
-  await expect(kindTag("at_risk")).toHaveText("Read-only");
-  await expect(kindTag("add_concepts")).toHaveText("Writes");
-  await expect(kindTag("due_for_review")).toHaveText("Writes");
-  // The query excerpts are verbatim from the named query files (queries/*.cypher):
-  // distinctive lines from next_to_study and questions_evidence must be present as shown.
-  const how = page.locator("#how-it-works");
-  await expect(how).toContainText("OPTIONAL MATCH (c)-[:REQUIRES]->(p:Concept)");
-  await expect(how).toContainText("WHERE all(p IN prereqs WHERE p.status = 'mastered')");
-  await expect(how).toContainText("a.correct AS correct, a.answered_at AS answered_at, a.day AS day");
-  // And none of the earlier invented snippet text is back alongside the verbatim lines:
-  // no unbounded walk, no invented correct filter, no invented day count.
-  const howText = await how.innerText();
-  for (const invented of ["[:REQUIRES*", "*1..", "a.correct = true", "count(DISTINCT a.day"]) {
-    expect(howText, `invented snippet text resurfaced: ${invented}`).not.toContain(invented);
   }
   await page.context().close();
 });

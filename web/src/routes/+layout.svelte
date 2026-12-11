@@ -6,6 +6,11 @@
   import { probeSessionFull, type SessionProbe, REPO_URL, RELATE_URL, HACKATHON_URL, LICENSE_URL } from "#lib/session.ts";
 
   let { children } = $props();
+  let menuOpen = $state(false);
+  let menuButton: HTMLButtonElement;
+  function menuKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && menuOpen) { menuOpen = false; menuButton?.focus(); }
+  }
 
   // A single trailing slash is the same page (the server allows /help/ and /privacy/ too).
   const pathname = $derived(
@@ -51,6 +56,7 @@
   });
 </script>
 
+<svelte:window onkeydown={menuKeydown} />
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="top">
   <a class="brand" href="/">
@@ -59,27 +65,17 @@
     </svg>
     Keystone
   </a>
-  {#if isPublicPage}
-    <nav class="center-nav" aria-label="Sections">
-      <a href="/#how-it-works">How it works</a>
-      <a href="/#connect">Connect</a>
-      <a href="/help">Help</a>
-      <a href={REPO_URL}>GitHub</a>
+  <div class="mobile-nav">
+    <button bind:this={menuButton} type="button" aria-label="Sections menu" aria-expanded={menuOpen} onclick={() => menuOpen = !menuOpen}>Menu</button>
+    <nav aria-label="Sections" class:open={menuOpen}>
+      <a onclick={() => menuOpen = false} aria-current={pathname === "/" && page.url.hash === "#how-it-works" ? "location" : undefined} href="/#how-it-works">How it works</a>
+      <a onclick={() => menuOpen = false} aria-current={pathname === "/" && page.url.hash === "#connect" ? "location" : undefined} href="/#connect">Connect</a>
+      <a onclick={() => menuOpen = false} href="/relate" aria-current={pathname === "/relate" ? "page" : undefined}>Built on Relate</a>
+      <a onclick={() => menuOpen = false} href="/help" aria-current={pathname === "/help" ? "page" : undefined}>Help</a>
+      <a onclick={() => menuOpen = false} href={REPO_URL}>GitHub</a>
     </nav>
-    <details class="mobile-nav">
-      <summary aria-label="Sections menu">Menu</summary>
-      <nav aria-label="Sections">
-        <a href="/#how-it-works">How it works</a>
-        <a href="/#connect">Connect</a>
-        <a href="/help">Help</a>
-        <a href={REPO_URL}>GitHub</a>
-      </nav>
-    </details>
-  {/if}
+  </div>
   <span class="spacer"></span>
-  {#if !isPublicPage}
-    <a class="help-link" href="/help">Help</a>
-  {/if}
   <ThemeSwitch />
   {#if probe?.kind === "out"}
     <a class="sign-in" href="/auth/login">Sign in</a>
@@ -158,44 +154,29 @@
   .brand svg {
     color: var(--accent);
   }
-  .center-nav {
-    display: none;
-    gap: 1.25rem;
-  }
-  @media (min-width: 768px) {
-    .center-nav {
-      display: flex;
-    }
-    .mobile-nav {
-      display: none;
-    }
-  }
-  .center-nav a,
-  .mobile-nav nav a,
-  .help-link {
+
+  .mobile-nav nav a {
     color: var(--text);
     text-decoration: none;
     font-weight: 550;
   }
-  .center-nav a:hover,
-  .mobile-nav nav a:hover,
-  .help-link:hover {
+  .mobile-nav nav a:hover {
     text-decoration: underline;
   }
   .mobile-nav {
     position: relative;
   }
-  .mobile-nav summary {
+  .mobile-nav button {
     cursor: pointer;
     font-weight: 600;
-    list-style: none;
+    border: 0; background: transparent; color: var(--text); padding: .4rem;
   }
   .mobile-nav nav {
     position: absolute;
     top: calc(100% + 0.5rem);
     left: 0;
     z-index: 10;
-    display: grid;
+    display: none;
     gap: 0.4rem;
     padding: 0.75rem 1rem;
     background: var(--surface);
@@ -203,6 +184,13 @@
     border-radius: var(--radius-panel);
     min-width: 10rem;
   }
+  .mobile-nav nav.open { display: grid; }
+  @media (min-width: 768px) {
+    .mobile-nav { display: contents; }
+    .mobile-nav button { display: none; }
+    .mobile-nav nav, .mobile-nav nav.open { position: static; display: flex; gap: 1.25rem; padding: 0; border: 0; background: transparent; min-width: 0; }
+  }
+  .mobile-nav a[aria-current] { color: var(--accent); text-decoration: underline; text-underline-offset: .3em; }
   .spacer {
     flex: 1;
   }
@@ -220,8 +208,9 @@
     text-decoration: none;
     font-weight: 600;
   }
+  @media (max-width: 767px) { .top { gap: .4rem; padding: .6rem .75rem; } .sign-in { padding: .4rem .65rem; } }
   main {
-    max-width: 72rem;
+    max-width: var(--page-width);
     margin: 0 auto;
     padding: 1.25rem;
   }
@@ -229,7 +218,7 @@
     outline: none;
   }
   .foot {
-    max-width: 72rem;
+    max-width: var(--page-width);
     margin: 0 auto;
     padding: 1.5rem 1.25rem 2.5rem;
     border-top: 1px solid var(--line);

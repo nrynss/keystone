@@ -36,6 +36,9 @@
   --st-slip-fill: #f2c0ba; --st-slip-line: #a73530;
   --st-due-fill: #dcebdf; --st-due-line: #2d6a45;
 
+  --page-width: 86rem;
+  --prose-width: 76ch;
+  --section-space: clamp(3rem, 6vw, 6rem);
   --radius-control: 6px;
   --radius-panel: 10px;
 
@@ -180,8 +183,8 @@ body {
   background: var(--ground);
   color: var(--text);
   font-family: var(--font-ui);
-  font-size: 15px;
-  line-height: 1.5;
+  font-size: 16px;
+  line-height: 1.6;
 }
 
 :focus-visible {
@@ -207,6 +210,7 @@ button {
 
 .num {
   font-family: var(--font-numeric);
+  overflow-wrap: anywhere;
 }
 
 .visually-hidden {

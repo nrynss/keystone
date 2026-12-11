@@ -179,7 +179,7 @@ test("the landing page's How it works section links to /relate", async () => {
   test.setTimeout(120_000);
   const page = await newPage();
   await page.goto(`${base}/`);
-  await expect(page.locator('#how-it-works a[href="/relate"]')).toHaveText("Built on Relate");
+  await expect(page.locator('header a[href="/relate"]')).toHaveText("Built on Relate");
   await page.context().close();
 });
 
@@ -194,4 +194,39 @@ test("signed in, /relate still renders the public page", async () => {
   await expect(page.getByRole("heading", { name: "Built on Relate", level: 1 })).toBeVisible();
   await expect(page.locator("header .who")).toHaveText("Demo Student");
   await page.context().close();
+});
+
+test("wide tables keep headers and numbers on one line; narrow pages contain overflow", async () => {
+  for (const width of [1440, 1600, 375]) {
+    const page = await newPage("light", width);
+    await page.goto(`${base}/relate`);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    if (width > 375) {
+      const cells = page.locator("#main table th, #measured table td");
+      for (const cell of await cells.all()) {
+        expect(await cell.evaluate((el) => getComputedStyle(el).whiteSpace)).toBe("nowrap");
+        expect(await cell.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      }
+    }
+    await page.context().close();
+  }
+});
+
+test("theme follows system until selected, switches on first click and returns to system", async () => {
+  for (const scheme of ["light", "dark"] as const) {
+    const page = await newPage(scheme);
+    await page.goto(`${base}/relate`);
+    const toggle = page.getByRole("button", { name: /^Theme:/ });
+    await expect(toggle).toHaveAttribute("aria-label", /system/);
+    await page.emulateMedia({ colorScheme: scheme === "dark" ? "light" : "dark" });
+    await expect(page.locator("html")).toHaveCSS("color-scheme", scheme === "dark" ? "light" : "dark");
+    await toggle.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("html")).toHaveCSS("color-scheme", scheme);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-label", new RegExp(scheme === "dark" ? "light" : "dark"));
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-label", /system/);
+    await page.context().close();
+  }
 });

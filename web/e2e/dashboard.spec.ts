@@ -144,15 +144,17 @@ test("an unknown student shows a not-found message, not a crash", async ({ page 
 });
 
 test("the three-state theme paints before first paint and persists", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
   await page.goto(`${base}/students/ann`);
   const html = page.locator("html");
-  await page.getByRole("button", { name: "dark" }).click();
+  const toggle = page.getByRole("button", { name: /^Theme:/ });
+  await toggle.click();
   await expect(html).toHaveAttribute("data-theme", "dark");
   await page.reload();
   await expect(html).toHaveAttribute("data-theme", "dark");
-  await page.getByRole("button", { name: "light" }).click();
+  await toggle.click();
   await expect(html).toHaveAttribute("data-theme", "light");
-  await page.getByRole("button", { name: "system" }).click();
+  await toggle.click();
   await expect(html).not.toHaveAttribute("data-theme", /.+/);
 });
 

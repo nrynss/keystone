@@ -23,6 +23,19 @@
   are walks on that graph.
 </p>
 
+  <div class="slice-frame">
+    <ConceptGraph
+      concepts={SAMPLE_SLICE_CONCEPTS}
+      edges={SAMPLE_SLICE_EDGES}
+      riskIds={[]}
+      student="ann"
+      selected={null}
+      interactive={false}
+      highlightedNodeIds={SAMPLE_SLICE_HIGHLIGHTED_NODES}
+      highlightedEdgeKeys={SAMPLE_SLICE_HIGHLIGHTED_EDGES}
+    />
+  </div>
+
 <section id="thesis" aria-labelledby="thesis-h">
   <h2 id="thesis-h">The study record is a graph</h2>
   <p>
@@ -49,7 +62,7 @@
     drawn.
   </p>
   <SchemaDiagram />
-  <div class="table-wrap">
+  <div class="table-wrap" role="region" aria-label="Scrollable table" tabindex="0">
     <table class="edges">
       <thead>
         <tr><th scope="col">Relationship</th><th scope="col">Meaning</th><th scope="col">Drawn?</th></tr>
@@ -71,18 +84,6 @@
     Next to the schema, a slice of the sample guide's real prerequisite graph — the same topics
     the landing page draws, from <span class="num">samples/algebra.rl</span>:
   </p>
-  <div class="slice-frame">
-    <ConceptGraph
-      concepts={SAMPLE_SLICE_CONCEPTS}
-      edges={SAMPLE_SLICE_EDGES}
-      riskIds={[]}
-      student="ann"
-      selected={null}
-      interactive={false}
-      highlightedNodeIds={SAMPLE_SLICE_HIGHLIGHTED_NODES}
-      highlightedEdgeKeys={SAMPLE_SLICE_HIGHLIGHTED_EDGES}
-    />
-  </div>
   <p class="small">
     The highlighted path: Percentages rests on Ratios rests on Fractions. Percentages also
     requires Decimals — that edge is present but dimmed, off the highlighted path — and Decimals
@@ -246,7 +247,7 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     7.3.7 x86_64, AMD Ryzen 5 3600 (12 logical CPUs), Rust 1.99.1, Btrfs on NVMe, release
     profile, with other activity on the host.
   </p>
-  <div class="table-wrap">
+  <div class="table-wrap" role="region" aria-label="Scrollable table" tabindex="0">
     <table class="edges">
       <thead>
         <tr>
@@ -280,7 +281,7 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     Keystone files what it hits upstream and keeps workarounds local. States and titles below
     were checked against the GitHub API on 2026-12-11.
   </p>
-  <div class="table-wrap">
+  <div class="table-wrap" role="region" aria-label="Scrollable table" tabindex="0">
     <table class="edges">
       <thead>
         <tr><th scope="col">Issue</th><th scope="col">State</th><th scope="col">Where it stands</th></tr>
@@ -360,11 +361,11 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
   p,
   li {
     line-height: 1.6;
-    max-width: 42rem;
+    max-width: var(--prose-width);
   }
   .lede {
     font-size: 1.125rem;
-    max-width: 42rem;
+    max-width: var(--prose-width);
   }
   .small {
     font-size: 0.85rem;
@@ -379,7 +380,7 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     font-size: 0.82rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    max-width: 42rem;
+    max-width: var(--prose-width);
   }
   .query-name {
     color: var(--dim);
@@ -391,10 +392,11 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     border-radius: var(--radius-panel);
     background: var(--surface);
     padding: 1rem;
-    max-width: 42rem;
+    max-width: none;
   }
   .table-wrap {
     overflow-x: auto;
+    max-width: 100%;
     margin: 1rem 0;
   }
   .edges {
@@ -408,11 +410,14 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     padding: 0.5rem 0.65rem;
     text-align: left;
     vertical-align: top;
-    overflow-wrap: anywhere;
   }
   .edges th {
+    white-space: nowrap;
     background: var(--raised);
   }
+  .edges td.num, .edges tr td:last-child { white-space: nowrap; }
+  #measured .edges td { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+  #upstream .edges tr td:last-child { white-space: normal; }
   .features li,
   .measured li {
     margin-bottom: 0.75rem;

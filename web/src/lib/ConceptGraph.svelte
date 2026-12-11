@@ -27,6 +27,7 @@
     student,
     selected,
     interactive = true,
+    compact = false,
     nodeStyle = "pill",
     instanceId,
     highlightedNodeIds = [],
@@ -38,6 +39,7 @@
     student: string;
     selected: string | null;
     interactive?: boolean;
+    compact?: boolean;
     nodeStyle?: TopicMapNodeStyle;
     instanceId?: string;
     highlightedNodeIds?: string[];
@@ -98,6 +100,7 @@
 {#if !concepts.length}
   <p class="muted">No map yet. The map appears once topics and what each one needs first are added.</p>
 {:else}
+  {#if !compact}
   <p class="explanation">
     Read left to right: learn this, then that. Arrows point from a topic to the topics that need
     it next. Colour shows progress — see the key — and hovering a topic highlights what it needs
@@ -110,6 +113,8 @@
     {/each}
     <span><i class="risk"></i>worth rechecking</span>
   </div>
+
+  {/if}
 
   {#snippet nodeBody(node: TopicMapLayoutNode, strokeWidth: number)}
     <title>{nodeLabel(node)}</title>
@@ -163,6 +168,7 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex: the region can be scrolled with a keyboard -->
     <div
       class="graph-scroll"
+      class:compact
       tabindex="0"
       role="region"
       aria-label={layout.groups.length > 1 ? `Scrollable topic map, ${groupName}` : "Scrollable topic map"}
@@ -265,6 +271,7 @@
      layer of about a dozen two-line pills fits inside it without scrolling. */
   .graph-scroll { overflow: auto; max-height: 36rem; margin-top: .5rem; }
   svg { display: block; max-width: none; }
+  .compact svg { max-width: 100%; height: auto; }
   /* --accent reaches 6.5:1 or better against ground and surface in both themes
      (see the contrast gate in theme.test.ts), comfortably past the 3:1 non-text
      target for edges and arrowheads; the old --line edge colour did not. */

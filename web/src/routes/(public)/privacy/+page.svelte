@@ -165,7 +165,7 @@
   }
   p {
     line-height: 1.6;
-    max-width: 42rem;
+    max-width: var(--prose-width);
   }
   .lede {
     font-size: 1.125rem;

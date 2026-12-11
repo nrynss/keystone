@@ -1,38 +1,17 @@
 <script lang="ts">
   import { reactive } from "@nrynss/chaaya/svelte";
   import { theme as themeStore, type ThemeMode } from "@nrynss/chaaya/theme";
-
   const theme = reactive(themeStore);
-  const modes: readonly ThemeMode[] = ["system", "light", "dark"];
+  function next() {
+    const system = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    const opposite = system === "dark" ? "light" : "dark";
+    const nextMode: ThemeMode = theme.mode === "system" ? opposite : theme.mode === opposite ? system : "system";
+    theme.set(nextMode);
+  }
 </script>
-
-<div class="switch" role="group" aria-label="Theme">
-  {#each modes as mode (mode)}
-    <button type="button" aria-pressed={theme.mode === mode} onclick={() => theme.set(mode)}>
-      {mode}
-    </button>
-  {/each}
-</div>
-
+<button type="button" onclick={next} aria-label={`Theme: ${theme.mode}. Change theme`} title={`Theme: ${theme.mode}. Click to cycle system, light and dark.`}>
+  {#if theme.mode === "system"}<span aria-hidden="true">◐</span>{:else if theme.mode === "light"}<span aria-hidden="true">☀</span>{:else}<span aria-hidden="true">☾</span>{/if}
+</button>
 <style>
-  .switch {
-    display: inline-flex;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-control);
-    overflow: hidden;
-  }
-  button {
-    background: var(--surface);
-    border: 0;
-    padding: 0.25rem 0.7rem;
-    cursor: pointer;
-    color: var(--dim);
-  }
-  button + button {
-    border-left: 1px solid var(--line);
-  }
-  button[aria-pressed="true"] {
-    background: var(--accent);
-    color: var(--on-accent);
-  }
+  button { display:grid; place-items:center; width:2rem; height:2rem; padding:0; border:1px solid var(--line); border-radius:var(--radius-control); background:var(--surface); color:var(--text); cursor:pointer; font-size:1.15rem; }
 </style>
