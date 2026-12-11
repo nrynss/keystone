@@ -4651,3 +4651,93 @@ async fn backup_restores_auth_store_and_live_session() {
     );
     p.server.shutdown().await.unwrap();
 }
+
+#[test]
+fn delete_account_credentials_are_isolated_and_atomic() {
+    use auth::store::{ClientInfo, CodeGrant, Redeem, TokenTtl};
+    let dir = tempfile::tempdir().unwrap();
+    let store = AuthStore::open(dir.path().join("auth.rl"), 1000).unwrap();
+    for (id, n) in [("gh-1", 1), ("gh-2", 2)] {
+        store.upsert_account(id, n, id, None, 1000).unwrap();
+    }
+    store
+        .create_client(
+            &ClientInfo {
+                id: "kc_1".into(),
+                name: "c".into(),
+                redirect_uris: vec![CALLBACK.into()],
+                kind: "dcr".into(),
+            },
+            1000,
+            10,
+        )
+        .unwrap();
+    let v = verifier();
+    let make_code = |account: &str| {
+        store
+            .create_code(
+                &CodeGrant {
+                    client: "kc_1".into(),
+                    redirect_uri: CALLBACK.into(),
+                    challenge: s256(&v),
+                    resource: "https://k.example/mcp".into(),
+                    scope: "keystone".into(),
+                    account: account.into(),
+                    tz: None,
+                },
+                2000,
+            )
+            .unwrap()
+    };
+    let ttl = TokenTtl {
+        access: 3600,
+        refresh: 86400,
+        grant: 86400,
+        grace: 0,
+        max_grants: 0,
+    };
+    let redeem = Redeem {
+        client: "kc_1",
+        redirect_uri: CALLBACK,
+        verifier: &v,
+        resource: Some("https://k.example/mcp"),
+    };
+    let token1 = store
+        .redeem_code(&make_code("gh-1"), &redeem, ttl, 1010)
+        .unwrap();
+    let token2 = store
+        .redeem_code(&make_code("gh-2"), &redeem, ttl, 1010)
+        .unwrap();
+    let pending = make_code("gh-1");
+    let (session1, _) = store.create_session("gh-1", 2000, 1000, 0).unwrap();
+    let (session2, _) = store.create_session("gh-2", 2000, 1000, 0).unwrap();
+    store
+        .put_email_code("flow1", "gh-1", "hash1", 2000, 1000)
+        .unwrap();
+    store
+        .put_email_code("flow2", "gh-2", "hash2", 2000, 1000)
+        .unwrap();
+    store.delete_account("gh-1").unwrap();
+    assert_eq!(
+        store
+            .check_email_code("flow1", "gh-1", "hash1", 5, 1011)
+            .unwrap(),
+        auth::store::EmailCheck::NoCode
+    );
+    assert_eq!(
+        store
+            .check_email_code("flow2", "gh-2", "hash2", 5, 1011)
+            .unwrap(),
+        auth::store::EmailCheck::Ok
+    );
+    assert!(store.session(&session1, 1011).unwrap().is_none());
+    assert!(store.access(&token1.access, 1011).unwrap().is_none());
+    assert!(
+        store
+            .refresh(&token1.refresh, "kc_1", None, ttl, 1011)
+            .is_err()
+    );
+    assert!(store.redeem_code(&pending, &redeem, ttl, 1011).is_err());
+    assert!(store.session(&session2, 1011).unwrap().is_some());
+    assert!(store.access(&token2.access, 1011).unwrap().is_some());
+}

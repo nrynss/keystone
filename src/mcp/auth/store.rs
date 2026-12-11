@@ -70,6 +70,9 @@ auth_queries! {
     AUTH_SCHEMA_EMAIL_CODE_FLOW_UNIQUE => "auth_schema_email_code_flow_unique",
     AUTH_META_INIT => "auth_meta_init",
     AUTH_ACCOUNT_UPSERT => "auth_account_upsert",
+    AUTH_ACCOUNT_DELETE => "auth_account_delete",
+    AUTH_ACCOUNT_DELETE_CODES => "auth_account_delete_codes",
+    AUTH_ACCOUNT_DELETE_EMAIL_CODES => "auth_account_delete_email_codes",
     AUTH_EMAIL_ACCOUNT_UPSERT => "auth_email_account_upsert",
     AUTH_EMAIL_CODE_PUT => "auth_email_code_put",
     AUTH_EMAIL_CODE_READ => "auth_email_code_read",
@@ -464,6 +467,29 @@ impl AuthStore {
                 ]),
             )?;
             Ok(())
+        })
+    }
+
+    /// Atomically removes account credentials, sessions and pending sign-in codes.
+    /// The caller must exclude concurrent sign-ins and requests for this account before calling.
+    pub fn delete_account(&self, account: &str) -> Result<Vec<String>> {
+        self.write_plain(|conn| {
+            let sessions = AUTH_ACCOUNT_SESSION_LIST.run(conn, p([("account", s(account))]))?;
+            let hashes: Vec<String> = rows(&sessions)
+                .iter()
+                .map(|row| text(row, "hash"))
+                .collect();
+            let grants = AUTH_ACCOUNT_GRANT_LIST.run(conn, p([("account", s(account))]))?;
+            for row in rows(&grants) {
+                revoke_grant(conn, &text(&row, "grant"))?;
+            }
+            for h in &hashes {
+                AUTH_SESSION_DELETE.run(conn, p([("hash", s(h))]))?;
+            }
+            AUTH_ACCOUNT_DELETE_CODES.run(conn, p([("account", s(account))]))?;
+            AUTH_ACCOUNT_DELETE_EMAIL_CODES.run(conn, p([("account", s(account))]))?;
+            AUTH_ACCOUNT_DELETE.run(conn, p([("account", s(account))]))?;
+            Ok(hashes)
         })
     }
 
