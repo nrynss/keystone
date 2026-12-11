@@ -75,6 +75,14 @@ pub enum Error {
     SelfRequires(String),
     #[error("no concept `{0}`")]
     UnknownConcept(String),
+    #[error("no subject `{0}`")]
+    UnknownSubject(String),
+    #[error("cross-subject: {0}")]
+    CrossSubject(String),
+    #[error(
+        "specify a subject: this record has more than one subject ({0}); pass one of them by name"
+    )]
+    SubjectRequired(String),
     #[error(
         "concept `{0}` is retired; restore it before using it as a prerequisite, merging, linking, adding questions or answering"
     )]

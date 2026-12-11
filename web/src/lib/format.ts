@@ -14,6 +14,11 @@ export const ASSISTANT_CTA = "Open your assistant and say Keystone review";
 /** localStorage key remembering the one developer toggle (off by default). */
 export const DEV_DETAILS_KEY = "keystone-dashboard-dev-details";
 
+/** localStorage key remembering the chosen subject (#59), per student. */
+export function subjectStorageKey(student: string): string {
+  return `keystone-dashboard-subject:${student}`;
+}
+
 /** Whether a stored developer-toggle value means on. Anything else (including absent) is off. */
 export function parseDevFlag(value: string | null | undefined): boolean {
   return value === "1" || value === "true";
@@ -247,12 +252,15 @@ export interface TopicSection {
 }
 
 /** The student's topics grouped for the page. Groups always appear in TOPIC_GROUPS order;
- * rows are sorted by topic name. */
+ * rows are sorted by topic name. With `subjectId` (#59) only that subject's topics are
+ * grouped; omitted, every subject's are. */
 export function groupTopics(
   concepts: readonly ConceptSummary[],
   edges: readonly Edge[],
-  projectedDueIds: readonly string[] = []
+  projectedDueIds: readonly string[] = [],
+  subjectId?: string
 ): TopicSection[] {
+  if (subjectId) concepts = concepts.filter((c) => c.subject_id === subjectId);
   const byId = new Map(concepts.map((c) => [c.id, c]));
   const done = frontierReadyIds(concepts, projectedDueIds);
   const projected = new Set(projectedDueIds);
@@ -412,6 +420,7 @@ export interface StudyLike {
   concept_id: string;
   name: string;
   status: Status | string;
+  subject_id?: string | null;
 }
 
 /**
@@ -430,15 +439,24 @@ export interface StudyLike {
 export function buildToday(input: {
   concepts: readonly ConceptSummary[];
   study: readonly StudyLike[];
-  due: readonly { concept_id: string; name: string }[];
+  due: readonly { concept_id: string; name: string; subject_id?: string | null }[];
   checklists?: readonly Checklist[];
   answers?: readonly { concept_id: string; day: string; correct?: boolean | null; grader?: string }[];
   nowIso: string;
   timezone?: string;
+  /** Only this subject's due checks and study items (#59); omitted, every subject's. */
+  subjectId?: string;
 }): TodayPlan {
   const tz = input.timezone;
   const today = localDay(input.nowIso, tz);
   const byId = checklistById(input.checklists);
+  const selected = input.subjectId || undefined;
+  const subjectOf = new Map(input.concepts.map((c) => [c.id, c.subject_id]));
+  const inSubject = (conceptId: string, field?: string | null) =>
+    !selected || (subjectOf.get(conceptId) ?? field) === selected;
+  const scopedConcepts = selected
+    ? input.concepts.filter((c) => c.subject_id === selected)
+    : input.concepts;
   const practisedToday = (id: string) =>
     (input.answers ?? []).some(
       (a) => a.concept_id === id && a.day === today && a.correct === true && a.grader === "keystone"
@@ -448,6 +466,7 @@ export function buildToday(input: {
   const seen = new Set<string>();
   for (const d of input.due) {
     if (seen.has(d.concept_id)) continue;
+    if (!inSubject(d.concept_id, d.subject_id)) continue;
     seen.add(d.concept_id);
     items.push({ id: d.concept_id, name: d.name, reason: "Mastered earlier and due for a quick check today.", kind: "due" });
   }
@@ -459,6 +478,7 @@ export function buildToday(input: {
 
   for (const item of input.study) {
     if (seen.has(item.concept_id)) continue;
+    if (!inSubject(item.concept_id, item.subject_id)) continue;
     // A mastered/due topic that somehow reaches the study list (e.g. past the due list's
     // cap) gets due-check wording, never a gate-deficit reason.
     if (item.status === "mastered" || item.status === "due") {
@@ -515,10 +535,10 @@ export function buildToday(input: {
   if (nextDay) {
     return { sentence: `Nothing useful to answer today. Come back on ${dayLabel(nextDay, tz)}.`, items, nextDay };
   }
-  if (input.concepts.length === 0) {
+  if (scopedConcepts.length === 0) {
     return { sentence: "Nothing to answer today — there are no topics yet.", items, nextDay: null };
   }
-  if (input.concepts.every((c) => c.status === "mastered" || c.status === "due")) {
+  if (scopedConcepts.every((c) => c.status === "mastered" || c.status === "due")) {
     return {
       sentence: "Nothing to answer today — everything here is mastered and nothing is due.",
       items,
@@ -641,8 +661,10 @@ export function unlockSentence(
 export function unlocksNext(
   concepts: readonly ConceptSummary[],
   edges: readonly Edge[],
-  projectedDueIds: readonly string[] = []
+  projectedDueIds: readonly string[] = [],
+  subjectId?: string
 ): UnlockGroup[] {
+  if (subjectId) concepts = concepts.filter((c) => c.subject_id === subjectId);
   const byId = new Map(concepts.map((c) => [c.id, c]));
   const done = frontierReadyIds(concepts, projectedDueIds);
   const prereqs = directPrerequisites(concepts, edges);

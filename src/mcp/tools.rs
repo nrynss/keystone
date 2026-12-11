@@ -131,7 +131,27 @@ pub struct AddConceptsInput {
     /// The concepts to add, 1 to 100. All or nothing: if one is refused, none is added.
     #[schemars(length(min = 1, max = 100))]
     pub concepts: Vec<ConceptInput>,
+    /// The one subject every concept of this call belongs to, by name (found or created).
+    /// Optional: with no subjects yet a default is made from the first material; with
+    /// exactly one, that one; with several, the call is refused naming them.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub subject: Option<String>,
 }
+
+/// `add_subject`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddSubjectInput {
+    /// The subject's name, e.g. "Kannada". Found or created by normalised name.
+    #[schemars(length(min = 1, max = 200))]
+    pub name: String,
+}
+
+/// `list_subjects` (no arguments).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListSubjectsInput {}
 
 /// Two concept IDs for an explicit merge, related link or prerequisite unlink.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -307,6 +327,10 @@ pub struct NextToStudyInput {
     #[serde(default)]
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<u32>,
+    /// Only this subject's queue, by name or subject id. Optional: every subject.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub subject: Option<String>,
 }
 
 /// `why`.
@@ -325,6 +349,10 @@ pub struct ListInput {
     #[serde(default)]
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
+    /// Only this subject, by name or subject id. Optional: every subject.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub subject: Option<String>,
 }
 
 /// `recall`.
@@ -343,12 +371,21 @@ pub struct RecallInput {
     #[serde(default)]
     #[schemars(range(min = 0, max = 4))]
     pub depth: Option<u32>,
+    /// Only search this subject, by name or subject id. Optional: every subject.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub subject: Option<String>,
 }
 
-/// `progress` (no arguments).
+/// `progress`.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProgressInput {}
+pub struct ProgressInput {
+    /// Only count this subject, by name or subject id. Optional: every subject.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub subject: Option<String>,
+}
 
 /// `help`: which part of the student guide to return (`start`, `daily`, `mastery`,
 /// `dashboard` or `mistakes`). No topic returns the full guide.
@@ -749,10 +786,63 @@ impl Tools {
         ))
     }
 
+    // add_subject / list_subjects ------------------------------------------------------------
+
+    /// Finds or creates a subject by normalised name (#59). Creating one early is how a
+    /// second subject starts; `add_concepts` can also create it by naming it there.
+    pub async fn add_subject(&self, student: &str, input: AddSubjectInput) -> ToolResult {
+        check_text("name", &input.name, 1, MAX_NAME)?;
+        let now = self.now()?;
+        let name = graph::normalize_subject_name(&input.name);
+        let created_subject = self
+            .with_writer(student, move |conn| {
+                Ok(graph::add_subject(conn, &name, &now)?)
+            })
+            .await?;
+        if created_subject.created {
+            self.feed.publish(student, ChangeKind::Graph);
+        }
+        Ok(self.with_links(
+            json!({
+                "id": created_subject.id,
+                "name": created_subject.name,
+                "created": created_subject.created,
+            }),
+            self.student_links(student),
+        ))
+    }
+
+    /// Every subject with its live concept counts (#59). Read-only.
+    pub async fn list_subjects(&self, student: &str, _input: ListSubjectsInput) -> ToolResult {
+        let subjects = self
+            .with_store(student, move |conn| Ok(graph::list_subjects(conn)?))
+            .await?;
+        let subjects: Vec<Json> = subjects
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "created_at": s.created_at,
+                    "concepts": s.concepts,
+                    "mastered": s.mastered,
+                })
+            })
+            .collect();
+        Ok(self.with_links(json!({ "subjects": subjects }), self.student_links(student)))
+    }
+
     // add_concepts ------------------------------------------------------------------------------
 
     pub async fn add_concepts(&self, student: &str, input: AddConceptsInput) -> ToolResult {
         check_count("concepts", input.concepts.len(), 1, MAX_CONCEPTS)?;
+        let subject_name = match &input.subject {
+            Some(s) => {
+                check_text("subject", s, 1, MAX_NAME)?;
+                Some(graph::normalize_subject_name(s))
+            }
+            None => None,
+        };
         let mut seen = BTreeSet::new();
         let mut concepts = Vec::with_capacity(input.concepts.len());
         for c in input.concepts {
@@ -801,7 +891,13 @@ impl Tools {
                         return Err(ToolError::new("quota_exceeded", "concept quota reached"));
                     }
                 }
-                Ok(graph::add_concepts(conn, &[], &concepts, &now)?)
+                Ok(graph::add_concepts_in_subject(
+                    conn,
+                    &[],
+                    &concepts,
+                    &now,
+                    subject_name.as_deref(),
+                )?)
             })
             .await?;
         if !added.new_concepts.is_empty()
@@ -831,6 +927,9 @@ impl Tools {
                 "new_requires": added.new_edges.iter().map(edge).collect::<Vec<_>>(),
                 "existing_requires": added.existing_edges.iter().map(edge).collect::<Vec<_>>(),
                 "dependents_changed": added.dependents_changed,
+                "subject": added.subject.as_ref().map(|s| json!({
+                    "id": s.id, "name": s.name, "created": s.created,
+                })),
                 "duplicate_candidates": duplicates,
                 "duplicate_search": duplicate_search,
                 "embedding": if self.syncer.enabled() { "queued" } else { "off" },
@@ -1340,6 +1439,7 @@ impl Tools {
     pub async fn next_to_study(&self, student: &str, input: NextToStudyInput) -> ToolResult {
         let limit = input.limit.unwrap_or(5);
         check_range("limit", limit, 1, MAX_NEXT)?;
+        let filter = checked_subject_filter(&input.subject)?;
         let now = self.now()?;
         let ids = self.ids.clone();
         // Read first: only when a review is due does this call need the writer lock. Each
@@ -1347,31 +1447,39 @@ impl Tools {
         // cannot tell that from every topic being mastered, and only the former gets a
         // `getting_started` block.
         let read_now = now.clone();
+        let read_filter = filter.clone();
         let read = self
             .with_store(student, move |conn| {
-                if !mastery::list_due_for_review(conn, &read_now)?.is_empty() {
+                let subj = resolve_subject_filter(conn, &read_filter)?;
+                let sid = subj.as_ref().map(|s| s.id.as_str());
+                if !mastery::list_due_for_review_subject(conn, &read_now, sid)?.is_empty() {
                     return Ok(None);
                 }
-                let items = study::next_to_study(conn, &read_now, limit as usize)?;
-                let empty = queries::LIST_CONCEPTS
-                    .run(conn, Default::default())?
-                    .rows
-                    .is_empty();
-                Ok(Some((empty, items)))
+                let items = study::next_to_study_subject(conn, &read_now, limit as usize, sid)?;
+                let empty = subject_is_empty(conn, sid)?;
+                Ok(Some((empty, items, subj)))
             })
             .await?;
-        let (empty, newly_due, items) = match read {
-            Some((empty, items)) => (empty, Vec::new(), items),
+        let (empty, newly_due, items, subj) = match read {
+            Some((empty, items, subj)) => (empty, Vec::new(), items, subj),
             // Re-checked under the lock: another writer may have applied them meanwhile.
+            // Due reviews are applied store-wide (they are time-based), then filtered.
             None => {
+                let write_filter = filter.clone();
                 self.with_writer(student, move |conn| {
-                    let newly_due = apply_due(conn, &now, &ids)?;
-                    let items = study::next_to_study(conn, &now, limit as usize)?;
-                    let empty = queries::LIST_CONCEPTS
-                        .run(conn, Default::default())?
-                        .rows
-                        .is_empty();
-                    Ok((empty, newly_due, items))
+                    let subj = resolve_subject_filter(conn, &write_filter)?;
+                    let sid = subj.as_ref().map(|s| s.id.clone());
+                    let mut newly_due = apply_due(conn, &now, &ids)?;
+                    if let Some(sid) = &sid {
+                        newly_due.retain(|(concept, _)| {
+                            graph::concept_subject(conn, concept)
+                                .is_ok_and(|s| s.is_some_and(|s| &s.id == sid))
+                        });
+                    }
+                    let items =
+                        study::next_to_study_subject(conn, &now, limit as usize, sid.as_deref())?;
+                    let empty = subject_is_empty(conn, sid.as_deref())?;
+                    Ok((empty, newly_due, items, subj))
                 })
                 .await?
             }
@@ -1393,6 +1501,8 @@ impl Tools {
                         "days_since_last_practice": i.days_since_last_practice,
                         "rests_on_path": i.rests_on_path,
                         "explanation": i.explanation,
+                        "subject_id": i.subject_id,
+                        "subject_name": i.subject_name,
                     }),
                     self.concept_links(student, &i.id),
                 )
@@ -1402,6 +1512,9 @@ impl Tools {
             "items": items,
             "newly_due": self.transitions_json(student, &newly_due),
         });
+        if subj.is_some() {
+            out["subject"] = subject_echo(&subj);
+        }
         if out["items"].as_array().is_some_and(Vec::is_empty) {
             out["note"] = json!(
                 "nothing to study: there are no concepts yet, or every concept is mastered and \
@@ -1437,6 +1550,8 @@ impl Tools {
             "status": r.status.as_str(),
             "retired": r.retired,
             "retired_at": r.retired_at,
+            "subject_id": r.subject_id,
+            "subject_name": r.subject_name,
             "dependents": r.dependents,
             "review_interval_days": r.review_interval_days,
             "last_correct_at": r.last_correct_at,
@@ -1476,9 +1591,16 @@ impl Tools {
     pub async fn at_risk(&self, student: &str, input: ListInput) -> ToolResult {
         let limit = input.limit.unwrap_or(20);
         check_range("limit", limit, 1, MAX_LIST)?;
-        let (risk, warnings) = self
+        let filter = checked_subject_filter(&input.subject)?;
+        let (risk, warnings, subj) = self
             .with_store(student, move |conn| {
-                Ok((study::at_risk(conn)?, study::load_bearing_warnings(conn)?))
+                let subj = resolve_subject_filter(conn, &filter)?;
+                let sid = subj.as_ref().map(|s| s.id.as_str());
+                Ok((
+                    study::at_risk_subject(conn, sid)?,
+                    study::load_bearing_warnings_subject(conn, sid)?,
+                    subj,
+                ))
             })
             .await?;
         let total = risk.len();
@@ -1524,15 +1646,17 @@ impl Tools {
                 )
             })
             .collect();
-        Ok(self.with_links(
-            json!({
-                "at_risk": risk,
-                "total": total,
-                "load_bearing": warnings,
-                "total_load_bearing": total_warnings,
-            }),
-            self.student_links(student),
-        ))
+        let mut out = json!({
+            "at_risk": risk,
+            "total": total,
+            "load_bearing": warnings,
+            "total_load_bearing": total_warnings,
+        });
+        if subj.is_some() {
+            out["subject"] = subject_echo(&subj);
+        }
+        let out = out;
+        Ok(self.with_links(out, self.student_links(student)))
     }
 
     // due_for_review ----------------------------------------------------------------------------
@@ -1540,39 +1664,47 @@ impl Tools {
     pub async fn due_for_review(&self, student: &str, input: ListInput) -> ToolResult {
         let limit = input.limit.unwrap_or(20);
         check_range("limit", limit, 1, MAX_LIST)?;
+        let filter = checked_subject_filter(&input.subject)?;
         let now = self.now()?;
         let ids = self.ids.clone();
         // Read first: only when a review is due does this call need the writer lock. Each
         // path also says whether the record has no topics at all, for the `getting_started`
         // block (an empty `due` list alone cannot tell that from nothing being due).
         let read_now = now.clone();
+        let read_filter = filter.clone();
         let read = self
             .with_store(student, move |conn| {
-                if !mastery::list_due_for_review(conn, &read_now)?.is_empty() {
+                let subj = resolve_subject_filter(conn, &read_filter)?;
+                let sid = subj.as_ref().map(|s| s.id.as_str());
+                if !mastery::list_due_for_review_subject(conn, &read_now, sid)?.is_empty() {
                     return Ok(None);
                 }
-                let due = list_due(conn, &read_now)?;
-                let empty = queries::LIST_CONCEPTS
-                    .run(conn, Default::default())?
-                    .rows
-                    .is_empty();
-                Ok(Some((empty, due)))
+                let due = list_due(conn, &read_now, sid)?;
+                let empty = subject_is_empty(conn, sid)?;
+                Ok(Some((empty, due, subj)))
             })
             .await?;
-        let (empty, newly_due, due) = match read {
-            Some((empty, due)) => (empty, Vec::new(), due),
+        let (empty, newly_due, due, subj) = match read {
+            Some((empty, due, subj)) => (empty, Vec::new(), due, subj),
             None => {
+                let write_filter = filter.clone();
                 self.with_writer(student, move |conn| {
                     // Re-checked under the lock (another writer may have applied them):
                     // mastered concepts whose interval has elapsed become `due` now (recorded
-                    // as MasteryChanges), then every `due` concept is listed.
-                    let newly_due = apply_due(conn, &now, &ids)?;
-                    let due = list_due(conn, &now)?;
-                    let empty = queries::LIST_CONCEPTS
-                        .run(conn, Default::default())?
-                        .rows
-                        .is_empty();
-                    Ok((empty, newly_due, due))
+                    // as MasteryChanges), then every `due` concept is listed. The reviews are
+                    // applied store-wide (time-based), then filtered to the subject (#59).
+                    let subj = resolve_subject_filter(conn, &write_filter)?;
+                    let sid = subj.as_ref().map(|s| s.id.clone());
+                    let mut newly_due = apply_due(conn, &now, &ids)?;
+                    if let Some(sid) = &sid {
+                        newly_due.retain(|(concept, _)| {
+                            graph::concept_subject(conn, concept)
+                                .is_ok_and(|s| s.is_some_and(|s| &s.id == sid))
+                        });
+                    }
+                    let due = list_due(conn, &now, sid.as_deref())?;
+                    let empty = subject_is_empty(conn, sid.as_deref())?;
+                    Ok((empty, newly_due, due, subj))
                 })
                 .await?
             }
@@ -1593,22 +1725,24 @@ impl Tools {
                         "dependents": c["dependents"],
                         "review_interval_days": r.review_interval_days,
                         "due_at": r.due_at,
+                        "subject_id": c["subject_id"],
+                        "subject_name": c["subject_name"],
                     }),
                     self.concept_links(student, id),
                 )
             })
             .collect();
+        let mut payload = json!({
+            "due": list,
+            "total": total,
+            "newly_due": self.transitions_json(student, &newly_due),
+            "note": "a due concept goes back to mastered after a correct Keystone-graded answer; a wrong one slips it",
+        });
+        if subj.is_some() {
+            payload["subject"] = subject_echo(&subj);
+        }
         Ok(self.with_links(
-            self.with_getting_started(
-                student,
-                json!({
-                    "due": list,
-                    "total": total,
-                    "newly_due": self.transitions_json(student, &newly_due),
-                    "note": "a due concept goes back to mastered after a correct Keystone-graded answer; a wrong one slips it",
-                }),
-                empty,
-            ),
+            self.with_getting_started(student, payload, empty),
             self.student_links(student),
         ))
     }
@@ -1624,19 +1758,24 @@ impl Tools {
         check_range("limit", limit, 1, recall::MAX_LIMIT as u32)?;
         let depth = input.depth.unwrap_or(recall::DEFAULT_DEPTH);
         check_range("depth", depth, 0, recall::MAX_DEPTH)?;
+        let filter = checked_subject_filter(&input.subject)?;
         let now = self.now()?;
         let embedder = self.syncer.embedder();
         let text = input.text.clone();
-        let found = self
+        let (found, subj) = self
             .with_store(student, move |conn| {
-                Ok(recall::recall(
+                let subj = resolve_subject_filter(conn, &filter)?;
+                let sid = subj.as_ref().map(|s| s.id.as_str());
+                let found = recall::recall_subject(
                     conn,
                     embedder.as_deref(),
                     &text,
                     limit as usize,
                     depth,
                     &now,
-                )?)
+                    sid,
+                )?;
+                Ok((found, subj))
             })
             .await?;
         let (search, note) = match &found.vector {
@@ -1750,6 +1889,9 @@ impl Tools {
         if let Some(note) = note {
             out["note"] = json!(note);
         }
+        if subj.is_some() {
+            out["subject"] = subject_echo(&subj);
+        }
         if out["results"].as_array().is_some_and(Vec::is_empty) {
             out["note"] = json!(match note {
                 Some(n) => format!("nothing matched; {n}"),
@@ -1761,24 +1903,69 @@ impl Tools {
 
     // progress ----------------------------------------------------------------------------------
 
-    pub async fn progress(&self, student: &str, _input: ProgressInput) -> ToolResult {
+    pub async fn progress(&self, student: &str, input: ProgressInput) -> ToolResult {
+        let filter = checked_subject_filter(&input.subject)?;
         let now = self.now()?;
-        let (concepts, retired, answers, questions, pending) = self
+        let (concepts, retired, answers, questions, pending, subj) = self
             .with_store(student, move |conn| {
-                let concepts = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+                let subj = resolve_subject_filter(conn, &filter)?;
+                let sid = subj.as_ref().map(|s| s.id.clone());
+                let all_concepts =
+                    rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+                // concept id -> subject id, for filtering the answer log (#59): list_answers
+                // only ever names live concepts, which list_concepts carries.
+                let mut concept_subjects: BTreeMap<String, String> = BTreeMap::new();
+                for c in &all_concepts {
+                    if let (Some(id), Some(s)) = (c["id"].as_str(), c["subject_id"].as_str()) {
+                        concept_subjects.insert(id.to_string(), s.to_string());
+                    }
+                }
+                let concepts: Vec<Json> = match &sid {
+                    None => all_concepts,
+                    Some(want) => all_concepts
+                        .into_iter()
+                        .filter(|c| c["subject_id"] == json!(want))
+                        .collect(),
+                };
                 // Retired concepts are out of every count above; list_dependents still names
-                // them (with retired_at), which is how the retired total is reported.
+                // them (with retired_at and their subject), which is how the retired total
+                // is reported.
                 let retired = rows::rows(&queries::LIST_DEPENDENTS.run(conn, Default::default())?)
                     .iter()
                     .filter(|c| !c["retired_at"].is_null())
+                    .filter(|c| {
+                        sid.as_ref()
+                            .is_none_or(|want| c["subject_id"] == json!(want))
+                    })
                     .count();
-                let answers = rows::rows(&queries::LIST_ANSWERS.run(conn, Default::default())?);
-                let questions = queries::LIST_QUESTIONS
-                    .run(conn, Default::default())?
-                    .rows
-                    .len();
-                let pending = mastery::list_due_for_review(conn, &now)?.len();
-                Ok((concepts, retired, answers, questions, pending))
+                let all_answers = rows::rows(&queries::LIST_ANSWERS.run(conn, Default::default())?);
+                let answers: Vec<Json> = match &sid {
+                    None => all_answers,
+                    Some(want) => all_answers
+                        .into_iter()
+                        .filter(|a| {
+                            a["concept_id"]
+                                .as_str()
+                                .is_some_and(|id| concept_subjects.get(id) == Some(want))
+                        })
+                        .collect(),
+                };
+                let questions = match &sid {
+                    None => queries::LIST_QUESTIONS
+                        .run(conn, Default::default())?
+                        .rows
+                        .len(),
+                    Some(want) => rows::rows(&queries::COUNT_QUESTIONS_IN_SUBJECT.run(
+                        conn,
+                        crate::queries::params([("subject_id", queries::s(want))]),
+                    )?)
+                    .first()
+                    .and_then(|r| r["questions"].as_i64())
+                    .unwrap_or_default() as usize,
+                };
+                let pending =
+                    mastery::list_due_for_review_subject(conn, &now, sid.as_deref())?.len();
+                Ok((concepts, retired, answers, questions, pending, subj))
             })
             .await?;
         let mut by_status: BTreeMap<&str, usize> = [
@@ -1806,7 +1993,7 @@ impl Tools {
             .filter(|a| a["grader"] == json!("model"))
             .collect();
         let count = |list: &[&Json], v: Json| list.iter().filter(|a| a["correct"] == v).count();
-        let out = json!({
+        let mut out = json!({
             "concepts": {
                 "total": concepts.len(),
                 "retired": retired,
@@ -1835,6 +2022,9 @@ impl Tools {
             },
             "note": "only Keystone-graded answers (mcq, numeric, short_exact) count toward mastery",
         });
+        if subj.is_some() {
+            out["subject"] = subject_echo(&subj);
+        }
         let empty = concepts.is_empty();
         Ok(self.with_links(
             self.with_getting_started(student, out, empty),
@@ -2010,15 +2200,62 @@ fn check_range(field: &str, v: u32, min: u32, max: u32) -> Result<(), ToolError>
     Ok(())
 }
 
+/// Validates an optional `subject` filter's text (#59) and returns it normalised; the
+/// store-side resolution (exact id, else normalised name) is [`graph::resolve_subject`].
+fn checked_subject_filter(input: &Option<String>) -> Result<Option<String>, ToolError> {
+    match input {
+        Some(s) => {
+            check_text("subject", s, 1, MAX_NAME)?;
+            Ok(Some(s.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Resolves a validated subject filter inside a store closure (#59).
+fn resolve_subject_filter(
+    conn: &mut relate::Connection,
+    filter: &Option<String>,
+) -> crate::Result<Option<graph::SubjectInfo>> {
+    match filter {
+        Some(s) => Ok(Some(graph::resolve_subject(conn, s)?)),
+        None => Ok(None),
+    }
+}
+
+/// The `subject` echo a filtered tool returns (#59), or null unfiltered.
+fn subject_echo(subject: &Option<graph::SubjectInfo>) -> Json {
+    match subject {
+        Some(s) => json!({ "id": s.id, "name": s.name }),
+        None => Json::Null,
+    }
+}
+
+/// Whether a (filtered) record has no live concepts yet (#59's `getting_started` test).
+fn subject_is_empty(
+    conn: &mut relate::Connection,
+    subject_id: Option<&str>,
+) -> crate::Result<bool> {
+    let rows = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
+    Ok(match subject_id {
+        None => rows.is_empty(),
+        Some(id) => rows.iter().all(|r| r["subject_id"] != json!(id)),
+    })
+}
+
 /// Every `due` concept with its evaluation, most depended on first (then by id). Read-only.
 fn list_due(
     conn: &mut relate::Connection,
     now: &str,
+    subject_id: Option<&str>,
 ) -> crate::Result<Vec<(Json, mastery::LadderReport)>> {
     let all = rows::rows(&queries::LIST_CONCEPTS.run(conn, Default::default())?);
     let mut due = Vec::new();
     for c in all {
         if c["status"] != json!(Status::Due.as_str()) {
+            continue;
+        }
+        if subject_id.is_some_and(|want| c["subject_id"] != json!(want)) {
             continue;
         }
         let id = c["id"].as_str().unwrap_or_default().to_string();

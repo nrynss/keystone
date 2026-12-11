@@ -850,6 +850,67 @@ async fn panels_match_study_reads_and_do_not_write() {
 }
 
 #[tokio::test]
+async fn panels_list_subjects_and_tag_study_rows_with_them() {
+    let f = fixture();
+    // The fixture's topics landed in the default subject; add a second subject's topic.
+    f.manager
+        .with_connection("ann", |conn| {
+            graph::add_concepts_in_subject(
+                conn,
+                &[],
+                &[NewConcept {
+                    id: "aleza".into(),
+                    name: "Aleza".into(),
+                    description: "About Aleza".into(),
+                    prerequisites: vec![],
+                    materials: vec![],
+                }],
+                NOW,
+                Some("Beta"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, body) = get_json(&f.app, "/api/students/ann/panels").await;
+    assert_eq!(status, StatusCode::OK);
+    let subjects = body["subjects"].as_array().unwrap();
+    assert_eq!(subjects.len(), 2, "{body}");
+    assert_eq!(subjects[0]["name"], "Beta");
+    assert_eq!(subjects[0]["id"], "beta");
+    assert_eq!(subjects[0]["concepts"], 1);
+    let first = subjects
+        .iter()
+        .find(|s| s["name"] == "First subject")
+        .expect("the migrated default subject");
+    assert_eq!(first["concepts"], 2);
+    // Study rows carry their subject, so the page can filter its queue by subject.
+    let study_subjects: Vec<&str> = body["study"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            assert!(i["subject_id"].is_string(), "{i}");
+            i["subject_id"].as_str().unwrap()
+        })
+        .collect();
+    assert!(study_subjects.contains(&"beta"), "{study_subjects:?}");
+    assert!(
+        study_subjects.contains(&"first-subject"),
+        "{study_subjects:?}"
+    );
+    // And the concepts endpoint's rows carry subject_id/subject_name too.
+    let (_, concepts) = get_json(&f.app, "/api/students/ann/concepts").await;
+    let aleza = concepts["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "aleza")
+        .expect("aleza row");
+    assert_eq!(aleza["subject_id"], "beta");
+    assert_eq!(aleza["subject_name"], "Beta");
+}
+
+#[tokio::test]
 async fn panels_report_full_totals_for_capped_risk_lists() {
     let f = fixture();
     f.manager

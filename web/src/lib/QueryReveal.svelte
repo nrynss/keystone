@@ -8,6 +8,9 @@
     const params: Record<string, unknown> = {};
     if (name === "due_for_review") params.now = panels.at;
     if (name === "next_to_study_projected") params.due = panels.projected_due_ids;
+    // #59: the subject-filtered reads take $subject_id; null is every subject (the panel's view).
+    if (["due_for_review", "next_to_study", "next_to_study_projected", "mastery_subject_start"].includes(name))
+      params.subject_id = null;
     if (["read_concept", "concept_history", "why"].includes(name)) params.id = concept ?? "";
     if (name === "questions_evidence") params.concept_id = concept ?? "";
     if (["prerequisite_layer", "dependent_layer"].includes(name)) params.frontier = frontier;

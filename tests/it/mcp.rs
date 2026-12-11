@@ -257,12 +257,14 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
             "add_concepts",
             "add_material",
             "add_questions",
+            "add_subject",
             "at_risk",
             "due_for_review",
             "get_question",
             "grade_free_text",
             "help",
             "link_concepts",
+            "list_subjects",
             "merge_concepts",
             "next_to_study",
             "progress",
@@ -397,7 +399,7 @@ async fn tool_reference_snapshot_matches_the_server() {
          name/description pairs from list_all_tools (sorted) and keep the authored \
          inputs/example fields"
     );
-    assert_eq!(page.len(), 18, "the snapshot lists every tool");
+    assert_eq!(page.len(), 20, "the snapshot lists every tool");
 }
 
 #[tokio::test]
@@ -2338,9 +2340,7 @@ fn the_mcp_layer_uses_only_the_safe_entry_points() {
     }
     // Every concept write in the tools queues a background sync.
     let tools = code(&files.iter().find(|(n, _)| n == "tools.rs").unwrap().1);
-    let writes = tools
-        .matches("graph::add_concepts(conn, &[], &concepts")
-        .count();
+    let writes = tools.matches("graph::add_concepts_in_subject(").count();
     assert_eq!(writes, 1);
     assert!(tools.contains("self.syncer.request(student)"));
 }

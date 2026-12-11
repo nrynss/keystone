@@ -34,6 +34,7 @@ mod simulate;
 mod store;
 mod store_quota;
 mod study;
+mod subjects;
 
 /// With `autotests = false`, Cargo would silently skip a new top-level `tests/*.rs` file: every
 /// test belongs in a module of this binary.

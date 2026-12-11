@@ -160,6 +160,10 @@ pub fn apply(conn: &mut Connection, config: &StoreConfig) -> Result<Meta> {
     let meta = meta_from_row(r.rows.first().ok_or(Error::MissingMeta)?)?;
     // An existing store keeps its own timezone, which an older build may have accepted.
     check_store_timezone(conn, &meta.timezone)?;
+    // #59 migration: a pre-subject store's concepts become one subject (named from the
+    // first material). Additive only, so the schema version stays; read-only opens skip
+    // this and the subject-aware queries treat a missing subject as "none".
+    crate::graph::migrate_subjects(conn, &time::now_utc())?;
     queries::GRAPH_CLOCK_INIT.run_applied(conn, Default::default())?;
     crate::embed::apply_vector_index(conn, &meta.embedding)?;
     Ok(meta)

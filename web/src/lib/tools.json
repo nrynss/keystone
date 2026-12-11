@@ -1,8 +1,8 @@
 [
   {
     "name": "add_concepts",
-    "description": "Add concepts to the student's concept graph, each with the concepts it requires (prerequisites) and the materials it comes from. All or nothing; cycles are refused. Existing concepts are kept as they are; re-adding a retired concept's id restores it. A concept added by mistake can be retired with remove_concept and brought back with restore_concept. Similarity candidates are advisory; ask the student to confirm before merging or linking.",
-    "inputs": "1 to 100 topics, each with an id, a name, what it needs first, and where it came from",
+    "description": "Add concepts to the student's concept graph, each with the concepts it requires (prerequisites) and the materials it comes from. All or nothing; cycles are refused. Existing concepts are kept as they are; re-adding a retired concept's id restores it. A concept added by mistake can be retired with remove_concept and brought back with restore_concept. Similarity candidates are advisory; ask the student to confirm before merging or linking. Every concept in the call belongs to one subject: pass subject to name it (found or created); omitted, a record with no subjects yet gets a default from the first linked material, a record with exactly one subject uses that, and a record with several refuses and names them. A prerequisite must be in the same subject as the concept that requires it.",
+    "inputs": "1 to 100 topics, each with an id, a name, what it needs first, and where it came from; plus one subject for the whole call (optional)",
     "example": "Add fractions, ratios and percentages, with ratios needing fractions first."
   },
   {
@@ -18,15 +18,21 @@
     "example": "Add a multiple-choice question for fractions."
   },
   {
+    "name": "add_subject",
+    "description": "Find or create a subject (such as a whole course or language) by name: topics belong to exactly one subject, and add_concepts puts its topics in the subject it names. Adding a name that already exists (ignoring case and extra spaces) returns that subject with created=false.",
+    "inputs": "name (the subject to find or create)",
+    "example": "Start a new subject called Kannada."
+  },
+  {
     "name": "at_risk",
-    "description": "Mastered concepts at risk because a prerequisite slipped (with the chain to it), and load-bearing concepts that are slipped or due.",
-    "inputs": "limit (optional)",
+    "description": "Mastered concepts at risk because a prerequisite slipped (with the chain to it), and load-bearing concepts that are slipped or due. Pass subject to restrict both lists to one subject.",
+    "inputs": "limit (optional), subject (optional)",
     "example": "What is at risk?"
   },
   {
     "name": "due_for_review",
-    "description": "Concepts due for review (mastered, review interval elapsed), most depended on first. Moves newly due concepts to due and lists them in newly_due. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
-    "inputs": "limit (optional)",
+    "description": "Concepts due for review (mastered, review interval elapsed), most depended on first. Moves newly due concepts to due and lists them in newly_due. Pass subject to restrict the list to one subject. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
+    "inputs": "limit (optional), subject (optional)",
     "example": "Keystone review: what is due today?"
   },
   {
@@ -49,32 +55,38 @@
   },
   {
     "name": "link_concepts",
-    "description": "Link two related concepts without merging or changing prerequisites.",
+    "description": "Link two related concepts without merging or changing prerequisites. The two concepts may be in different subjects.",
     "inputs": "source and target topic ids",
     "example": "Link decimals and fractions as related topics."
   },
   {
+    "name": "list_subjects",
+    "description": "List the student's subjects with their live topic counts (topics and mastered topics). Read-only.",
+    "inputs": "(no inputs)",
+    "example": "What subjects do I have?"
+  },
+  {
     "name": "merge_concepts",
-    "description": "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state.",
+    "description": "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state. Both concepts must be in the same subject.",
     "inputs": "source and target topic ids",
     "example": "Merge the duplicate topic into the right one."
   },
   {
     "name": "next_to_study",
-    "description": "What to study next: concepts whose prerequisites are mastered, most urgent first (slipped, due, then most depended on), each with Keystone's explanation. Also moves mastered concepts whose review interval has elapsed to due. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
-    "inputs": "limit (optional)",
+    "description": "What to study next: concepts whose prerequisites are mastered, most urgent first (slipped, due, then most depended on), each with Keystone's explanation. Also moves mastered concepts whose review interval has elapsed to due. Pass subject to restrict the queue to one subject. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
+    "inputs": "limit (optional), subject (optional)",
     "example": "What should I study next, and why?"
   },
   {
     "name": "progress",
-    "description": "A summary of the student's progress: concepts per rung, questions, answers (Keystone-graded and model-graded), and review counts. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
-    "inputs": "none",
+    "description": "A summary of the student's progress: concepts per rung, questions, answers (Keystone-graded and model-graded), and review counts. Pass subject to count only that subject. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
+    "inputs": "subject (optional)",
     "example": "Show my progress."
   },
   {
     "name": "recall",
-    "description": "Find what the student means and what may be behind it: concepts matching the text (by meaning and by keyword) and their prerequisites, walked through the concept graph, ranked half on how weak and load-bearing each is (status, recent slips, dependents) and half on how well it matches. Each result says why it is there: a direct hit, or a prerequisite of a hit at some depth. Read-only.",
-    "inputs": "text, with limit and depth optional",
+    "description": "Find what the student means and what may be behind it: concepts matching the text (by meaning and by keyword) and their prerequisites, walked through the concept graph, ranked half on how weak and load-bearing each is (status, recent slips, dependents) and half on how well it matches. Each result says why it is there: a direct hit, or a prerequisite of a hit at some depth. Read-only. Pass subject to search only that subject; omitted, every subject is searched.",
+    "inputs": "text, limit (optional), depth (optional), subject (optional)",
     "example": "What am I stuck on? I am confused about ratios."
   },
   {

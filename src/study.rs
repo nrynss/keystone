@@ -31,6 +31,9 @@ pub struct StudyItem {
     /// (e.g. `["Speed", "Rates", "Fractions"]`), or empty when nothing depends on it.
     pub rests_on_path: Vec<String>,
     pub explanation: String,
+    /// The concept's subject (#59); `None` on a pre-subject store opened read-only.
+    pub subject_id: Option<String>,
+    pub subject_name: Option<String>,
 }
 
 /// Progress toward a count-based mastery gate.
@@ -108,6 +111,9 @@ pub struct WhyReport {
     /// whatever its stored status and historical gates say.
     pub retired: bool,
     pub retired_at: Option<String>,
+    /// The concept's subject (#59); `None` on a pre-subject store opened read-only.
+    pub subject_id: Option<String>,
+    pub subject_name: Option<String>,
     pub due_at: Option<String>,
     pub last_practiced_at: Option<String>,
     pub evidence_count: i64,
@@ -158,11 +164,25 @@ pub struct LoadBearingWarning {
 /// Strictly read-only (works on [`crate::schema::open_read_only`]). Validates `now` via
 /// [`time::check_utc`].
 pub fn next_to_study(conn: &mut Connection, now: &str, limit: usize) -> Result<Vec<StudyItem>> {
+    next_to_study_subject(conn, now, limit, None)
+}
+
+/// [`next_to_study`] restricted to one subject (`None`: every subject, #59).
+pub fn next_to_study_subject(
+    conn: &mut Connection,
+    now: &str,
+    limit: usize,
+    subject_id: Option<&str>,
+) -> Result<Vec<StudyItem>> {
     let now_ts = parse_utc_now(now)?;
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let res = queries::NEXT_TO_STUDY.run(conn, Default::default())?;
+    let subject_param = match subject_id {
+        Some(id) => s(id),
+        None => Value::Null,
+    };
+    let res = queries::NEXT_TO_STUDY.run(conn, params([("subject_id", subject_param)]))?;
     study_items(conn, now_ts, limit, res)
 }
 
@@ -173,13 +193,31 @@ pub fn next_to_study_projected(
     limit: usize,
     due: &[String],
 ) -> Result<Vec<StudyItem>> {
+    next_to_study_projected_subject(conn, now, limit, due, None)
+}
+
+/// [`next_to_study_projected`] restricted to one subject (`None`: every subject, #59).
+pub fn next_to_study_projected_subject(
+    conn: &mut Connection,
+    now: &str,
+    limit: usize,
+    due: &[String],
+    subject_id: Option<&str>,
+) -> Result<Vec<StudyItem>> {
     if due.is_empty() {
-        return next_to_study(conn, now, limit);
+        return next_to_study_subject(conn, now, limit, subject_id);
     }
     let now_ts = parse_utc_now(now)?;
+    let subject_param = match subject_id {
+        Some(id) => s(id),
+        None => Value::Null,
+    };
     let res = queries::NEXT_TO_STUDY_PROJECTED.run(
         conn,
-        params([("due", str_list(due.iter().map(String::as_str)))]),
+        params([
+            ("due", str_list(due.iter().map(String::as_str))),
+            ("subject_id", subject_param),
+        ]),
     )?;
     study_items(conn, now_ts, limit, res)
 }
@@ -229,6 +267,8 @@ fn study_items(
             evidence_count,
             rests_on_path,
             explanation,
+            subject_id: opt_string_at(&res, row, "subject_id")?,
+            subject_name: opt_string_at(&res, row, "subject_name")?,
         });
     }
     Ok(items)
@@ -256,6 +296,8 @@ pub fn why(conn: &mut Connection, concept_id: &str, now: &str) -> Result<WhyRepo
     let mastered_at = opt_ts_at(&r, 0, "mastered_at")?.map(|ts| ts.to_string());
     let slipped_at = opt_ts_at(&r, 0, "slipped_at")?.map(|ts| ts.to_string());
     let retired_at = opt_ts_at(&r, 0, "retired_at")?.map(|ts| ts.to_string());
+    let subject_id = opt_string_at(&r, 0, "subject_id")?;
+    let subject_name = opt_string_at(&r, 0, "subject_name")?;
     let last_practiced_at = opt_ts_at(&r, 0, "last_practiced_at")?.map(|ts| ts.to_string());
     let evidence_count = int_at(&r, 0, "evidence_count")?;
     let mut direct_prerequisites = str_list_at(&r, 0, "prerequisites")?;
@@ -332,6 +374,8 @@ pub fn why(conn: &mut Connection, concept_id: &str, now: &str) -> Result<WhyRepo
         slipped_at,
         retired: retired_at.is_some(),
         retired_at,
+        subject_id,
+        subject_name,
         due_at: report.due_at,
         last_practiced_at,
         evidence_count,
@@ -354,16 +398,28 @@ pub fn why(conn: &mut Connection, concept_id: &str, now: &str) -> Result<WhyRepo
 /// [`graph_walk::concept_dependents`] one layer at a time so deep chains (`> 12`) and dense
 /// diamond DAGs run in polynomial time with no depth cap.
 pub fn at_risk(conn: &mut Connection) -> Result<Vec<AtRiskConcept>> {
+    at_risk_subject(conn, None)
+}
+
+/// [`at_risk`] restricted to one subject (`None`: every subject, #59): both the mastered
+/// concepts at risk and their slipped prerequisites are in that subject.
+pub fn at_risk_subject(
+    conn: &mut Connection,
+    subject_id: Option<&str>,
+) -> Result<Vec<AtRiskConcept>> {
     let r = queries::LIST_CONCEPTS.run(conn, Default::default())?;
-    let mut concepts: HashMap<String, (String, i64)> = HashMap::with_capacity(r.rows.len());
+    let mut concepts: HashMap<String, (String, i64, Option<String>)> =
+        HashMap::with_capacity(r.rows.len());
     let mut slipped: Vec<(String, String, i64)> = Vec::new();
     for row in 0..r.rows.len() {
         let id = string_at(&r, row, "id")?;
         let name = string_at(&r, row, "name")?;
         let status = Status::parse(&string_at(&r, row, "status")?)?;
         let dependents = int_at(&r, row, "dependents")?;
-        concepts.insert(id.clone(), (name.clone(), dependents));
-        if status == Status::Slipped {
+        let subj = opt_string_at(&r, row, "subject_id")?;
+        let in_subject = subject_id.is_none_or(|want| subj.as_deref() == Some(want));
+        concepts.insert(id.clone(), (name.clone(), dependents, subj));
+        if status == Status::Slipped && in_subject {
             slipped.push((id, name, dependents));
         }
     }
@@ -392,7 +448,13 @@ pub fn at_risk(conn: &mut Connection) -> Result<Vec<AtRiskConcept>> {
                 field: "status",
                 value: "null".into(),
             })?;
-            if Status::parse(status_str)? == Status::Mastered {
+            if Status::parse(status_str)? == Status::Mastered
+                && subject_id.is_none_or(|want| {
+                    concepts
+                        .get(&dep.id)
+                        .is_some_and(|(_, _, subj)| subj.as_deref() == Some(want))
+                })
+            {
                 mastered_deps.push(dep);
             }
         }
@@ -420,7 +482,7 @@ pub fn at_risk(conn: &mut Connection) -> Result<Vec<AtRiskConcept>> {
     let mut out: Vec<AtRiskConcept> = Vec::with_capacity(causes_by_mastered.len());
     for (id, mut slipped_prerequisites) in causes_by_mastered {
         slipped_prerequisites.sort_by(|a, b| (a.depth, &a.id).cmp(&(b.depth, &b.id)));
-        let (name, dependents) = concepts.get(&id).cloned().ok_or_else(|| Error::BadValue {
+        let (name, dependents, _) = concepts.get(&id).cloned().ok_or_else(|| Error::BadValue {
             field: "id",
             value: format!("missing concept `{id}`"),
         })?;
@@ -440,6 +502,14 @@ pub fn at_risk(conn: &mut Connection) -> Result<Vec<AtRiskConcept>> {
 ///
 /// Strictly read-only (works on [`crate::schema::open_read_only`]).
 pub fn load_bearing_warnings(conn: &mut Connection) -> Result<Vec<LoadBearingWarning>> {
+    load_bearing_warnings_subject(conn, None)
+}
+
+/// [`load_bearing_warnings`] restricted to one subject (`None`: every subject, #59).
+pub fn load_bearing_warnings_subject(
+    conn: &mut Connection,
+    subject_id: Option<&str>,
+) -> Result<Vec<LoadBearingWarning>> {
     let r = queries::LOAD_BEARING.run(conn, Default::default())?;
     let mut warnings = Vec::with_capacity(r.rows.len());
     for row in 0..r.rows.len() {
@@ -447,6 +517,11 @@ pub fn load_bearing_warnings(conn: &mut Connection) -> Result<Vec<LoadBearingWar
         let name = string_at(&r, row, "name")?;
         let status = Status::parse(&string_at(&r, row, "status")?)?;
         let dependents = int_at(&r, row, "dependents")?;
+        if !subject_id.is_none_or(|want| {
+            opt_string_at(&r, row, "subject_id").is_ok_and(|s| s.as_deref() == Some(want))
+        }) {
+            continue;
+        }
         if dependents < 1 {
             return Err(Error::BadValue {
                 field: "dependents",
@@ -698,6 +773,17 @@ fn string_at(r: &QueryResult, row: usize, name: &'static str) -> Result<String> 
 fn int_at(r: &QueryResult, row: usize, name: &'static str) -> Result<i64> {
     match col(r, row, name)? {
         Value::Int(n) => Ok(*n),
+        v => Err(Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        }),
+    }
+}
+
+fn opt_string_at(r: &QueryResult, row: usize, name: &'static str) -> Result<Option<String>> {
+    match col(r, row, name)? {
+        Value::Null => Ok(None),
+        Value::String(v) => Ok(Some(v.to_string())),
         v => Err(Error::BadValue {
             field: name,
             value: format!("{v:?}"),

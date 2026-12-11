@@ -800,6 +800,8 @@ async fn answers(
 fn dashboard_queries() -> Json {
     let allowed = [
         queries::LIST_CONCEPTS,
+        queries::LIST_SUBJECTS,
+        queries::CONCEPT_SUBJECT,
         queries::LIST_REQUIRES,
         queries::READ_CONCEPT,
         queries::CONCEPT_HISTORY,
@@ -850,6 +852,8 @@ async fn panels(
                     "last_practiced_at": i.last_practiced_at,
                     "days_since_last_practice": i.days_since_last_practice,
                     "rests_on_path": i.rests_on_path,
+                    "subject_id": i.subject_id,
+                    "subject_name": i.subject_name,
                     "explanation": i.explanation})
             })
             .collect();
@@ -903,7 +907,9 @@ async fn panels(
                     "name":c["name"],
                     "dependents":c["dependents"],
                     "review_interval_days":r.review_interval_days,
-                    "due_at":r.due_at}));
+                    "due_at":r.due_at,
+                    "subject_id":c["subject_id"],
+                    "subject_name":c["subject_name"]}));
             }
         }
         for d in &pending {
@@ -911,7 +917,9 @@ async fn panels(
                     "name":d.name,
                     "dependents":d.dependents,
                     "review_interval_days":d.review_interval_days,
-                    "due_at":d.due_at}));
+                    "due_at":d.due_at,
+                    "subject_id":d.subject_id,
+                    "subject_name":d.subject_name}));
         }
         due.sort_by(|a, b| {
             b["dependents"]
@@ -984,6 +992,16 @@ async fn panels(
             None
         };
         let questions = json::rows(&queries::LIST_QUESTIONS.run(conn, Default::default())?);
+        let subjects: Vec<Json> = crate::graph::list_subjects(conn)?
+            .iter()
+            .map(|s| {
+                json!({"id": s.id,
+                "name": s.name,
+                "created_at": s.created_at,
+                "concepts": s.concepts,
+                "mastered": s.mastered})
+            })
+            .collect();
         Ok(json!({"student":student,
                     "at":now,
                     "projected_due_ids":ids,
@@ -999,6 +1017,7 @@ async fn panels(
                     "history":history,
                     "timezone":timezone,
                     "checklists":checklists,
+                    "subjects":subjects,
                     "why":why,
                     "questions":questions}))
     })

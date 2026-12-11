@@ -22,9 +22,11 @@
 //! - `distinct_days >= MIN_DISTINCT_DAYS` (3)
 //! - `spread_met`: correct answers for this concept (at or before the evaluation timestamp) span
 //!   `> 0` seconds and either at least `SPREAD_CAP_DAYS` (14 days = 1,209,600 s) or at least 30%
-//!   of the student's elapsed time on the subject (`eval_ts` minus the earliest answer on a
-//!   live (non-retired) concept, `mastery_subject_start`), checked
-//!   with exact `i128` rational math
+//!   of the student's elapsed time on the concept's subject (`eval_ts` minus the earliest answer
+//!   on a live (non-retired) concept **of that subject**, `mastery_subject_start` with the
+//!   concept's subject id; a concept with no subject yet keeps the pre-#59 store-wide start),
+//!   checked with exact `i128` rational math. A later subject is therefore never penalised
+//!   for an earlier subject's age.
 //! - `!in_cooldown`: `eval_ts >= cooldown_until` (where effective `cooldown_until` is the max over
 //!   stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`)
 
@@ -130,6 +132,9 @@ pub struct DueConcept {
     pub mastered_at: Option<String>,
     pub due_at: String,
     pub dependents: i64,
+    /// The concept's subject (#59); `None` on a pre-subject store opened read-only.
+    pub subject_id: Option<String>,
+    pub subject_name: Option<String>,
 }
 
 /// A persisted `MasteryChange` written when a graded answer moved the concept to another rung.
@@ -477,7 +482,7 @@ pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Re
     let concept = read_concept(conn, concept_id)?;
     let evidence = read_evidence(conn, concept_id)?;
     let history = read_history(conn, concept_id)?;
-    let subject_start = read_subject_start(conn)?;
+    let subject_start = read_subject_start_for(conn, concept_id)?;
     compute_report(
         concept_id,
         concept.status,
@@ -498,8 +503,24 @@ pub fn evaluate_concept(conn: &mut Connection, concept_id: &str, at: &str) -> Re
 ///
 /// Read-only; works on connections opened with [`crate::schema::open_read_only`].
 pub fn list_due_for_review(conn: &mut Connection, now: &str) -> Result<Vec<DueConcept>> {
+    list_due_for_review_subject(conn, now, None)
+}
+
+/// [`list_due_for_review`] restricted to one subject (`None`: every subject, #59).
+pub fn list_due_for_review_subject(
+    conn: &mut Connection,
+    now: &str,
+    subject_id: Option<&str>,
+) -> Result<Vec<DueConcept>> {
     time::check_utc("now", Some(&s(now)))?;
-    let r = queries::DUE_FOR_REVIEW.run(conn, params([("now", s(now))]))?;
+    let subject_param = match subject_id {
+        Some(id) => s(id),
+        None => Value::Null,
+    };
+    let r = queries::DUE_FOR_REVIEW.run(
+        conn,
+        params([("now", s(now)), ("subject_id", subject_param)]),
+    )?;
     let mut out = Vec::with_capacity(r.rows.len());
     for row in 0..r.rows.len() {
         let id = string_at(&r, row, "id")?;
@@ -536,6 +557,8 @@ pub fn list_due_for_review(conn: &mut Connection, now: &str) -> Result<Vec<DueCo
             mastered_at: mastered_ts.map(|ts| ts.to_string()),
             due_at,
             dependents,
+            subject_id: opt_string_at(&r, row, "subject_id")?,
+            subject_name: opt_string_at(&r, row, "subject_name")?,
         });
     }
     Ok(out)
@@ -647,7 +670,7 @@ fn evaluate_after_answer_in_tx(
     let evidence = read_evidence(conn, concept_id)?;
     let Some(trigger) = evidence.iter().find(|e| e.id == answer_id) else {
         let history = read_history(conn, concept_id)?;
-        let subject_start = read_subject_start(conn)?;
+        let subject_start = read_subject_start_for(conn, concept_id)?;
         let answer_ts = find_answer_timestamp(conn, answer_id)?.ok_or_else(|| Error::BadValue {
             field: "answer_id",
             value: format!("unknown answer `{answer_id}`"),
@@ -678,7 +701,7 @@ fn evaluate_after_answer_in_tx(
 
     let at_str = trigger.answered_at.to_string();
     let history = read_history(conn, concept_id)?;
-    let subject_start = read_subject_start(conn)?;
+    let subject_start = read_subject_start_for(conn, concept_id)?;
     let evidence_inputs: Vec<EvidenceAnswer> = evidence
         .iter()
         .map(|e| EvidenceAnswer {
@@ -1082,8 +1105,16 @@ fn read_history(conn: &mut Connection, concept_id: &str) -> Result<HistorySummar
     })
 }
 
-fn read_subject_start(conn: &mut Connection) -> Result<Option<Timestamp>> {
-    let r = queries::MASTERY_SUBJECT_START.run(conn, Default::default())?;
+/// The start of `concept_id`'s subject for the spread gate (#59): the earliest answer on a
+/// live concept of the concept's subject. A concept with no subject yet (a pre-subject store
+/// opened read-only) keeps the store-wide start, as before subjects existed.
+fn read_subject_start_for(conn: &mut Connection, concept_id: &str) -> Result<Option<Timestamp>> {
+    let subject_id = crate::graph::concept_subject(conn, concept_id)?.map(|s| s.id);
+    let subject_param = match &subject_id {
+        Some(id) => s(id),
+        None => Value::Null,
+    };
+    let r = queries::MASTERY_SUBJECT_START.run(conn, params([("subject_id", subject_param)]))?;
     if r.rows.is_empty() {
         return Ok(None);
     }
@@ -1113,6 +1144,17 @@ fn col<'a>(r: &'a QueryResult, row: usize, name: &'static str) -> Result<&'a Val
 fn string_at(r: &QueryResult, row: usize, name: &'static str) -> Result<String> {
     match col(r, row, name)? {
         Value::String(v) => Ok(v.to_string()),
+        v => Err(Error::BadValue {
+            field: name,
+            value: format!("{v:?}"),
+        }),
+    }
+}
+
+fn opt_string_at(r: &QueryResult, row: usize, name: &'static str) -> Result<Option<String>> {
+    match col(r, row, name)? {
+        Value::Null => Ok(None),
+        Value::String(v) => Ok(Some(v.to_string())),
         v => Err(Error::BadValue {
             field: name,
             value: format!("{v:?}"),

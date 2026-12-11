@@ -16,6 +16,7 @@
     parseDevFlag,
     progressByDay,
     statusLabel,
+    subjectStorageKey,
     topicNotes,
     unlockParts,
     unlocksNext,
@@ -45,6 +46,27 @@
       localStorage.setItem(DEV_DETAILS_KEY, devOn ? "1" : "0");
     } catch {
       // A browser that refuses storage simply does not remember the toggle.
+    }
+  });
+
+  // The chosen subject (#59): "" is All subjects. Remembered per student in this browser,
+  // like the developer toggle; a stored id the record no longer has falls back to All.
+  let selectedSubjectId = $state(
+    (() => {
+      try {
+        return typeof localStorage === "undefined"
+          ? ""
+          : (localStorage.getItem(subjectStorageKey(student)) ?? "");
+      } catch {
+        return "";
+      }
+    })()
+  );
+  $effect(() => {
+    try {
+      localStorage.setItem(subjectStorageKey(student), selectedSubjectId);
+    } catch {
+      // A browser that refuses storage simply does not remember the choice.
     }
   });
 
@@ -97,21 +119,49 @@
   const firstStudyItem = $derived(panels?.study[0]);
   const checklists = $derived(checklistById(panels?.checklists));
   const timezone = $derived(panels?.timezone);
+  const subjects = $derived(panels?.subjects ?? []);
+  const activeSubjectId = $derived(
+    subjects.some((s) => s.id === selectedSubjectId) ? selectedSubjectId : ""
+  );
+  const scopedConcepts = $derived(
+    activeSubjectId ? concepts.filter((c) => c.subject_id === activeSubjectId) : concepts
+  );
+  const scopedEdges = $derived.by(() => {
+    if (!activeSubjectId) return edges;
+    const ids = new Set(scopedConcepts.map((c) => c.id));
+    return edges.filter((e) => ids.has(e.from) && ids.has(e.to));
+  });
+  const shownAnswers = $derived.by(() => {
+    const all = snapshot?.answers.answers ?? [];
+    if (!activeSubjectId) return all;
+    const subjectOf = new Map(concepts.map((c) => [c.id, c.subject_id]));
+    return all.filter((a) => subjectOf.get(a.concept_id) === activeSubjectId);
+  });
   const todayPlan = $derived.by(() => {
     const p = panels;
     return buildToday({
-      concepts,
+      concepts: scopedConcepts,
       study: p?.study ?? [],
       due: p?.due ?? [],
       checklists: p?.checklists,
       answers: snapshot?.answers.answers ?? [],
       nowIso: p?.at ?? new Date().toISOString(),
-      timezone: p?.timezone
+      timezone: p?.timezone,
+      subjectId: activeSubjectId || undefined
     });
   });
-  const groups = $derived(groupTopics(concepts, edges, panels?.projected_due_ids ?? []));
-  const unlocks = $derived(unlocksNext(concepts, edges, panels?.projected_due_ids ?? []));
-  const progress = $derived(progressByDay(panels?.history ?? []));
+  const groups = $derived(
+    groupTopics(scopedConcepts, scopedEdges, panels?.projected_due_ids ?? [], activeSubjectId || undefined)
+  );
+  const unlocks = $derived(
+    unlocksNext(scopedConcepts, scopedEdges, panels?.projected_due_ids ?? [], activeSubjectId || undefined)
+  );
+  const progress = $derived.by(() => {
+    const history = panels?.history ?? [];
+    if (!activeSubjectId) return progressByDay(history);
+    const ids = new Set(scopedConcepts.map((c) => c.id));
+    return progressByDay(history.filter((h) => ids.has(h.concept_id)));
+  });
   const prompts = $derived(new Map((panels?.questions ?? []).map(q => [q.id, q.prompt])));
   const names = $derived(new Map(concepts.map((c) => [c.id, c.name] as const)));
   const nameOf = (id: string) => names.get(id) ?? id;
@@ -224,6 +274,18 @@
     <p class="problem" role="alert">Showing the last data we got. Latest refresh failed: {failure.message}</p>
   {/if}
 
+  {#if subjects.length}
+    <div class="subject-switcher">
+      <label for="subject-select">Subject</label>
+      <select id="subject-select" data-testid="subject-switcher" bind:value={selectedSubjectId}>
+        <option value="">All subjects</option>
+        {#each subjects as s (s.id)}
+          <option value={s.id}>{s.name}</option>
+        {/each}
+      </select>
+    </div>
+  {/if}
+
   <section aria-labelledby="today-h" class="panel lead">
     <h2 id="today-h">Today</h2>
     <p class="today-sentence" data-testid="today-sentence">{todayPlan.sentence}</p>
@@ -266,6 +328,8 @@
     <h2 id="topics-h">Your topics</h2>
     {#if concepts.length === 0}
       <p class="muted">No topics yet. Topics appear here when your assistant adds a chapter.</p>
+    {:else if scopedConcepts.length === 0}
+      <p class="muted">No topics in this subject yet.</p>
     {:else}
       {#each groups as group (group.id)}
         <h3>{group.label}</h3>
@@ -385,7 +449,7 @@
 
   <section class="panel" aria-labelledby="map-h">
     <h2 id="map-h">The map</h2>
-    <ConceptGraph concepts={concepts} edges={edges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
+    <ConceptGraph concepts={scopedConcepts} edges={scopedEdges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
     {#if devOn && panels}
       <QueryReveal
         {panels}
@@ -409,11 +473,11 @@
 
   <section aria-labelledby="answers-h" class="panel answers">
     <h2 id="answers-h">
-      History <span class="muted num" data-testid="answers-total">{snapshot.answers.total}</span>
+      History <span class="muted num" data-testid="answers-total">{activeSubjectId ? shownAnswers.length : snapshot.answers.total}</span>
     </h2>
-    {#if snapshot.answers.total > snapshot.answers.answers.length}<p class="muted">Showing the latest {snapshot.answers.answers.length} of {snapshot.answers.total} answers.</p>{/if}
-    {#if snapshot.answers.answers.length === 0}
-      <p class="muted">No answers yet. Your answers will appear here after your first session with your assistant.</p>
+    {#if !activeSubjectId && snapshot.answers.total > snapshot.answers.answers.length}<p class="muted">Showing the latest {snapshot.answers.answers.length} of {snapshot.answers.total} answers.</p>{/if}
+    {#if shownAnswers.length === 0}
+      <p class="muted">{#if activeSubjectId}No answers in this subject yet.{:else}No answers yet. Your answers will appear here after your first session with your assistant.{/if}</p>
     {:else}
       <table data-testid="answers">
         <thead>
@@ -422,7 +486,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each snapshot.answers.answers as a (a.id)}
+          {#each shownAnswers as a (a.id)}
             <tr data-testid={`answer-${a.id}`}>
               <td><time datetime={a.answered_at}>{when(a.answered_at)}</time></td>
               <td>{nameOf(a.concept_id)}</td>
@@ -504,6 +568,22 @@
   }
   [data-connection="failed"] .dot {
     background: var(--stop);
+  }
+  .subject-switcher {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    color: var(--dim);
+    font-size: 0.9rem;
+  }
+  .subject-switcher select {
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-panel);
+    padding: 0.25rem 0.5rem;
   }
   .panel {
     background: var(--surface);

@@ -43,9 +43,10 @@ pub use sync::{EmbedderSource, SyncOptions, Syncer};
 pub use tools::{Clock, Ids, ToolResult, Tools, wall_clock};
 
 use tools::{
-    AddConceptsInput, AddMaterialInput, AddQuestionsInput, ConceptPairInput, GetQuestionInput,
-    GradeFreeTextInput, HelpInput, ListInput, NextToStudyInput, ProgressInput, RecallInput,
-    RemoveConceptInput, RestoreConceptInput, SubmitAnswerInput, WhyInput,
+    AddConceptsInput, AddMaterialInput, AddQuestionsInput, AddSubjectInput, ConceptPairInput,
+    GetQuestionInput, GradeFreeTextInput, HelpInput, ListInput, ListSubjectsInput,
+    NextToStudyInput, ProgressInput, RecallInput, RemoveConceptInput, RestoreConceptInput,
+    SubmitAnswerInput, WhyInput,
 };
 
 /// What the server tells the client about itself (`initialize`'s `instructions`).
@@ -62,7 +63,10 @@ Explain that rhythm once, early in a session, in plain words. Typical flow: add_
 and add_concepts (with prerequisites) from what the student is studying, add_questions \
 for each topic, then next_to_study to pick a topic, get_question to ask (never invent the \
 answer key in chat), submit_answer with the student's answer exactly as given, and why / \
-progress / at_risk / due_for_review to explain where they stand. When the student says \
+progress / at_risk / due_for_review to explain where they stand. Topics belong to a subject: \
+when the student starts a new subject, pass its name as subject to add_concepts (list_subjects \
+shows the subjects there are), and pass subject to next_to_study, due_for_review, at_risk, \
+progress or recall when the student asks for one subject only. When the student says \
 what they \
 are stuck on (\"confused about rates\"), recall finds the matching topics and the weak \
 earlier topics under them. free_text answers are graded by you with grade_free_text and \
@@ -250,12 +254,37 @@ impl StudyServer {
     }
 
     #[tool(
+        description = "Find or create a subject (such as a whole course or language) by name: \
+        topics belong to exactly one subject, and add_concepts puts its topics in the subject \
+        it names. Adding a name that already exists (ignoring case and extra spaces) returns \
+        that subject with created=false."
+    )]
+    async fn add_subject(&self, Parameters(input): Parameters<AddSubjectInput>) -> CallToolResult {
+        self.call_result(self.tools.add_subject(&self.student, input).await)
+    }
+
+    #[tool(
+        description = "List the student's subjects with their live topic counts (topics and \
+        mastered topics). Read-only."
+    )]
+    async fn list_subjects(
+        &self,
+        Parameters(input): Parameters<ListSubjectsInput>,
+    ) -> CallToolResult {
+        self.call_result(self.tools.list_subjects(&self.student, input).await)
+    }
+
+    #[tool(
         description = "Add concepts to the student's concept graph, each with the concepts it requires \
         (prerequisites) and the materials it comes from. All or nothing; cycles are refused. \
         Existing concepts are kept as they are; re-adding a retired concept's id restores it. \
         A concept added by mistake can be retired with remove_concept and brought back with \
         restore_concept. Similarity candidates are advisory; ask the student \
-        to confirm before merging or linking."
+        to confirm before merging or linking. Every concept in the call belongs to one \
+        subject: pass subject to name it (found or created); omitted, a record with no \
+        subjects yet gets a default from the first linked material, a record with exactly \
+        one subject uses that, and a record with several refuses and names them. A \
+        prerequisite must be in the same subject as the concept that requires it."
     )]
     async fn add_concepts(
         &self,
@@ -265,7 +294,7 @@ impl StudyServer {
     }
 
     #[tool(
-        description = "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state."
+        description = "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state. Both concepts must be in the same subject."
     )]
     async fn merge_concepts(
         &self,
@@ -274,7 +303,9 @@ impl StudyServer {
         self.call_result(self.tools.merge_concepts(&self.student, input).await)
     }
 
-    #[tool(description = "Link two related concepts without merging or changing prerequisites.")]
+    #[tool(
+        description = "Link two related concepts without merging or changing prerequisites. The two concepts may be in different subjects."
+    )]
     async fn link_concepts(
         &self,
         Parameters(input): Parameters<ConceptPairInput>,
@@ -372,7 +403,8 @@ impl StudyServer {
     #[tool(
         description = "What to study next: concepts whose prerequisites are mastered, most urgent \
         first (slipped, due, then most depended on), each with Keystone's explanation. Also moves \
-        mastered concepts whose review interval has elapsed to due. On a record with no topics \
+        mastered concepts whose review interval has elapsed to due. Pass subject to restrict the \
+        queue to one subject. On a record with no topics \
         yet it also carries a getting_started block explaining how to begin."
     )]
     async fn next_to_study(
@@ -392,7 +424,8 @@ impl StudyServer {
 
     #[tool(
         description = "Mastered concepts at risk because a prerequisite slipped (with the chain to \
-        it), and load-bearing concepts that are slipped or due."
+        it), and load-bearing concepts that are slipped or due. Pass subject to restrict both \
+        lists to one subject."
     )]
     async fn at_risk(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
         self.call_result(self.tools.at_risk(&self.student, input).await)
@@ -400,7 +433,8 @@ impl StudyServer {
 
     #[tool(
         description = "Concepts due for review (mastered, review interval elapsed), most depended on \
-        first. Moves newly due concepts to due and lists them in newly_due. On a record with no \
+        first. Moves newly due concepts to due and lists them in newly_due. Pass subject to \
+        restrict the list to one subject. On a record with no \
         topics yet it also carries a getting_started block explaining how to begin."
     )]
     async fn due_for_review(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
@@ -412,7 +446,8 @@ impl StudyServer {
         text (by meaning and by keyword) and their prerequisites, walked through the concept graph, \
         ranked half on how weak and load-bearing each is (status, recent slips, dependents) and \
         half on how well it matches. Each result says why it is there: a direct hit, or a \
-        prerequisite of a hit at some depth. Read-only."
+        prerequisite of a hit at some depth. Read-only. Pass subject to search only that \
+        subject; omitted, every subject is searched."
     )]
     async fn recall(&self, Parameters(input): Parameters<RecallInput>) -> CallToolResult {
         self.call_result(self.tools.recall(&self.student, input).await)
@@ -420,7 +455,8 @@ impl StudyServer {
 
     #[tool(
         description = "A summary of the student's progress: concepts per rung, questions, answers \
-        (Keystone-graded and model-graded), and review counts. On a record with no topics yet \
+        (Keystone-graded and model-graded), and review counts. Pass subject to count only that \
+        subject. On a record with no topics yet \
         it also carries a getting_started block explaining how to begin."
     )]
     async fn progress(&self, Parameters(input): Parameters<ProgressInput>) -> CallToolResult {

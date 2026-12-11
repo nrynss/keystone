@@ -100,6 +100,70 @@ pub struct Added {
     pub dependents_changed: usize,
     /// The materials of the call, in the order given, as stored.
     pub materials: Vec<AddedMaterial>,
+    /// The subject the call's concepts belong to (#59): the named subject, or the one the
+    /// omitted-subject resolution picked. `None` when the call added no concepts.
+    pub subject: Option<AddedSubject>,
+}
+
+/// A subject as stored after a call found or created it (#59).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddedSubject {
+    pub id: String,
+    /// The stored name: trimmed with whitespace collapsed, in its first given case.
+    pub name: String,
+    /// Whether this call created it.
+    pub created: bool,
+}
+
+/// A subject with the counts `list_subjects` reports (#59): live concepts only, since a
+/// retired concept keeps its subject edge for history but counts nowhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectInfo {
+    pub id: String,
+    pub name: String,
+    pub created_at: Option<String>,
+    /// Live (non-retired) concepts in the subject.
+    pub concepts: i64,
+    /// Live concepts in the subject whose status is `mastered`.
+    pub mastered: i64,
+}
+
+/// The name a pre-subject store migrates to when no concept has a material (#59).
+pub const DEFAULT_SUBJECT_NAME: &str = "First subject";
+/// Longest subject name, in characters (the same limit as concept names and material titles).
+pub const MAX_SUBJECT_NAME: usize = 200;
+
+/// A subject name normalised for storage and matching: trimmed, with every run of
+/// whitespace collapsed to one space. Case is kept for display; matching lower-cases.
+pub fn normalize_subject_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The slug a subject name starts from: lower-case ASCII letters and digits kept, every
+/// other run (punctuation, spaces, non-ASCII) collapsed to one `-`, leading and trailing
+/// `-` trimmed, cut to 64 characters. An empty result is `"subject"`.
+pub fn subject_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_hyphen = true;
+    for c in name.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_hyphen = false;
+        } else if !last_hyphen {
+            out.push('-');
+            last_hyphen = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "subject".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// A material of an [`add_concepts`] call as stored after it.
@@ -164,11 +228,33 @@ pub fn change<T>(
 /// material, a self-requirement, a cycle) nothing is written and the typed error says why.
 /// Repeating a call is harmless: existing concepts, materials and edges are kept as they are, and
 /// [`Added`] tells them apart from what is new. `now` is UTC RFC 3339 with a `Z`.
+///
+/// Every concept belongs to exactly one subject (#59, see [`add_concepts_in_subject`]). With
+/// no subject named: a store with no subjects yet gets a default one, named from the first
+/// material the call's concepts link to (else [`DEFAULT_SUBJECT_NAME`]); a store with
+/// exactly one subject puts the concepts there; a store with several refuses with
+/// [`Error::SubjectRequired`], naming them, so concepts never land in the wrong subject.
 pub fn add_concepts(
     conn: &mut Connection,
     materials: &[NewMaterial],
     concepts: &[NewConcept],
     now: &str,
+) -> Result<Added> {
+    add_concepts_in_subject(conn, materials, concepts, now, None)
+}
+
+/// [`add_concepts`] in one subject (#59): `subject` is a subject **name**, found or created
+/// (see [`add_subject`]) in the same transaction, and every concept of the call belongs to
+/// it. `None` resolves the subject as [`add_concepts`] documents (the store's only subject,
+/// a default named from the first linked material when there are none yet, and a refusal
+/// naming the subjects when there are several). All concepts of one call share the subject;
+/// a batch spanning subjects is two calls.
+pub fn add_concepts_in_subject(
+    conn: &mut Connection,
+    materials: &[NewMaterial],
+    concepts: &[NewConcept],
+    now: &str,
+    subject: Option<&str>,
 ) -> Result<Added> {
     let (mut added, n) = change(conn, |conn| {
         let mut added = Added::default();
@@ -205,6 +291,9 @@ pub fn add_concepts(
                 created: flag(&r, "created")?,
             });
         }
+        // The one subject every concept of this call belongs to (#59), resolved before any
+        // concept is written so a refusal (several subjects, none named) writes nothing.
+        added.subject = resolve_subject_in_tx(conn, subject, materials, concepts, now)?;
         for c in concepts {
             let r = queries::CREATE_CONCEPT.run_applied(
                 conn,
@@ -223,6 +312,11 @@ pub fn add_concepts(
                 added.restored_concepts.push(c.id.clone());
             } else {
                 added.existing_concepts.push(c.id.clone());
+            }
+            // A concept keeps the subject it was added to: link the unlinked (new, or a
+            // pre-subject store's), refuse a different one (rolled back with the call).
+            if let Some(subj) = &added.subject {
+                ensure_concept_subject(conn, &c.id, subj)?;
             }
         }
         for c in concepts {
@@ -250,6 +344,328 @@ pub fn add_concepts(
     Ok(added)
 }
 
+/// Finds or creates the subject called `name` (normalised: trimmed, whitespace collapsed;
+/// matched case-insensitively) in its own graph-change transaction, and says which it did.
+/// `now` is UTC RFC 3339 with a `Z`. The id is derived from the name by [`subject_slug`],
+/// with `-2`, `-3`, … appended while another subject (of a different name) holds it.
+pub fn add_subject(conn: &mut Connection, name: &str, now: &str) -> Result<AddedSubject> {
+    let normalized = normalize_subject_name(name);
+    Ok(change(conn, |conn| {
+        find_or_create_subject_in_tx(conn, &normalized, now)
+    })?
+    .0)
+}
+
+/// Every subject in the store, with its live concept counts, ordered by name then id.
+/// Read-only (works on a read-only connection; a pre-subject store has none).
+pub fn list_subjects(conn: &mut Connection) -> Result<Vec<SubjectInfo>> {
+    let r = queries::LIST_SUBJECTS.run(conn, Default::default())?;
+    let mut out = Vec::with_capacity(r.rows.len());
+    for row in 0..r.rows.len() {
+        out.push(SubjectInfo {
+            id: string_col(&r, row, "id")?,
+            name: string_col(&r, row, "name")?,
+            created_at: ts_col(&r, row, "created_at")?,
+            concepts: int_col(&r, row, "concepts")?,
+            mastered: int_col(&r, row, "mastered")?,
+        });
+    }
+    Ok(out)
+}
+
+/// The subject `input` names: an exact subject id wins, else a case-insensitive match on
+/// the normalised name. [`Error::UnknownSubject`] when neither matches.
+pub fn resolve_subject(conn: &mut Connection, input: &str) -> Result<SubjectInfo> {
+    let subjects = list_subjects(conn)?;
+    if let Some(s) = subjects.iter().find(|s| s.id == input) {
+        return Ok(s.clone());
+    }
+    let want = normalize_subject_name(input).to_lowercase();
+    if let Some(s) = subjects
+        .iter()
+        .find(|s| normalize_subject_name(&s.name).to_lowercase() == want)
+    {
+        return Ok(s.clone());
+    }
+    Err(Error::UnknownSubject(input.to_string()))
+}
+
+/// The subject of one concept (#59): `None` when it has none yet (a pre-subject store opened
+/// read-only). [`Error::UnknownConcept`] for an unknown id. Counts are zero: this is the
+/// subject's identity, not its listing entry (see [`list_subjects`]).
+pub fn concept_subject(conn: &mut Connection, concept_id: &str) -> Result<Option<SubjectInfo>> {
+    let r = queries::CONCEPT_SUBJECT.run(conn, params([("id", s(concept_id))]))?;
+    let Some(_) = r.rows.first() else {
+        return Err(Error::UnknownConcept(concept_id.to_string()));
+    };
+    match tc_at(&r, 0, "subject_id")? {
+        None => Ok(None),
+        Some(id) => Ok(Some(SubjectInfo {
+            id,
+            name: tc_at(&r, 0, "subject_name")?.unwrap_or_default(),
+            created_at: ts_col(&r, 0, "subject_created_at")?,
+            concepts: 0,
+            mastered: 0,
+        })),
+    }
+}
+
+/// The subject a call's concepts belong to (#59), found or created in the caller's
+/// transaction. See [`add_concepts`] for the `None` resolution.
+fn resolve_subject_in_tx(
+    conn: &mut Connection,
+    subject: Option<&str>,
+    materials: &[NewMaterial],
+    concepts: &[NewConcept],
+    now: &str,
+) -> Result<Option<AddedSubject>> {
+    if concepts.is_empty() {
+        return Ok(None);
+    }
+    if let Some(name) = subject {
+        let normalized = normalize_subject_name(name);
+        return Ok(Some(find_or_create_subject_in_tx(conn, &normalized, now)?));
+    }
+    let subjects = list_subjects(conn)?;
+    match subjects.len() {
+        0 => {
+            // Named from the first material (in concept, then material order) the call's
+            // concepts link to and this call carries; else the fallback name.
+            let mut name = DEFAULT_SUBJECT_NAME.to_string();
+            'outer: for c in concepts {
+                for mid in &c.materials {
+                    if let Some(m) = materials.iter().find(|m| &m.id == mid) {
+                        name = m.title.clone();
+                        break 'outer;
+                    }
+                }
+            }
+            let normalized = truncate_name(&normalize_subject_name(&name));
+            let normalized = if normalized.is_empty() {
+                DEFAULT_SUBJECT_NAME.to_string()
+            } else {
+                normalized
+            };
+            Ok(Some(find_or_create_subject_in_tx(conn, &normalized, now)?))
+        }
+        1 => Ok(Some(AddedSubject {
+            id: subjects[0].id.clone(),
+            name: subjects[0].name.clone(),
+            created: false,
+        })),
+        _ => {
+            let names: Vec<&str> = subjects.iter().map(|s| s.name.as_str()).collect();
+            Err(Error::SubjectRequired(names.join(", ")))
+        }
+    }
+}
+
+/// `name` (already normalised) found by case-insensitive equality, else created with a
+/// slug id (suffixed `-2`, `-3`, … while a different name's subject holds the slug).
+fn find_or_create_subject_in_tx(
+    conn: &mut Connection,
+    name: &str,
+    now: &str,
+) -> Result<AddedSubject> {
+    if name.is_empty() || name.chars().count() > MAX_SUBJECT_NAME {
+        return Err(Error::BadValue {
+            field: "subject",
+            value: format!("`{name}` (1 to {MAX_SUBJECT_NAME} characters)"),
+        });
+    }
+    let subjects = list_subjects(conn)?;
+    let want = name.to_lowercase();
+    if let Some(s) = subjects
+        .iter()
+        .find(|s| normalize_subject_name(&s.name).to_lowercase() == want)
+    {
+        return Ok(AddedSubject {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            created: false,
+        });
+    }
+    let base = subject_slug(name);
+    let mut id = base.clone();
+    let mut n = 2u32;
+    while subjects.iter().any(|s| s.id == id) {
+        let suffix = format!("-{n}");
+        let keep = 64usize.saturating_sub(suffix.len());
+        id = format!(
+            "{}{suffix}",
+            base.chars()
+                .take(keep)
+                .collect::<String>()
+                .trim_end_matches('-')
+        );
+        n += 1;
+    }
+    let r = queries::CREATE_SUBJECT.run_applied(
+        conn,
+        params([("id", s(&id)), ("name", s(name)), ("now", s(now))]),
+    )?;
+    Ok(AddedSubject {
+        id,
+        name: string_col(&r, 0, "name")?,
+        created: flag(&r, "created")?,
+    })
+}
+
+/// Links an unlinked concept to `subject`; a concept already in another subject is refused
+/// with [`Error::CrossSubject`] (concepts never move subjects by being re-added).
+fn ensure_concept_subject(
+    conn: &mut Connection,
+    concept_id: &str,
+    subject: &AddedSubject,
+) -> Result<()> {
+    if let Some(existing) = concept_subject(conn, concept_id)? {
+        if existing.id == subject.id {
+            return Ok(());
+        }
+        return Err(Error::CrossSubject(format!(
+            "concept `{concept_id}` belongs to subject `{}`; a concept keeps the subject it \
+             was added to",
+            existing.name
+        )));
+    }
+    let r = queries::LINK_CONCEPT_SUBJECT.run(
+        conn,
+        params([
+            ("concept_id", s(concept_id)),
+            ("subject_id", s(&subject.id)),
+        ]),
+    );
+    if refused(r)?.is_none() {
+        return Err(Error::CrossSubject(format!(
+            "concept `{concept_id}` already has a subject"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses with [`Error::CrossSubject`] when both concepts have subjects and they differ
+/// (#59: prerequisites and merges stay inside one subject). A concept with no subject yet
+/// (a pre-subject store) matches anything, as before subjects existed.
+fn check_same_subject(conn: &mut Connection, from: &str, to: &str) -> Result<()> {
+    let (a, b) = (concept_subject(conn, from)?, concept_subject(conn, to)?);
+    if let (Some(a), Some(b)) = (a, b)
+        && a.id != b.id
+    {
+        return Err(Error::CrossSubject(format!(
+            "`{from}` is in subject `{}` but `{to}` is in `{}`; this needs one subject",
+            a.name, b.name
+        )));
+    }
+    Ok(())
+}
+
+/// The pre-subject migration (#59), run by `schema::apply` on every writable open: when the
+/// store has concepts but no Subject nodes, creates one default subject — named from the
+/// material of the earliest-created concept that has one, else [`DEFAULT_SUBJECT_NAME`] —
+/// and links every concept (live or retired) to it. Idempotent: a store with any subject
+/// is left alone, so the schema version does not change for this additive edge.
+pub(crate) fn migrate_subjects(conn: &mut Connection, now: &str) -> Result<()> {
+    if !list_subjects(conn)?.is_empty() {
+        return Ok(());
+    }
+    if queries::LIST_DEPENDENTS
+        .run(conn, Default::default())?
+        .rows
+        .is_empty()
+    {
+        return Ok(()); // no concepts yet: the first add_concepts resolves the subject
+    }
+    let r = queries::SUBJECT_FIRST_MATERIAL.run(conn, Default::default())?;
+    let title = r
+        .rows
+        .first()
+        .and_then(|row| match &row[0] {
+            Value::String(t) => Some(t.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let normalized = truncate_name(&normalize_subject_name(&title));
+    let name = if normalized.is_empty() {
+        DEFAULT_SUBJECT_NAME.to_string()
+    } else {
+        normalized
+    };
+    let id = subject_slug(&name);
+    queries::CREATE_SUBJECT.run_applied(
+        conn,
+        params([("id", s(&id)), ("name", s(&name)), ("now", s(now))]),
+    )?;
+    queries::LINK_ALL_CONCEPTS_TO_SUBJECT.run_applied(conn, params([("subject_id", s(&id))]))?;
+    Ok(())
+}
+
+fn truncate_name(name: &str) -> String {
+    name.chars()
+        .take(MAX_SUBJECT_NAME)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+fn string_col(r: &QueryResult, row: usize, name: &str) -> Result<String> {
+    match r.header.columns.iter().position(|c| c == name) {
+        Some(i) => match r.rows.get(row).map(|r| &r[i]) {
+            Some(Value::String(v)) => Ok(v.to_string()),
+            v => Err(Error::BadValue {
+                field: "subject",
+                value: format!("{name} = {v:?}"),
+            }),
+        },
+        None => Err(Error::BadValue {
+            field: "subject",
+            value: format!("missing column {name}"),
+        }),
+    }
+}
+
+fn tc_at(r: &QueryResult, row: usize, name: &str) -> Result<Option<String>> {
+    match r.header.columns.iter().position(|c| c == name) {
+        Some(i) => match r.rows.get(row).map(|r| &r[i]) {
+            Some(Value::String(v)) => Ok(Some(v.to_string())),
+            Some(Value::Null) | None => Ok(None),
+            v => Err(Error::BadValue {
+                field: "subject",
+                value: format!("{name} = {v:?}"),
+            }),
+        },
+        None => Err(Error::BadValue {
+            field: "subject",
+            value: format!("missing column {name}"),
+        }),
+    }
+}
+
+fn ts_col(r: &QueryResult, row: usize, name: &str) -> Result<Option<String>> {
+    match r.header.columns.iter().position(|c| c == name) {
+        Some(i) => match r.rows.get(row).map(|r| &r[i]) {
+            Some(v) => ts_value(v),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+fn int_col(r: &QueryResult, row: usize, name: &str) -> Result<i64> {
+    match r.header.columns.iter().position(|c| c == name) {
+        Some(i) => match r.rows.get(row).map(|r| &r[i]) {
+            Some(Value::Int(n)) => Ok(*n),
+            v => Err(Error::BadValue {
+                field: "subject",
+                value: format!("{name} = {v:?}"),
+            }),
+        },
+        None => Err(Error::BadValue {
+            field: "subject",
+            value: format!("missing column {name}"),
+        }),
+    }
+}
+
 /// Consolidate source into target while retaining questions, history, materials and edges.
 /// The target's identity and mastery fields remain authoritative.
 pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Result<usize> {
@@ -259,6 +675,9 @@ pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Resu
             return Err(Error::SelfRequires(source.into()));
         }
         check_not_retired(conn, [source, target])?;
+        // Subjects never merge across (#59): the target keeps its subject, so a cross-subject
+        // merge would move the source's concepts into the wrong subject.
+        check_same_subject(conn, source, target)?;
         // All stored REQUIRES edges, including ones touching a retired third concept: those are
         // dropped below rather than moved (a retired endpoint cannot gain a new edge). The
         // RELATED_TO moves (merge_related_out/in) do the same: the source's related edge to a
@@ -304,6 +723,13 @@ pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Resu
                 Err(e) => return Err(e),
             }
         }
+        // The source's subject edge is the one edge merge does not move (the target keeps
+        // its own subject): delete it explicitly, or the plain DELETE below would refuse
+        // the still-connected node — the same refusal that guards unknown edge kinds.
+        match queries::DELETE_CONCEPT_SUBJECT.run(conn, params([("concept_id", s(source))])) {
+            Ok(_) | Err(Error::NotApplied { .. }) => (),
+            Err(e) => return Err(e),
+        }
         queries::MERGE_DELETE.run_applied(conn, params([("source", s(source))]))?;
         Ok(())
     })?
@@ -312,6 +738,8 @@ pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Resu
 
 /// Link two distinct concepts without changing prerequisites or mastery.
 /// Callers must serialize this with other writers for the same store; MCP does so.
+/// A link across subjects is allowed (#59): `RELATED_TO` is an explicit association with
+/// no frontier or mastery effect, unlike a prerequisite.
 pub fn link_concepts(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
     check_concepts_exist(conn, [from, to])?;
     if from == to {
@@ -593,15 +1021,19 @@ fn ts_at(r: &QueryResult, name: &'static str) -> Result<Option<String>> {
 /// Runs the guarded `create_requires`: `true` if it created the edge, `false` if the edge was
 /// already there, and when it refuses, a typed error that says why.
 fn create_requires(conn: &mut Connection, from: &str, to: &str) -> Result<bool> {
-    let r = queries::CREATE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]));
-    if let Some(r) = refused(r)? {
-        return flag(&r, "created");
-    }
+    // Checked before the guarded write, not only when it refuses: a cross-subject edge
+    // closes no cycle, so the query alone would happily create it (#59).
     check_concepts_exist(conn, [from, to])?;
     if from == to {
         return Err(Error::SelfRequires(from.to_string()));
     }
     check_not_retired(conn, [from, to])?;
+    // Prerequisites stay inside one subject (#59).
+    check_same_subject(conn, from, to)?;
+    let r = queries::CREATE_REQUIRES.run(conn, params([("from", s(from)), ("to", s(to))]));
+    if let Some(r) = refused(r)? {
+        return flag(&r, "created");
+    }
     Err(Error::Cycle {
         from: from.to_string(),
         to: to.to_string(),

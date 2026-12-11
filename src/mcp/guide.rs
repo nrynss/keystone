@@ -75,7 +75,7 @@ again.";
 /// How mastery is earned: the gates (`mastery::MASTERED_SCORE` 8,
 /// `MIN_DISTINCT_QUESTIONS` 2, `MIN_DISTINCT_DAYS` 3, and the spread
 /// rule: correct answers spanning at least 14 days, or at least 30% of the time since the
-/// first answer in the subject), the score (`distinct_days + 2 * distinct_questions -
+/// first answer in the topic's subject), the score (`distinct_days + 2 * distinct_questions -
 /// 3 * slips`), what counts, the seen-to-practising threshold (`PRACTISING_SCORE` 3,
 /// applied on a correct answer once a topic is already started: the first correct answer
 /// moves a topic only to started, whatever its score), and the 48-hour wait after needing
@@ -88,7 +88,7 @@ graded by your assistant and saved in your record, but they never count toward m
 To master a topic you need all of these: a score of at least 8; correct answers that \
 count to at least 2 different questions; correct answers on at least 3 different days; \
 and those correct answers spread over time, with the first and last at least 14 days \
-apart or spanning at least 30% of the time since your first answer. Your score gives a \
+apart or spanning at least 30% of the time since your first answer in that subject. Your score gives a \
 point for each new day with a correct answer and 2 for each new question, and takes 3 \
 off each time a mastered topic needs practice again. Your first correct answer starts a \
 topic; a second correct answer moves it to practising. After a topic needs practice \
@@ -179,7 +179,8 @@ pub fn prompt_text(name: &str) -> Option<String> {
              explain how Keystone works in plain words, including: {DAILY_RHYTHM} Then help \
              me choose a starting point \u{2014} material I paste, a topic I name, or a \
              course I describe \u{2014} add its topics and questions with add_material, \
-             add_concepts and add_questions, and ask me the first question with \
+             add_concepts and add_questions (pass the subject's name as subject to \
+             add_concepts when it is a new subject), and ask me the first question with \
              get_question. Show my dashboard link as a clickable link whenever you mention \
              my progress."
         ),

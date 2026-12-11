@@ -172,7 +172,7 @@ test("the tool reference on /help lists every tool, and the landing page expands
     await expect(page.locator(`#tools td.num`, { hasText: name }).first()).toBeVisible();
   }
   await page.goto(`${base}/`);
-  await page.getByText(/Show all 18 tools/).click();
+  await page.getByText(/Show all 20 tools/).click();
   await expect(page.getByRole("cell", { name: "why", exact: true })).toBeVisible();
   // The query excerpts are verbatim from the named query files (queries/*.cypher):
   // distinctive lines from next_to_study and questions_evidence must be present as shown.
