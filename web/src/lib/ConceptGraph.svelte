@@ -4,6 +4,8 @@
   import type { ConceptSummary, Edge } from "./types";
   import {
     TOPIC_MAP_LINE_PX,
+    TOPIC_MAP_MARKER_REF_X,
+    TOPIC_MAP_MARKER_SIZE_PX,
     layoutTopicMap,
     statusLabel,
     type TopicMapLayoutNode,
@@ -45,8 +47,13 @@
     `${n.name}: ${risk.has(n.id) ? "worth rechecking, " : ""}${statusLabel(n.status)}, needed by ${n.dependents} other ${n.dependents === 1 ? "topic" : "topics"}`;
 
   // Direct neighbours (prerequisites + dependents) for the hover/focus highlight:
-  // while a topic is active, everything not incident to it dims.
-  let activeId = $state<string | null>(null);
+  // while a topic is active, everything not incident to it dims. Hover and focus
+  // are tracked separately (hover wins while present) so leaving with the mouse
+  // does not clear a keyboard focus highlight, and blurring does not clear a
+  // hover that is still over a node.
+  let hoverId = $state<string | null>(null);
+  let focusId = $state<string | null>(null);
+  const activeId = $derived(hoverId ?? focusId);
   const neighbours = $derived.by(() => {
     const out = new Map<string, Set<string>>(concepts.map((c) => [c.id, new Set<string>()]));
     for (const e of edges) {
@@ -105,7 +112,7 @@
         width={node.width}
         height={node.height}
         rx={node.height / 2}
-        stroke-width={strokeWidth}
+        style={`stroke-width:${strokeWidth}px`}
       />
       <text class="node-label" x={node.cx} y={firstBaseline(node)} text-anchor="middle"
         >{#each node.lines as line, i}<tspan x={node.cx} dy={i === 0 ? 0 : TOPIC_MAP_LINE_PX}>{line}</tspan>{/each}</text
@@ -119,7 +126,7 @@
         cx={node.cx}
         cy={node.cy}
         r={node.radius}
-        stroke-width={strokeWidth}
+        style={`stroke-width:${strokeWidth}px`}
       />
       <text class="node-label" x={node.cx + node.radius + 10} y={firstBaseline(node)}
         >{#each node.lines as line, i}<tspan x={node.cx + node.radius + 10} dy={i === 0 ? 0 : TOPIC_MAP_LINE_PX}>{line}</tspan>{/each}</text
@@ -152,11 +159,11 @@
         <defs>
           <marker
             id={markerId}
-            viewBox="0 0 10 10"
-            refX="8"
-            refY="5"
-            markerWidth="10"
-            markerHeight="10"
+            viewBox={`0 0 ${TOPIC_MAP_MARKER_SIZE_PX} ${TOPIC_MAP_MARKER_SIZE_PX}`}
+            refX={TOPIC_MAP_MARKER_REF_X}
+            refY={TOPIC_MAP_MARKER_SIZE_PX / 2}
+            markerWidth={TOPIC_MAP_MARKER_SIZE_PX}
+            markerHeight={TOPIC_MAP_MARKER_SIZE_PX}
             markerUnits="userSpaceOnUse"
             orient="auto-start-reverse"
           >
@@ -182,10 +189,16 @@
               aria-current={selected === node.id ? "true" : undefined}
               data-testid={`graph-node-${node.id}`}
               data-risk={risk.has(node.id)}
-              onmouseenter={() => (activeId = node.id)}
-              onmouseleave={() => (activeId = null)}
-              onfocus={() => (activeId = node.id)}
-              onblur={() => (activeId = null)}
+              onmouseenter={() => (hoverId = node.id)}
+              onmouseleave={() => {
+                if (hoverId === node.id) hoverId = null;
+              }}
+              onfocus={() => (focusId = node.id)}
+              onblur={(event) => {
+                // Focus moving within this node's own subtree is not a blur away.
+                const next = event.relatedTarget;
+                if (!(next instanceof Node && event.currentTarget.contains(next))) focusId = null;
+              }}
               onkeydown={(event) => {
                 // Anchors natively activate on Enter but not Space; give Space the
                 // same navigation (a programmatic click() on an SVG anchor does

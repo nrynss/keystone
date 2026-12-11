@@ -704,6 +704,15 @@ test("hover and keyboard focus highlight direct neighbours; clicking a node open
   await expect(page.getByTestId("concept-fractions")).toContainText("Needs practice again");
   const isDim = (locator: ReturnType<typeof page.getByTestId>) =>
     locator.evaluate((el) => el.classList.contains("dim"));
+  // Dependents thicken the outline for real now (inline stroke-width, #72 review):
+  // Fractions (needed by other topics) computes thicker than Rates (needed by none).
+  const computedStrokeWidth = (id: string) =>
+    page
+      .getByTestId(`graph-node-${id}`)
+      .locator(".node-shape")
+      .first()
+      .evaluate((el) => parseFloat(getComputedStyle(el).strokeWidth));
+  expect(await computedStrokeWidth("fractions")).toBeGreaterThan(await computedStrokeWidth("rates"));
   await page.getByTestId("graph-node-fractions").hover();
   await expect.poll(() => isDim(page.getByTestId("graph-node-ratios"))).toBe(false);
   await expect.poll(() => isDim(page.getByTestId("graph-node-decimals"))).toBe(false);
@@ -713,6 +722,17 @@ test("hover and keyboard focus highlight direct neighbours; clicking a node open
       page.locator('path.edge[data-source="ratios"][data-target="rates"]').evaluate((el) => el.classList.contains("dim"))
     )
     .toBe(true);
+
+  // Hover and focus are independent (#72 review): focusing Rates and then moving
+  // the mouse away clears the hover highlight but Rates' focus highlight stays
+  // (Fractions dims as a non-neighbour, Ratios stays lit), until blur clears it.
+  await page.getByTestId("graph-node-rates").focus();
+  await expect(page.getByTestId("graph-node-rates")).toBeFocused();
+  await page.mouse.move(5, 5);
+  await expect.poll(() => isDim(page.getByTestId("graph-node-fractions"))).toBe(true);
+  await expect.poll(() => isDim(page.getByTestId("graph-node-ratios"))).toBe(false);
+  await page.getByTestId("graph-node-rates").blur();
+  await expect.poll(() => isDim(page.getByTestId("graph-node-fractions"))).toBe(false);
 
   // Keyboard on ann: focus follows the layers (Fractions, then Ratios), focus
   // highlights neighbours the same way, and Space activates the node like Enter.

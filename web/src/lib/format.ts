@@ -816,9 +816,10 @@ export interface TopicMapLayoutEdge {
   source: string;
   /** Dependent id (arrow head). */
   target: string;
+  /** Path start: pill right edge centre, or just below the dot in dot style. */
   x1: number;
   y1: number;
-  /** Path end: the target's left edge minus the arrowhead length, along x. */
+  /** Path end: the target's left edge minus the arrow trim, along x. */
   x2: number;
   y2: number;
   path: string;
@@ -855,8 +856,19 @@ export const TOPIC_MAP_FONT_PX = 12.5;
 export const TOPIC_MAP_LINE_PX = 14;
 /** Longest pill, padding included. */
 export const TOPIC_MAP_PILL_MAX_WIDTH = 168;
-/** Arrowhead length (px) trimmed from a path end so the tip lands on the node edge. */
-export const TOPIC_MAP_ARROW_PX = 10;
+/** Arrowhead marker box (px, userSpaceOnUse in ConceptGraph; keep the two in sync). */
+export const TOPIC_MAP_MARKER_SIZE_PX = 10;
+/** Marker refX: the marker-box point aligned to the path endpoint (keep in sync). */
+export const TOPIC_MAP_MARKER_REF_X = 8;
+/** Desired gap (px) between the arrow tip and the target node's edge. */
+export const TOPIC_MAP_ARROW_TIP_GAP_PX = 1;
+/**
+ * Path-end trim (px): the tip sits (marker size − refX) beyond the endpoint along
+ * the tangent, so trimming by that plus the desired gap puts the tip 1px short
+ * of the edge — visually touching, never overlapping the node. 10 − 8 + 1 = 3.
+ */
+export const TOPIC_MAP_ARROW_TRIM_PX =
+  TOPIC_MAP_MARKER_SIZE_PX - TOPIC_MAP_MARKER_REF_X + TOPIC_MAP_ARROW_TIP_GAP_PX;
 
 const TOPIC_MAP_MARGIN = 8;
 const TOPIC_MAP_COLUMN_GAP = 36;
@@ -871,13 +883,27 @@ const TOPIC_MAP_DOT_GAP = 10;
  * Estimated width of a piece of map text at `fontPx`, from a per-character width
  * table (fractions of the font size): narrow marks (`i l j . , : ; ' ! | ( )`)
  * and the space are ~0.3, wide letters (`m w M W @ %`) ~0.92, other capitals
- * ~0.7, digits ~0.58 and other lowercase ~0.55. Deliberately a little generous
- * for system-ui so real glyphs fit inside the estimated boxes in both styles.
+ * ~0.7, digits ~0.58 and other lowercase ~0.55. Full-width scripts (CJK,
+ * Hangul, kana, fullwidth forms) and emoji/pictographs are 1.0 — a full-width
+ * glyph is one em wide. Deliberately a little generous for system-ui so real
+ * glyphs fit inside the estimated boxes in both styles.
  */
 export function estimateTextWidth(text: string, fontPx = TOPIC_MAP_FONT_PX): number {
   let units = 0;
   for (const ch of text) {
-    if (ch === " " || ch === "\t") units += 0.3;
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      (cp >= 0x1100 && cp <= 0x11ff) || // Hangul Jamo
+      (cp >= 0x2600 && cp <= 0x27bf) || // misc symbols / dingbats (emoji-ish)
+      (cp >= 0x3040 && cp <= 0x30ff) || // Hiragana + Katakana
+      (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Extension A
+      (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified Ideographs
+      (cp >= 0xac00 && cp <= 0xd7af) || // Hangul Syllables
+      (cp >= 0xff00 && cp <= 0xff60) || // Fullwidth Forms
+      (cp >= 0x1f300 && cp <= 0x1faff) // emoji / pictographs
+    )
+      units += 1.0;
+    else if (ch === " " || ch === "\t") units += 0.3;
     else if ("ilj.,:;'!|()[]{}/".includes(ch)) units += 0.34;
     else if ("mwMW@%".includes(ch)) units += 0.92;
     else if (ch === "-") units += 0.38;
@@ -1074,14 +1100,33 @@ function layoutGroup(
   const layoutEdges: TopicMapLayoutEdge[] = wire.map(({ dependent, prerequisite }) => {
     const source = byId.get(prerequisite)!;
     const target = byId.get(dependent)!;
-    // In dot style the label sits right of the dot, so the curve leaves from the
-    // label's right edge — starting at the dot would strike through the label.
-    const x1 = source.x + source.width;
     const x2raw = nodeStyle === "dot" ? target.cx - target.radius : target.x;
-    const x2 = Math.max(x1 + 4, x2raw - TOPIC_MAP_ARROW_PX);
+    let x1: number, y1: number, path: string;
+    if (nodeStyle === "dot") {
+      // Dot style: the curve leaves from the bottom of the dot and drops steeply
+      // (first control point straight below) so it passes under the label that
+      // sits right of the dot instead of striking through it. Known alt-style
+      // limitation: when the target row is well above the source, such a curve
+      // can still cross the right end of a two-line label.
+      x1 = source.cx;
+      y1 = source.cy + source.radius + 2;
+      const x2 = Math.max(x1 + 4, x2raw - TOPIC_MAP_ARROW_TRIM_PX);
+      const c1x = x1, c1y = source.cy + 44;
+      const c2x = Math.max(x1 + 4, x2 - 44), c2y = target.cy;
+      path =
+        `M ${round2(x1)} ${round2(y1)} C ${round2(c1x)} ${round2(c1y)}, ` +
+        `${round2(c2x)} ${round2(c2y)}, ${round2(x2)} ${round2(target.cy)}`;
+      return { source: prerequisite, target: dependent, x1: round2(x1), y1: round2(y1), x2: round2(x2), y2: target.cy, path };
+    }
+    // Pill style: leave from the pill's right edge; the horizontal control
+    // offsets make the end tangent horizontal, so the trim (see
+    // TOPIC_MAP_ARROW_TRIM_PX) puts the arrow tip 1px short of the target edge.
+    x1 = source.x + source.width;
+    y1 = source.cy;
+    const x2 = Math.max(x1 + 4, x2raw - TOPIC_MAP_ARROW_TRIM_PX);
     const dx = Math.max(0, x2 - x1);
-    const path =
-      `M ${round2(x1)} ${round2(source.cy)} C ${round2(x1 + dx / 2)} ${round2(source.cy)}, ` +
+    path =
+      `M ${round2(x1)} ${round2(y1)} C ${round2(x1 + dx / 2)} ${round2(y1)}, ` +
       `${round2(x2 - dx / 2)} ${round2(target.cy)}, ${round2(x2)} ${round2(target.cy)}`;
     return { source: prerequisite, target: dependent, x1: round2(x1), y1: source.cy, x2: round2(x2), y2: target.cy, path };
   });

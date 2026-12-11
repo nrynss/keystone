@@ -822,7 +822,9 @@ describe("topic map layout (#72)", () => {
     expect(edge.source).toBe("a");
     expect(edge.target).toBe("b");
     expect(edge.x1).toBe(source.x + source.width);
-    expect(edge.x2).toBe(target.x - 10);
+    // Trim = (marker 10 − refX 8) + 1px tip gap = 3: the tip lands 1px short
+    // of the target edge (see TOPIC_MAP_ARROW_TRIM_PX in format.ts).
+    expect(edge.x2).toBe(target.x - 3);
     expect(edge.path.startsWith(`M ${edge.x1} ${edge.y1} C`)).toBe(true);
   });
 
@@ -842,6 +844,19 @@ describe("topic map layout (#72)", () => {
   it("the width estimator treats wide letters as wider than narrow ones", () => {
     expect(estimateTextWidth("WWWW")).toBeGreaterThan(estimateTextWidth("iiii"));
     expect(estimateTextWidth("WWWW")).toBeGreaterThan(estimateTextWidth("WWWW", 6));
+  });
+
+  it("full-width scripts and emoji estimate at a full em per glyph", () => {
+    const cjk = "日本語の話題名です";
+    expect([...cjk]).toHaveLength(9);
+    expect(estimateTextWidth(cjk)).toBe(9 * 12.5);
+    expect(estimateTextWidth("😀")).toBe(12.5);
+    // A long CJK name wraps by the estimator and still fits a pill.
+    const layout = layoutTopicMap([node("a", `${cjk}${cjk}`), node("b", "B")], [wire("b", "a")]);
+    const source = layout.nodes.find((n) => n.id === "a")!;
+    expect(source.width).toBeLessThanOrEqual(168);
+    expect(source.lines.join("")).toBe(`${cjk}${cjk}`);
+    for (const line of source.lines) expect(estimateTextWidth(line)).toBeLessThanOrEqual(source.width - 24 + 1);
   });
 
   it("pill text fits the pill, the full name survives, and a 27-topic subject fits the 36rem box", () => {
@@ -886,8 +901,11 @@ describe("topic map layout (#72)", () => {
     expect(source.width).toBeGreaterThanOrEqual(source.labelWidth + 16);
     expect(target.x).toBeGreaterThan(source.x + source.width);
     expect(source.height).toBeLessThanOrEqual(38);
-    // The curve leaves after the label, not through it.
-    expect(layout.edges[0].x1).toBe(source.x + source.width);
+    // The curve leaves from the bottom of the dot and drops steeply under the
+    // label, not through it.
+    expect(layout.edges[0].x1).toBe(source.cx);
+    expect(layout.edges[0].y1).toBe(source.cy + source.radius + 2);
+    expect(layout.edges[0].path.startsWith(`M ${source.cx} ${source.cy + source.radius + 2} C ${source.cx} ${source.cy + 44},`)).toBe(true);
   });
 
   it("subjects lay out as separate groups with no cross-subject edges", () => {
