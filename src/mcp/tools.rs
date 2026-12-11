@@ -863,9 +863,14 @@ impl Tools {
                 let eligible = self.with_store(student, move |conn| {
                     let _permit = check_permit;
                     crate::embed::check_contract(conn, &*check_embedder)?;
-                    let state = queries::VECTOR_EMBEDDING_STATE.run(conn, Default::default())?;
+                    // The same filtered snapshot duplicate_matches ranks from, so a guide whose
+                    // only embedded concepts are retired is not eligible (and no vector is
+                    // wasted embedding the new concepts). Its last column is the embedding
+                    // itself (a vector here, null when none), where vector_embedding_state
+                    // had a boolean.
+                    let state = queries::DUPLICATE_VECTOR_STATE.run(conn, Default::default())?;
                     Ok(state.rows.iter().any(|row| match (&row[0], &row[1], &row[2], &row[3], &row[4]) {
-                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Bool(true)) =>
+                        (relate::Value::String(id), relate::Value::String(name), relate::Value::String(desc), relate::Value::String(text), relate::Value::Vector { .. }) =>
                             !ids.contains(id.as_ref()) && text.as_ref() == crate::embed::concept_text(name, desc),
                         _ => false,
                     }))
@@ -962,7 +967,8 @@ impl Tools {
         Ok(self.with_links(
             json!({
                 "concept_id": impact.concept_id,
-                "retired": true,
+                // A dry run reports the current state; a real run reports the new one.
+                "retired": !dry_run || impact.already_retired,
                 "already_retired": impact.already_retired,
                 "retired_at": impact.retired_at,
                 "dry_run": dry_run,

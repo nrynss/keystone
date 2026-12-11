@@ -22,7 +22,8 @@
 //! - `distinct_days >= MIN_DISTINCT_DAYS` (3)
 //! - `spread_met`: correct answers for this concept (at or before the evaluation timestamp) span
 //!   `> 0` seconds and either at least `SPREAD_CAP_DAYS` (14 days = 1,209,600 s) or at least 30%
-//!   of the student's elapsed time on the subject (`eval_ts - min(Answer.answered_at)`), checked
+//!   of the student's elapsed time on the subject (`eval_ts` minus the earliest answer on a
+//!   live (non-retired) concept, `mastery_subject_start`), checked
 //!   with exact `i128` rational math
 //! - `!in_cooldown`: `eval_ts >= cooldown_until` (where effective `cooldown_until` is the max over
 //!   stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`)

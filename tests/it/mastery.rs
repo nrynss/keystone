@@ -3700,3 +3700,41 @@ fn concurrent_apply_due_reviews_retries_conflicts() {
         .is_empty()
     );
 }
+
+#[test]
+fn subject_start_anchors_on_live_concepts_only() {
+    let mut st = store();
+    add_questions(&mut st.conn, "other", &["q-other"]);
+    add_questions(&mut st.conn, "k", &["q-k"]);
+    // The store's earliest answer is on `other`; k's own first answer is two days later.
+    submit_ok(
+        &mut st.conn,
+        "q-other",
+        "a-other",
+        "2026-12-01T08:00:00Z",
+        "m-other",
+    );
+    submit_ok(&mut st.conn, "q-k", "a-k", "2026-12-03T10:00:00Z", "m-k");
+    let at = "2026-12-11T10:00:00Z";
+    let span = |st: &mut Store| {
+        mastery::evaluate_concept(&mut st.conn, "k", at)
+            .unwrap()
+            .subject_span_secs
+    };
+    // Dec 1 08:00 -> Dec 11 10:00.
+    assert_eq!(span(&mut st), 10 * 86_400 + 7_200);
+
+    // Retiring `other` re-anchors the subject start at k's own earliest (live) answer.
+    graph::retire_concept(&mut st.conn, "other", at).unwrap();
+    assert_eq!(span(&mut st), 8 * 86_400, "Dec 3 10:00 -> Dec 11 10:00");
+
+    // With no live answers at all the subject start is None, as when the store has no
+    // answers: the span is 0 (evaluate_concept is read-only and still works retired).
+    graph::retire_concept(&mut st.conn, "k", at).unwrap();
+    assert_eq!(span(&mut st), 0);
+
+    // Restoring brings the original anchor back.
+    graph::restore_concept(&mut st.conn, "other").unwrap();
+    graph::restore_concept(&mut st.conn, "k").unwrap();
+    assert_eq!(span(&mut st), 10 * 86_400 + 7_200);
+}

@@ -3093,6 +3093,10 @@ async fn retiring_a_topic_unblocks_dependents_and_restore_brings_it_back() {
     )
     .await;
     assert_eq!(dry["dry_run"], true);
+    assert_eq!(
+        dry["retired"], false,
+        "a dry run on a live topic reports its current state"
+    );
     assert_eq!(dry["retired_at"], Json::Null);
     assert_eq!(dry["dependents"], json!(["ratios", "percentages"]));
     assert_eq!(dry["dependents_count"], 2);
@@ -3104,6 +3108,7 @@ async fn retiring_a_topic_unblocks_dependents_and_restore_brings_it_back() {
 
     // Real run: same impact, and fractions stops holding ratios back.
     let done = ok(&fx, "remove_concept", json!({"concept_id": "fractions"})).await;
+    assert_eq!(done["retired"], true);
     assert_eq!(done["dry_run"], false);
     assert_eq!(done["already_retired"], false);
     assert_eq!(done["retired_at"], DAY1);
@@ -3186,6 +3191,18 @@ async fn retiring_a_topic_unblocks_dependents_and_restore_brings_it_back() {
     let again = ok(&fx, "remove_concept", json!({"concept_id": "fractions"})).await;
     assert_eq!(again["already_retired"], true);
     assert_eq!(again["retired_at"], DAY1);
+    let dry_retired = ok(
+        &fx,
+        "remove_concept",
+        json!({"concept_id": "fractions", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(
+        dry_retired["retired"], true,
+        "a dry run on a retired topic says so"
+    );
+    assert_eq!(dry_retired["already_retired"], true);
+    assert_eq!(dry_retired["retired_at"], DAY1);
     for (name, args) in [
         ("remove_concept", json!({"concept_id": "nope"})),
         ("restore_concept", json!({"concept_id": "nope"})),

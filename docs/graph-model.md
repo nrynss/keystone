@@ -291,7 +291,7 @@ key is fixed when it is created; no query changes a key.
   - `score >= 8` (`MASTERED_SCORE`).
   - `distinct_questions >= 2` (`MIN_DISTINCT_QUESTIONS`).
   - `distinct_days >= 3` (`MIN_DISTINCT_DAYS`).
-  - `spread_met`: correct Keystone-graded answers (with `answered_at <= eval_ts`) span `concept_span_secs > 0` seconds and either `concept_span_secs >= 14 * 86_400` (`SPREAD_CAP_DAYS`) or `concept_span_secs * 10 >= subject_span_secs * 3` in exact `i128` rational arithmetic, where `subject_span_secs` is measured from `mastery_subject_start` (`min(Answer.answered_at)` across the store) to `eval_ts` (`at` for `evaluate_concept`, or `max(trigger.answered_at, max(evidence.answered_at))` when evaluating after an answer so backdated answers evaluate consistently against all stored evidence).
+  - `spread_met`: correct Keystone-graded answers (with `answered_at <= eval_ts`) span `concept_span_secs > 0` seconds and either `concept_span_secs >= 14 * 86_400` (`SPREAD_CAP_DAYS`) or `concept_span_secs * 10 >= subject_span_secs * 3` in exact `i128` rational arithmetic, where `subject_span_secs` is measured from `mastery_subject_start` (the earliest `Answer.answered_at` among answers to questions testing a live, non-retired concept) to `eval_ts` (`at` for `evaluate_concept`, or `max(trigger.answered_at, max(evidence.answered_at))` when evaluating after an answer so backdated answers evaluate consistently against all stored evidence).
   - `!in_cooldown`: `eval_ts >= cooldown_until`, where effective `cooldown_until` is `max(max(non-null MasteryChange.cooldown_until), Concept.slipped_at + 48 hours)` (the exact max over all stored `MasteryChange.cooldown_until` values and `Concept.slipped_at + 48h`).
 - **Transitions and timestamps.**
   - `not_started`: correct -> `seen`; wrong -> stays `not_started`.
@@ -412,8 +412,9 @@ so it never needs a recompute (and may rename a retired concept, e.g. while prep
 "holds up 6 concepts" of a load-bearing warning, and the node size on the dashboard. It counts the
 effective graph only (see Retiring concepts): a retired concept is not counted as a dependent, and
 reachability does not pass through one, so retiring a middle concept lowers its prerequisites'
-counts. A retired concept's own stored count is left as it was when it was retired; no read shows
-it.
+counts. A retired concept's own stored count is left exactly as it was when it was retired
+(frozen), and visible only to by-id inspection (`why`, `read_concept`, the dashboard
+concept-detail route), never to list or study reads.
 
 **How it is computed.** `recompute_dependents` reads every concept's id and stored count
 (`list_dependents`) and every edge (`list_requires`), counts in Rust, and writes back only the
@@ -509,6 +510,9 @@ Decisions, in one place:
   evidence for a topic the student removed; restore the concept first if the answer should count,
   then answer again. Answers recorded before retiring stay in the log and in the concept's
   history (`concept_history`, `why`'s evidence count), but leave the progress/list counts.
+  Grading is the one deliberate exception: `grade_free_text` still grades a free-text answer
+  recorded before retiring, completing that retained record; model-graded answers never count
+  toward mastery or evidence, so it cannot move any rung or visible count.
 - **No per-concept hard delete (purge), by decision.** Soft retire plus restore covers every
   student-facing undo, and a purge would have to cascade through questions, answers and the
   `MasteryChange` rows that cite them as evidence, breaking the audit trail `why` and

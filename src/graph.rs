@@ -259,8 +259,10 @@ pub fn merge_concepts(conn: &mut Connection, source: &str, target: &str) -> Resu
             return Err(Error::SelfRequires(source.into()));
         }
         check_not_retired(conn, [source, target])?;
-        // All stored edges, including ones touching a retired third concept: those are dropped
-        // below rather than moved (a retired endpoint cannot gain a new edge).
+        // All stored REQUIRES edges, including ones touching a retired third concept: those are
+        // dropped below rather than moved (a retired endpoint cannot gain a new edge). The
+        // RELATED_TO moves (merge_related_out/in) do the same: the source's related edge to a
+        // retired concept is deleted without recreating it on the target.
         let retired = retired_ids(conn)?;
         let edges = queries::LIST_REQUIRES_ALL.run(conn, Default::default())?;
         let mut moved = Vec::new();
@@ -655,7 +657,8 @@ pub fn recompute_dependents(conn: &mut Connection) -> Result<usize> {
     let retired_at = stored.header.columns.iter().position(|c| c == "retired_at");
     // Concept id -> the concepts that directly require it, over the effective graph only:
     // retired concepts are not nodes here and their edges do not count, so a retired
-    // concept's stored count is left as it stands (no read shows it) and counts of live
+    // concept's stored count is left as it stands, frozen, and shown only by by-id inspection
+    // (why/read_concept/dashboard concept detail), never by list or study reads; counts of live
     // concepts drop whatever reached them only through a retired concept.
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut current = BTreeMap::new();

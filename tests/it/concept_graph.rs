@@ -1361,3 +1361,68 @@ fn concurrent_retires_conflict_on_the_graph_clock_and_retry() {
     assert_eq!(dependents(&mut st.conn)["z"], 0);
     audit(&mut st.conn);
 }
+
+#[test]
+fn merge_drops_related_links_to_retired_concepts() {
+    let mut st = store();
+    graph::add_concepts(
+        &mut st.conn,
+        &[],
+        &[
+            concept("src", &[], &[]),
+            concept("tgt", &[], &[]),
+            concept("aret", &[], &[]),
+            concept("trot", &[], &[]),
+            concept("live1", &[], &[]),
+            concept("wu", &[], &[]),
+        ],
+        NOW,
+    )
+    .unwrap();
+    // Stored RELATED_TO points at the smaller id: src->trot and src->wu leave src;
+    // aret->src and live1->src arrive at it. Retire one third party in each direction.
+    assert!(graph::link_concepts(&mut st.conn, "src", "trot").unwrap());
+    assert!(graph::link_concepts(&mut st.conn, "src", "wu").unwrap());
+    assert!(graph::link_concepts(&mut st.conn, "aret", "src").unwrap());
+    assert!(graph::link_concepts(&mut st.conn, "live1", "src").unwrap());
+    graph::retire_concept(&mut st.conn, "aret", NOW).unwrap();
+    graph::retire_concept(&mut st.conn, "trot", NOW).unwrap();
+
+    graph::merge_concepts(&mut st.conn, "src", "tgt").unwrap();
+
+    let mut pair = |a: &str, b: &str| {
+        count(
+            &mut st.conn,
+            &format!(
+                "MATCH (x:Concept {{id: '{a}'}})-[:RELATED_TO]-(y:Concept {{id: '{b}'}}) \
+                 RETURN count(*)"
+            ),
+        )
+    };
+    assert_eq!(
+        pair("tgt", "trot"),
+        0,
+        "no new RELATED_TO to a retired concept (out)"
+    );
+    assert_eq!(
+        pair("tgt", "aret"),
+        0,
+        "no new RELATED_TO to a retired concept (in)"
+    );
+    assert_eq!(
+        pair("tgt", "wu"),
+        1,
+        "the live related link still moves (out)"
+    );
+    assert_eq!(
+        pair("tgt", "live1"),
+        1,
+        "the live related link still moves (in)"
+    );
+    assert_eq!(
+        count(&mut st.conn, "MATCH ()-[:RELATED_TO]->() RETURN count(*)"),
+        2,
+        "the source's related edges to retired concepts were deleted, not moved"
+    );
+    audit(&mut st.conn);
+}
