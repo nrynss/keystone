@@ -241,12 +241,14 @@
   .edge { fill: none; stroke: var(--accent); stroke-width: 1.5; }
   .arrow-head { fill: var(--accent); }
   .node-shape { stroke: var(--dim); stroke-width: 1.5; }
-  .not_started { fill: var(--sunken); background: var(--sunken); }
-  .seen { fill: var(--accent-soft); background: var(--accent-soft); }
-  .practising { fill: var(--warn-soft); background: var(--warn-soft); }
-  .mastered { fill: var(--ok-soft); background: var(--ok-soft); }
-  .slipped { fill: var(--stop-soft); background: var(--stop-soft); }
-  .due { fill: var(--raised); background: var(--raised); stroke-dasharray: 4 2; }
+  /* Status: fill and border together, a progression from empty to solid green (app.css
+     --st-* tokens). Colour is the only status cue on a node, so each step differs in both. */
+  .not_started { fill: var(--st-new-fill); stroke: var(--st-new-line); background: var(--st-new-fill); border-color: var(--st-new-line); }
+  .seen { fill: var(--st-seen-fill); stroke: var(--st-seen-line); background: var(--st-seen-fill); border-color: var(--st-seen-line); }
+  .practising { fill: var(--st-prac-fill); stroke: var(--st-prac-line); background: var(--st-prac-fill); border-color: var(--st-prac-line); }
+  .mastered { fill: var(--st-mast-fill); stroke: var(--st-mast-line); background: var(--st-mast-fill); border-color: var(--st-mast-line); }
+  .slipped { fill: var(--st-slip-fill); stroke: var(--st-slip-line); background: var(--st-slip-fill); border-color: var(--st-slip-line); }
+  .due { fill: var(--st-due-fill); stroke: var(--st-due-line); background: var(--st-due-fill); border-color: var(--st-due-line); stroke-dasharray: 4 2; border-style: dashed; }
   .risk-ring { fill: none; stroke: var(--stop); stroke-width: 2.5; }
   .legend i.risk { stroke: var(--stop); border-color: var(--stop); background: var(--stop-soft); }
   text { fill: var(--text); font-size: 12.5px; }
