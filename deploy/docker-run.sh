@@ -66,6 +66,30 @@ if [[ "${IMAGE}" == */* ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1;
   docker pull --quiet "${IMAGE}" >/dev/null
 fi
 
+usage="$(timeout 10s docker run --rm --network none --read-only --entrypoint /usr/local/bin/keystone "${IMAGE}" serve --help 2>&1 || true)"
+image_supports_backup=0
+if [[ "${usage}" == *--backup-dir* && "${usage}" == *--backup-every* && "${usage}" == *--backup-keep* ]]; then
+  image_supports_backup=1
+fi
+
+has_pending_deletion_marker() {
+  local deletions_dir="${DATA_DIR}/.deletions" marker student
+  [[ -d "${deletions_dir}" && ! -L "${deletions_dir}" ]] || return 1
+  for marker in "${deletions_dir}"/*; do
+    [[ -e "${marker}" || -L "${marker}" ]] || continue
+    student="${marker##*/}"
+    if [[ "${student}" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ && -f "${marker}" && ! -L "${marker}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if (( ! image_supports_backup )) && has_pending_deletion_marker; then
+  echo "error: image lacks account-deletion support and ${DATA_DIR}/.deletions contains a pending deletion; deploy a deletion-aware image and let recovery finish before rollback" >&2
+  exit 1
+fi
+
 backup_enabled=0
 if [[ -e "${BACKUP_CONFIG}" || -L "${BACKUP_CONFIG}" ]]; then
   [[ -f "${BACKUP_CONFIG}" && ! -L "${BACKUP_CONFIG}" ]] || { echo "error: backup config must be a regular file" >&2; exit 1; }
@@ -77,27 +101,13 @@ if [[ -e "${BACKUP_CONFIG}" || -L "${BACKUP_CONFIG}" ]]; then
     echo "error: BACKUP_DIR is fixed at /srv/keystone/backups in the upload service" >&2; exit 1
   fi
   if grep -qx 'BACKUP_ENABLED=1' "${BACKUP_CONFIG}"; then
-    # Old rollback images do not understand --backup-dir. Query their usage in an isolated
-    # ephemeral container before passing new flags. Its output is never printed or evaluated.
-    usage="$(timeout 10s docker run --rm --network none --read-only --entrypoint /usr/local/bin/keystone "${IMAGE}" serve --help 2>&1 || true)"
-    if [[ "${usage}" == *--backup-dir* && "${usage}" == *--backup-every* && "${usage}" == *--backup-keep* ]]; then
+    if (( image_supports_backup )); then
       backup_enabled=1
       [[ ! -L "${BACKUP_DIR}" ]] || { echo "error: backup directory may not be a symlink" >&2; exit 1; }
       mkdir -p "${BACKUP_DIR}"
       chown 65532:65532 "${BACKUP_DIR}"
       chmod 0700 "${BACKUP_DIR}"
     else
-      deletions_dir="${DATA_DIR}/.deletions"
-      if [[ -d "${deletions_dir}" && ! -L "${deletions_dir}" ]]; then
-        for marker in "${deletions_dir}"/*; do
-          [[ -e "${marker}" || -L "${marker}" ]] || continue
-          student="${marker##*/}"
-          if [[ "${student}" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ && -f "${marker}" && ! -L "${marker}" ]]; then
-            echo "error: image lacks account-deletion support and ${deletions_dir} contains a pending deletion; deploy a deletion-aware image and let recovery finish before rollback" >&2
-            exit 1
-          fi
-        done
-      fi
       echo "note: image lacks backup flags; starting it without snapshots" >&2
     fi
   fi
@@ -173,7 +183,17 @@ done
 if docker container inspect "${NAME}" >/dev/null 2>&1; then
   echo "Replacing the running ${NAME} container"
   docker stop --time 30 "${NAME}" >/dev/null || true
+  if (( ! image_supports_backup )) && has_pending_deletion_marker; then
+    echo "error: a deletion marker appeared while stopping ${NAME}; keeping and restarting the existing deletion-aware container" >&2
+    docker start "${NAME}" >/dev/null || echo "error: could not restart ${NAME}; it remains available for manual recovery" >&2
+    exit 1
+  fi
   docker rm -f "${NAME}" >/dev/null
+fi
+
+if (( ! image_supports_backup )) && has_pending_deletion_marker; then
+  echo "error: a pending deletion appeared before starting an image without account-deletion support" >&2
+  exit 1
 fi
 
 echo "Starting ${NAME} from ${IMAGE}"

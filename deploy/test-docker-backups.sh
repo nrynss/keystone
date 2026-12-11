@@ -20,8 +20,13 @@ if [[ $1 == run && ${2:-} == --rm ]]; then
   if [[ $SUPPORT == yes ]]; then echo 'serve [--backup-dir DIR] [--backup-every 1d] [--backup-keep 14]'; else echo 'serve [--http]'; fi
   exit 1
 fi
-if [[ $1 == stop ]]; then touch "$STOP_STATE"; exit; fi
-if [[ $1 == rm ]]; then touch "$REMOVE_STATE"; exit; fi
+if [[ $1 == stop ]]; then
+  touch "$STOP_STATE"
+  if [[ ${MARKER_ON_STOP:-0} == 1 ]]; then mkdir -p "$DATA_DIR/.deletions"; touch "$DATA_DIR/.deletions/gh-42"; fi
+  exit
+fi
+if [[ $1 == start ]]; then touch "$START_STATE"; exit; fi
+if [[ $1 == rm ]]; then touch "$REMOVE_STATE"; rm -f "$RUN_STATE"; exit; fi
 if [[ $1 == run ]]; then printf '%s\n' "$@" > "$DOCKER_CALLS"; touch "$RUN_STATE"; exit; fi
 if [[ $1 == container && $2 == inspect ]]; then
   [[ -f $RUN_STATE ]] || exit 1
@@ -50,7 +55,7 @@ assert_absent() {
   fi
 }
 export PATH="$tmp/bin:$PATH" ENV_FILE="$tmp/env" DATA_DIR="$tmp/data" SECRETS_DIR="$tmp/secrets"
-export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state" STOP_STATE="$tmp/stopped" REMOVE_STATE="$tmp/removed"
+export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state" STOP_STATE="$tmp/stopped" START_STATE="$tmp/started" REMOVE_STATE="$tmp/removed" MARKER_ON_STOP=0
 export SUPPORT=yes
 "$repo/deploy/docker-run.sh" > /dev/null
 assert_absent '--backup-dir' "$DOCKER_CALLS"
@@ -73,6 +78,39 @@ if "$repo/deploy/docker-run.sh" >"$tmp/rollback.log" 2>&1; then
 fi
 grep -q 'contains a pending deletion' "$tmp/rollback.log"
 [[ ! -e $STOP_STATE ]] || { echo 'active container was stopped before pending deletion guard' >&2; exit 1; }
+rm "$DATA_DIR/.deletions/gh-42"
+printf 'BACKUP_ENABLED=0\nAGE_RECIPIENT=age1example\n' > "$BACKUP_CONFIG"
+touch "$DATA_DIR/.deletions/gh-42"
+rm -f "$STOP_STATE"
+if "$repo/deploy/docker-run.sh" >"$tmp/disabled-marker.log" 2>&1; then
+  echo 'disabled backup config bypassed pending deletion guard' >&2
+  exit 1
+fi
+grep -q 'contains a pending deletion' "$tmp/disabled-marker.log"
+[[ ! -e $STOP_STATE ]] || { echo 'disabled-config guard stopped active container' >&2; exit 1; }
+rm "$DATA_DIR/.deletions/gh-42"
+rm -f "$BACKUP_CONFIG"
+touch "$DATA_DIR/.deletions/gh-42"
+rm -f "$STOP_STATE"
+if "$repo/deploy/docker-run.sh" >"$tmp/no-config-marker.log" 2>&1; then
+  echo 'missing backup config bypassed pending deletion guard' >&2
+  exit 1
+fi
+grep -q 'contains a pending deletion' "$tmp/no-config-marker.log"
+[[ ! -e $STOP_STATE ]] || { echo 'no-config guard stopped active container' >&2; exit 1; }
+rm "$DATA_DIR/.deletions/gh-42"
+MARKER_ON_STOP=1
+rm -f "$STOP_STATE" "$START_STATE" "$REMOVE_STATE"
+if "$repo/deploy/docker-run.sh" >"$tmp/racing-marker.log" 2>&1; then
+  echo 'fresh marker during stop was ignored' >&2
+  exit 1
+fi
+grep -q 'appeared while stopping' "$tmp/racing-marker.log"
+[[ -e $STOP_STATE && -e $START_STATE && ! -e $REMOVE_STATE && -e $RUN_STATE ]] || {
+  echo 'fresh marker did not preserve and restart old container' >&2
+  exit 1
+}
+MARKER_ON_STOP=0
 rm "$DATA_DIR/.deletions/gh-42"
 printf 'BACKUP_ENABLED=1\nBACKUP_ENABLED=0\n' > "$BACKUP_CONFIG"
 if "$repo/deploy/docker-run.sh" > /dev/null 2>&1; then echo 'duplicate opt-in was accepted' >&2; exit 1; fi
