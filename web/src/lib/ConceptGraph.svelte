@@ -169,9 +169,9 @@
     <div
       class="graph-scroll"
       class:compact
-      tabindex="0"
-      role="region"
-      aria-label={layout.groups.length > 1 ? `Scrollable topic map, ${groupName}` : "Scrollable topic map"}
+      tabindex={compact ? undefined : 0}
+      role={compact ? undefined : "region"}
+      aria-label={!compact ? (layout.groups.length > 1 ? `Scrollable topic map, ${groupName}` : "Scrollable topic map") : undefined}
     >
       <svg
         viewBox={`0 0 ${group.width} ${group.height}`}

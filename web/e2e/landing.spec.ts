@@ -69,6 +69,15 @@ async function expectNoSeriousAxe(page: Page) {
   expect(violations).toEqual([]);
 }
 
+async function expectUniqueLandmarks(page: Page) {
+  await page.addScriptTag({ content: axeSource });
+  const violations = await page.evaluate(async () => {
+    const axe = (window as unknown as { axe: { run: () => Promise<{ violations: { id: string }[] }> } }).axe;
+    return (await axe.run()).violations.filter((v) => v.id === "landmark-unique").length;
+  });
+  expect(violations).toBe(0);
+}
+
 const PAGES = [
   { path: "/", heading: "Your study guide, inside the AI you already use." },
   { path: "/help", heading: "Help" },
@@ -210,6 +219,8 @@ test("the tool reference on /help lists every tool, and the landing page expands
   for (const name of TOOL_NAMES) {
     await expect(page.locator(`#tools td.num`, { hasText: name }).first()).toBeVisible();
   }
+  await expect(page.locator("#tools td:first-child .tool-mode")).toHaveCount(await page.locator("#tools tbody tr").count());
+  await expectUniqueLandmarks(page);
   await page.context().close();
 });
 

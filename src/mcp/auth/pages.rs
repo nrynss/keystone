@@ -36,6 +36,12 @@ font-family:var(--font-ui);font-size:16px;line-height:1.5;padding:1rem .75rem}\
 border-radius:var(--radius-panel);padding:1.5rem}\
 .brand{display:flex;align-items:center;gap:.5rem;font-weight:650;color:var(--text);margin:0 0 1rem}\
 .brand svg{color:var(--accent);flex:none}\
+.top{display:flex;align-items:center;gap:1rem;max-width:80rem;margin:0 auto;padding:.65rem 1rem;border-bottom:1px solid var(--line)}\
+.top .brand{margin:0;text-decoration:none}\
+.top nav{display:flex;align-items:center;gap:1rem;margin-left:auto;flex-wrap:wrap}\
+.top nav a{color:var(--text);font-weight:550}\
+.top nav a[aria-current]{color:var(--accent);text-underline-offset:.25em}\
+.top .signin{padding:.4rem .8rem;border-radius:var(--radius-control);background:var(--accent);color:var(--on-accent);text-decoration:none}\
 h1{font-size:1.5rem;line-height:1.25;font-weight:650;margin:0 0 .75rem}\
 h2{font-size:1.05rem;line-height:1.3;font-weight:600;margin:1.25rem 0 .35rem}\
 p{margin:.6rem 0}a{color:var(--accent)}\
@@ -96,9 +102,18 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>{} - Keystone</title><style>{STYLE}</style></head><body>\
+         <header class=\"top\"><a class=\"brand\" href=\"/\">Keystone</a><nav aria-label=\"Main\">\
+         <a href=\"/#how-it-works\">How it works</a><a href=\"/#connect\">Connect</a>\
+         <a href=\"/relate\">Built on Relate</a><a href=\"/help\">Help</a><a href=\"/privacy\">Privacy</a>\
+         <a href=\"https://github.com/nrynss/keystone\">GitHub</a>{sign_in}</nav></header>\
          <main class=\"panel\">{BRAND}{body}</main>\
          <script>{SCRIPT}</script></body></html>",
-        esc(title)
+        esc(title),
+        sign_in = if title == "Sign in" {
+            "<span class=\"signin\" aria-current=\"page\">Sign in</span>"
+        } else {
+            "<a class=\"signin\" href=\"/auth/login\">Sign in</a>"
+        }
     );
     let csp = format!(
         "default-src 'none'; style-src {}; script-src {}; form-action {form_action}; \
@@ -822,6 +837,9 @@ mod tests {
             assert_eq!(body.matches("<h1").count(), 1, "{name}: {body}");
             assert!(body.contains("class=\"brand\""), "{name} brand: {body}");
             assert!(body.contains("Keystone"), "{name} brand name: {body}");
+            for link in ["/relate", "/help", "/privacy", "github.com/nrynss/keystone"] {
+                assert!(body.contains(link), "{name} header link {link}: {body}");
+            }
             let csp = header(&headers, "content-security-policy");
             assert!(csp.contains("default-src 'none'"), "{name}: {csp}");
             assert!(csp.contains("frame-ancestors 'none'"), "{name}: {csp}");

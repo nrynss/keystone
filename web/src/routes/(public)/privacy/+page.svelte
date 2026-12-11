@@ -138,31 +138,6 @@
 </section>
 
 <style>
-  h1 {
-    font-size: clamp(1.8rem, 1.3rem + 2vw, 2.5rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 0.75rem;
-  }
-  h2 {
-    font-size: clamp(1.5rem, 1.1rem + 1.5vw, 2rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 1rem;
-  }
-  h3 {
-    font-size: 1.1rem;
-    font-weight: 600;
-    margin: 1.5rem 0 0.4rem;
-  }
-  section {
-    margin-top: 3rem;
-  }
-  @media (min-width: 768px) {
-    section {
-      margin-top: 6rem;
-    }
-  }
   p {
     line-height: 1.6;
     max-width: var(--prose-width);

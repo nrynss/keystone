@@ -102,6 +102,14 @@ async function expectNoSeriousAxe(page: Page) {
   expect(violations).toEqual([]);
 }
 
+async function expectUniqueLandmarks(page: Page) {
+  const duplicates = await page.evaluate(async () => {
+    const axe = (window as unknown as { axe: { run: () => Promise<{ violations: { id: string }[] }> } }).axe;
+    return (await axe.run()).violations.some((v) => v.id === "landmark-unique");
+  });
+  expect(duplicates).toBe(false);
+}
+
 for (const scheme of ["light", "dark"] as const) {
   for (const width of [1280, 375]) {
     test(`signed-out /relate loads with no serious axe violations (${scheme}, ${width}px)`, async () => {
@@ -111,6 +119,7 @@ for (const scheme of ["light", "dark"] as const) {
       expect(response?.status()).toBe(200);
       await expect(page.getByRole("heading", { name: "Built on Relate", level: 1 })).toBeVisible();
       await expectNoSeriousAxe(page);
+      await expectUniqueLandmarks(page);
       await page.context().close();
     });
   }

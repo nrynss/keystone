@@ -274,7 +274,8 @@
     Every tool your assistant can call, as the server offers it. Inputs are summarised here; the
     server checks them and refuses anything else.
   </p>
-  <div class="table-wrap">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex: the labelled region is keyboard-scrollable -->
+  <div class="table-wrap" role="region" aria-label="Scrollable tool reference table" tabindex="0">
     <table class="tools">
       <thead>
         <tr><th scope="col">Tool</th><th scope="col">What it does</th><th scope="col">Inputs</th><th scope="col">You might say</th></tr>
@@ -282,7 +283,7 @@
       <tbody>
         {#each TOOLS as tool (tool.name)}
           <tr>
-            <td class="num">{tool.name}</td>
+            <td class="num">{tool.name}<span class="tool-mode">{tool.annotations.readOnlyHint ? "Read-only" : "Writes"}</span></td>
             <td>{tool.description}</td>
             <td>{tool.inputs}</td>
             <td>“{tool.example}”</td>
@@ -376,31 +377,6 @@
 </section>
 
 <style>
-  h1 {
-    font-size: clamp(1.8rem, 1.3rem + 2vw, 2.5rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 0.75rem;
-  }
-  h2 {
-    font-size: clamp(1.5rem, 1.1rem + 1.5vw, 2rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 1rem;
-  }
-  h3 {
-    font-size: 1.1rem;
-    font-weight: 600;
-    margin: 1.5rem 0 0.4rem;
-  }
-  section {
-    margin-top: 3rem;
-  }
-  @media (min-width: 768px) {
-    section {
-      margin-top: 6rem;
-    }
-  }
   p,
   li {
     line-height: 1.6;
@@ -431,6 +407,7 @@
   .tools {
     border-collapse: collapse;
     width: 100%;
+    min-width: 56rem;
     font-size: 0.9rem;
   }
   .tools th,
@@ -441,6 +418,11 @@
     vertical-align: top;
     overflow-wrap: anywhere;
   }
+  .tools th:first-child, .tools td:first-child { white-space: nowrap; overflow-wrap: normal; }
+  .tool-mode { display:block; font:600 .7rem var(--font-ui); color:var(--dim); }
+  .tools td:nth-child(2) { min-width: 20rem; }
+  .tools td:nth-child(3) { min-width: 15rem; }
+  .tools td:nth-child(4) { min-width: 18rem; }
   .tools th {
     background: var(--raised);
   }

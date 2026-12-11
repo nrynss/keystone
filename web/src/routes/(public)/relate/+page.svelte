@@ -62,7 +62,8 @@
     drawn.
   </p>
   <SchemaDiagram />
-  <div class="table-wrap" role="region" aria-label="Scrollable table" tabindex="0">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex: the labelled region is keyboard-scrollable -->
+  <div class="table-wrap" role="region" aria-label="Scrollable relationship table" tabindex="0">
     <table class="edges">
       <thead>
         <tr><th scope="col">Relationship</th><th scope="col">Meaning</th><th scope="col">Drawn?</th></tr>
@@ -247,7 +248,8 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     7.3.7 x86_64, AMD Ryzen 5 3600 (12 logical CPUs), Rust 1.99.1, Btrfs on NVMe, release
     profile, with other activity on the host.
   </p>
-  <div class="table-wrap" role="region" aria-label="Scrollable table" tabindex="0">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex: the labelled region is keyboard-scrollable -->
+  <div class="table-wrap" role="region" aria-label="Scrollable benchmark table" tabindex="0">
     <table class="edges">
       <thead>
         <tr>
@@ -281,7 +283,8 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     Keystone files what it hits upstream and keeps workarounds local. States and titles below
     were checked against the GitHub API on 2026-12-11.
   </p>
-  <div class="table-wrap" role="region" aria-label="Scrollable table" tabindex="0">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex: the labelled region is keyboard-scrollable -->
+  <div class="table-wrap" role="region" aria-label="Scrollable upstream issues table" tabindex="0">
     <table class="edges">
       <thead>
         <tr><th scope="col">Issue</th><th scope="col">State</th><th scope="col">Where it stands</th></tr>
@@ -332,32 +335,6 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
 </section>
 
 <style>
-  h1 {
-    font-size: clamp(1.8rem, 1.3rem + 2vw, 2.5rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 0.75rem;
-  }
-  h2 {
-    font-size: clamp(1.5rem, 1.1rem + 1.5vw, 2rem);
-    line-height: 1.25;
-    font-weight: 650;
-    margin: 0 0 1rem;
-  }
-  h3 {
-    font-size: 1.1rem;
-    font-weight: 600;
-    line-height: 1.25;
-    margin: 1.5rem 0 0.4rem;
-  }
-  section {
-    margin-top: 3rem;
-  }
-  @media (min-width: 768px) {
-    section {
-      margin-top: 6rem;
-    }
-  }
   p,
   li {
     line-height: 1.6;
@@ -380,7 +357,7 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     font-size: 0.82rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    max-width: var(--prose-width);
+    max-width: none;
   }
   .query-name {
     color: var(--dim);
@@ -402,6 +379,7 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
   .edges {
     border-collapse: collapse;
     width: 100%;
+    min-width: 42rem;
     font-size: 0.9rem;
   }
   .edges th,
@@ -411,6 +389,9 @@ SELECT DISTINCT needs_id FROM rests_on;</pre>
     text-align: left;
     vertical-align: top;
   }
+  .edges th { white-space: nowrap; }
+  .table-wrap[aria-label="Scrollable benchmark table"] td { white-space: nowrap; font-variant-numeric: tabular-nums; text-align: right; }
+  .table-wrap[aria-label="Scrollable upstream issues table"] td:nth-child(2) { white-space: nowrap; }
   .edges th {
     white-space: nowrap;
     background: var(--raised);

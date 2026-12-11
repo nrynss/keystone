@@ -202,6 +202,11 @@ h3 {
   line-height: 1.25;
   margin: 0;
 }
+h1 { font-size: clamp(1.8rem, 1.3rem + 2vw, 2.5rem); font-weight: 650; margin-bottom: .75rem; }
+h2 { font-size: clamp(1.5rem, 1.1rem + 1.5vw, 2rem); font-weight: 650; margin-bottom: 1rem; }
+h3 { font-size: 1.1rem; font-weight: 600; margin: 1.5rem 0 .4rem; }
+.public-page > section { margin-top: 3rem; }
+@media (min-width: 768px) { .public-page > section { margin-top: 6rem; } }
 
 button {
   font: inherit;

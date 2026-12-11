@@ -72,6 +72,7 @@
       <a onclick={() => menuOpen = false} aria-current={pathname === "/" && page.url.hash === "#connect" ? "location" : undefined} href="/#connect">Connect</a>
       <a onclick={() => menuOpen = false} href="/relate" aria-current={pathname === "/relate" ? "page" : undefined}>Built on Relate</a>
       <a onclick={() => menuOpen = false} href="/help" aria-current={pathname === "/help" ? "page" : undefined}>Help</a>
+      <a onclick={() => menuOpen = false} href="/privacy" aria-current={pathname === "/privacy" ? "page" : undefined}>Privacy</a>
       <a onclick={() => menuOpen = false} href={REPO_URL}>GitHub</a>
     </nav>
   </div>
@@ -83,11 +84,11 @@
     {#if probe.name}
       <span class="who">{probe.name}</span>
     {/if}
-    <a class="sign-in" href={`/students/${encodeURIComponent(probe.student)}`}>My dashboard</a>
+    <a class="sign-in" href={`/students/${encodeURIComponent(probe.student)}`} aria-current={page.url.pathname.startsWith(`/students/${encodeURIComponent(probe.student)}`) ? "page" : undefined}>My dashboard</a>
   {/if}
 </header>
 
-<main id="main" tabindex="-1">
+<main id="main" tabindex="-1" class:public-page={isPublicPage}>
   {@render children()}
 </main>
 
@@ -185,7 +186,7 @@
     min-width: 10rem;
   }
   .mobile-nav nav.open { display: grid; }
-  @media (min-width: 768px) {
+  @media (min-width: 1024px) {
     .mobile-nav { display: contents; }
     .mobile-nav button { display: none; }
     .mobile-nav nav, .mobile-nav nav.open { position: static; display: flex; gap: 1.25rem; padding: 0; border: 0; background: transparent; min-width: 0; }
@@ -208,7 +209,7 @@
     text-decoration: none;
     font-weight: 600;
   }
-  @media (max-width: 767px) { .top { gap: .4rem; padding: .6rem .75rem; } .sign-in { padding: .4rem .65rem; } }
+  @media (max-width: 1023px) { .top { gap: .4rem; padding: .6rem .75rem; } .sign-in { padding: .4rem .65rem; } }
   main {
     max-width: var(--page-width);
     margin: 0 auto;
