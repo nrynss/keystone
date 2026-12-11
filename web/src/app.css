@@ -28,6 +28,13 @@
   --warn-soft: #f2e5c6;
   --stop: #a73530;
   --stop-soft: #f3dad7;
+  /* Topic-map status colours (#72): a progression from empty to solid green. */
+  --st-new-fill: #fffdf8; --st-new-line: #b8ad97;
+  --st-seen-fill: #f6e7c8; --st-seen-line: #b48a3c;
+  --st-prac-fill: #ebc15f; --st-prac-line: #8a6100;
+  --st-mast-fill: #8fcaa1; --st-mast-line: #2d6a45;
+  --st-slip-fill: #f2c0ba; --st-slip-line: #a73530;
+  --st-due-fill: #dcebdf; --st-due-line: #2d6a45;
 
   --radius-control: 6px;
   --radius-panel: 10px;
@@ -63,6 +70,13 @@
     --warn-soft: #3b2f17;
     --stop: #e8827a;
     --stop-soft: #3d2321;
+    /* Topic-map status colours (#72): a progression from empty to solid green. */
+    --st-new-fill: #1d1a16; --st-new-line: #6f6556;
+    --st-seen-fill: #3b2f17; --st-seen-line: #9c7a35;
+    --st-prac-fill: #74540f; --st-prac-line: #dcae52;
+    --st-mast-fill: #2f6b47; --st-mast-line: #78c093;
+    --st-slip-fill: #5c2925; --st-slip-line: #e8827a;
+    --st-due-fill: #1f3026; --st-due-line: #78c093;
 
     --radius-control: 6px;
     --radius-panel: 10px;
@@ -98,6 +112,13 @@
   --warn-soft: #3b2f17;
   --stop: #e8827a;
   --stop-soft: #3d2321;
+  /* Topic-map status colours (#72): a progression from empty to solid green. */
+  --st-new-fill: #1d1a16; --st-new-line: #6f6556;
+  --st-seen-fill: #3b2f17; --st-seen-line: #9c7a35;
+  --st-prac-fill: #74540f; --st-prac-line: #dcae52;
+  --st-mast-fill: #2f6b47; --st-mast-line: #78c093;
+  --st-slip-fill: #5c2925; --st-slip-line: #e8827a;
+  --st-due-fill: #1f3026; --st-due-line: #78c093;
 
   --radius-control: 6px;
   --radius-panel: 10px;
@@ -132,6 +153,13 @@
   --warn-soft: #f2e5c6;
   --stop: #a73530;
   --stop-soft: #f3dad7;
+  /* Topic-map status colours (#72): a progression from empty to solid green. */
+  --st-new-fill: #fffdf8; --st-new-line: #b8ad97;
+  --st-seen-fill: #f6e7c8; --st-seen-line: #b48a3c;
+  --st-prac-fill: #ebc15f; --st-prac-line: #8a6100;
+  --st-mast-fill: #8fcaa1; --st-mast-line: #2d6a45;
+  --st-slip-fill: #f2c0ba; --st-slip-line: #a73530;
+  --st-due-fill: #dcebdf; --st-due-line: #2d6a45;
 
   --radius-control: 6px;
   --radius-panel: 10px;

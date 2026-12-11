@@ -760,3 +760,439 @@ export function wrapLabel(name: string, maxChars = 18): string[] {
   if (line) lines.push(line);
   return lines.length ? lines : [name];
 }
+
+/**
+ * Topic-map layout (#72). Pure and deterministic (no DOM measurement, so the same
+ * input always lays out the same way in tests, SSR and the browser).
+ *
+ * Input edges keep the wire shape ({@link Edge}): `from` is the dependent and `to`
+ * is the prerequisite it needs first. Layout edges are reported in arrow direction
+ * as `{source, target}` — source is the prerequisite, target the dependent —
+ * so reading left to right is "learn this, then that".
+ *
+ * Depth is the longest prerequisite path from a source topic (isolated topics and
+ * any cycle leftovers — impossible by the graph invariant, guarded anyway — sit
+ * at depth 0). Within each depth layer nodes start in input order, then a few
+ * barycentre sweeps reorder them (forward by prerequisites, backward by
+ * dependents; ties keep the previous order) to cut edge crossings between layers.
+ *
+ * Spacing follows the labels, not fixed cells: a text-width estimator (below)
+ * sizes every node, a column is as wide as its widest node, and rows stack at
+ * node height plus a tight gap. Subjects (#59) are laid out separately — edges
+ * never cross subjects — and returned as groups in first-appearance order.
+ */
+export type TopicMapNodeStyle = "pill" | "dot";
+
+export interface TopicMapNodeInput {
+  id: string;
+  name: string;
+  status: string;
+  dependents: number;
+  subject_id?: string | null;
+  subject_name?: string | null;
+}
+
+export interface TopicMapLayoutNode extends TopicMapNodeInput {
+  depth: number;
+  row: number;
+  /** Left edge; for `dot` nodes, the dot circle's bounding-box left. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Centre x: pill centre, or the dot centre for `dot` nodes. */
+  cx: number;
+  cy: number;
+  /** Dot radius (3–5px); for pills, half the height. */
+  radius: number;
+  /** Wrapped visible name lines (full name, never truncated). */
+  lines: string[];
+  /** Estimated widest visible line, in px at the map font size. */
+  labelWidth: number;
+}
+
+export interface TopicMapLayoutEdge {
+  /** Prerequisite id (arrow tail). */
+  source: string;
+  /** Dependent id (arrow head). */
+  target: string;
+  /** Path start: pill right edge centre, or just below the dot in dot style. */
+  x1: number;
+  y1: number;
+  /** Path end: the target's left edge minus the arrow trim, along x. */
+  x2: number;
+  y2: number;
+  path: string;
+}
+
+export interface TopicMapGroupLayout {
+  subjectId: string | null;
+  subjectName: string | null;
+  nodes: TopicMapLayoutNode[];
+  edges: TopicMapLayoutEdge[];
+  width: number;
+  height: number;
+}
+
+export interface TopicMapLayout {
+  groups: TopicMapGroupLayout[];
+  /** Every node, group by group, layer-major then row (the render/focus order). */
+  nodes: TopicMapLayoutNode[];
+  edges: TopicMapLayoutEdge[];
+  width: number;
+  height: number;
+  nodeStyle: TopicMapNodeStyle;
+}
+
+export interface TopicMapLayoutOptions {
+  nodeStyle?: TopicMapNodeStyle;
+  /** Barycentre sweeps (forward+backward rounds); 0 keeps input order. */
+  barycentreSweeps?: number;
+}
+
+/** Map font size (px) the width estimator is calibrated for. */
+export const TOPIC_MAP_FONT_PX = 12.5;
+/** Line height (px) inside a map node. */
+export const TOPIC_MAP_LINE_PX = 14;
+/** Longest pill, padding included. */
+export const TOPIC_MAP_PILL_MAX_WIDTH = 168;
+/** Arrowhead marker box (px, userSpaceOnUse in ConceptGraph; keep the two in sync). */
+export const TOPIC_MAP_MARKER_SIZE_PX = 10;
+/** Marker refX: the marker-box point aligned to the path endpoint (keep in sync). */
+export const TOPIC_MAP_MARKER_REF_X = 8;
+/** Desired gap (px) between the arrow tip and the target node's edge. */
+export const TOPIC_MAP_ARROW_TIP_GAP_PX = 1;
+/**
+ * Path-end trim (px): the tip sits (marker size − refX) beyond the endpoint along
+ * the tangent, so trimming by that plus the desired gap puts the tip 1px short
+ * of the edge — visually touching, never overlapping the node. 10 − 8 + 1 = 3.
+ */
+export const TOPIC_MAP_ARROW_TRIM_PX =
+  TOPIC_MAP_MARKER_SIZE_PX - TOPIC_MAP_MARKER_REF_X + TOPIC_MAP_ARROW_TIP_GAP_PX;
+
+const TOPIC_MAP_MARGIN = 8;
+const TOPIC_MAP_COLUMN_GAP = 36;
+const TOPIC_MAP_ROW_GAP = 8;
+const TOPIC_MAP_GROUP_GAP = 28;
+const TOPIC_MAP_PILL_PADDING_X = 24;
+const TOPIC_MAP_PILL_PADDING_Y = 10;
+const TOPIC_MAP_DOT_LABEL_MAX_WIDTH = 150;
+const TOPIC_MAP_DOT_GAP = 10;
+
+/**
+ * Estimated width of a piece of map text at `fontPx`, from a per-character width
+ * table (fractions of the font size): narrow marks (`i l j . , : ; ' ! | ( )`)
+ * and the space are ~0.3, wide letters (`m w M W @ %`) ~0.92, other capitals
+ * ~0.7, digits ~0.58 and other lowercase ~0.55. Full-width scripts (CJK,
+ * Hangul, kana, fullwidth forms) and emoji/pictographs are 1.0 — a full-width
+ * glyph is one em wide. Deliberately a little generous for system-ui so real
+ * glyphs fit inside the estimated boxes in both styles.
+ */
+export function estimateTextWidth(text: string, fontPx = TOPIC_MAP_FONT_PX): number {
+  let units = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      (cp >= 0x1100 && cp <= 0x11ff) || // Hangul Jamo
+      (cp >= 0x2600 && cp <= 0x27bf) || // misc symbols / dingbats (emoji-ish)
+      (cp >= 0x3040 && cp <= 0x30ff) || // Hiragana + Katakana
+      (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Extension A
+      (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified Ideographs
+      (cp >= 0xac00 && cp <= 0xd7af) || // Hangul Syllables
+      (cp >= 0xff00 && cp <= 0xff60) || // Fullwidth Forms
+      (cp >= 0x1f300 && cp <= 0x1faff) // emoji / pictographs
+    )
+      units += 1.0;
+    else if (ch === " " || ch === "\t") units += 0.3;
+    else if ("ilj.,:;'!|()[]{}/".includes(ch)) units += 0.34;
+    else if ("mwMW@%".includes(ch)) units += 0.92;
+    else if (ch === "-") units += 0.38;
+    else if (ch >= "A" && ch <= "Z") units += 0.7;
+    else if (ch >= "0" && ch <= "9") units += 0.58;
+    else units += 0.55;
+  }
+  return units * fontPx;
+}
+
+/** Greedy word wrap by estimated width, splitting words that cannot fit alone. */
+function wrapLabelByWidth(name: string, maxWidth: number): string[] {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = "";
+  const fits = (candidate: string) => estimateTextWidth(candidate) <= maxWidth;
+  for (const word of words) {
+    if (!fits(word)) {
+      if (line) lines.push(line);
+      line = "";
+      let rest = word;
+      while (rest && !fits(rest)) {
+        let take = 1;
+        while (take < rest.length && fits(rest.slice(0, take + 1))) take++;
+        lines.push(rest.slice(0, take));
+        rest = rest.slice(take);
+      }
+      line = rest;
+    } else if (!line) {
+      line = word;
+    } else if (fits(`${line} ${word}`)) {
+      line += ` ${word}`;
+    } else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.length ? lines : [name];
+}
+
+/**
+ * Crossings between adjacent layers for a directed layout: pairs of edges whose
+ * source order and target order disagree (`(i1-i2)(j1-j2) < 0`). Edges skipping
+ * a layer are not counted here (they cannot cross inside one adjacent pair).
+ */
+export function countLayoutCrossings(
+  nodes: readonly { id: string; depth: number; row: number }[],
+  edges: readonly { source: string; target: string }[]
+): number {
+  const pos = new Map(nodes.map((n) => [n.id, n]));
+  let crossings = 0;
+  for (let i = 0; i < edges.length; i++) {
+    for (let j = i + 1; j < edges.length; j++) {
+      const a = pos.get(edges[i].source), b = pos.get(edges[i].target);
+      const c = pos.get(edges[j].source), d = pos.get(edges[j].target);
+      if (!a || !b || !c || !d) continue;
+      if (a.depth !== c.depth || b.depth !== d.depth || b.depth !== a.depth + 1) continue;
+      if ((a.row - c.row) * (b.row - d.row) < 0) crossings++;
+    }
+  }
+  return crossings;
+}
+
+type SizedNode = TopicMapNodeInput & {
+  lines: string[];
+  labelWidth: number;
+  width: number;
+  height: number;
+  radius: number;
+};
+
+function sizeNode(node: TopicMapNodeInput, nodeStyle: TopicMapNodeStyle, maxDependents: number): SizedNode {
+  if (nodeStyle === "dot") {
+    const lines = wrapLabelByWidth(node.name, TOPIC_MAP_DOT_LABEL_MAX_WIDTH);
+    const labelWidth = Math.ceil(Math.max(...lines.map((l) => estimateTextWidth(l))));
+    const radius = 3 + 2 * Math.sqrt(Math.max(0, node.dependents) / maxDependents);
+    // Dependents stay subtle: the dot grows only from 6px to 10px across the range.
+    return {
+      ...node,
+      lines,
+      labelWidth,
+      radius,
+      width: Math.ceil(2 * radius + TOPIC_MAP_DOT_GAP + labelWidth),
+      height: Math.max(2 * radius, lines.length * TOPIC_MAP_LINE_PX + 8)
+    };
+  }
+  const lines = wrapLabelByWidth(node.name, TOPIC_MAP_PILL_MAX_WIDTH - TOPIC_MAP_PILL_PADDING_X);
+  const labelWidth = Math.ceil(Math.max(...lines.map((l) => estimateTextWidth(l))));
+  const height = lines.length * TOPIC_MAP_LINE_PX + TOPIC_MAP_PILL_PADDING_Y;
+  return {
+    ...node,
+    lines,
+    labelWidth,
+    radius: height / 2,
+    width: Math.min(TOPIC_MAP_PILL_MAX_WIDTH, Math.max(52, labelWidth + TOPIC_MAP_PILL_PADDING_X)),
+    height
+  };
+}
+
+function layoutGroup(
+  inputs: readonly TopicMapNodeInput[],
+  edges: readonly Edge[],
+  nodeStyle: TopicMapNodeStyle,
+  sweeps: number
+): { nodes: TopicMapLayoutNode[]; edges: TopicMapLayoutEdge[]; width: number; height: number } {
+  const known = new Set(inputs.map((n) => n.id));
+  const prereqsOf = new Map(inputs.map((n) => [n.id, [] as string[]]));
+  const dependentsOf = new Map(inputs.map((n) => [n.id, [] as string[]]));
+  const wire: { dependent: string; prerequisite: string }[] = [];
+  for (const e of edges) {
+    // Wire shape: `from` is the dependent, `to` the prerequisite it needs first.
+    if (!known.has(e.from) || !known.has(e.to) || e.from === e.to) continue;
+    prereqsOf.get(e.from)?.push(e.to);
+    dependentsOf.get(e.to)?.push(e.from);
+    wire.push({ dependent: e.from, prerequisite: e.to });
+  }
+
+  // Longest-path depth by Kahn walk from sources; anything unreached (a cycle,
+  // which the graph invariant forbids) keeps depth 0 instead of looping.
+  const depth = new Map(inputs.map((n) => [n.id, 0]));
+  const remaining = new Map(inputs.map((n) => [n.id, prereqsOf.get(n.id)?.length ?? 0]));
+  const queue = inputs.filter((n) => remaining.get(n.id) === 0).map((n) => n.id);
+  for (let i = 0; i < queue.length; i++) {
+    const id = queue[i];
+    for (const dependent of dependentsOf.get(id) ?? []) {
+      depth.set(dependent, Math.max(depth.get(dependent) ?? 0, (depth.get(id) ?? 0) + 1));
+      const left = (remaining.get(dependent) ?? 0) - 1;
+      remaining.set(dependent, left);
+      if (left === 0) queue.push(dependent);
+    }
+  }
+
+  const maxDepth = Math.max(0, ...depth.values());
+  const layers: string[][] = Array.from({ length: maxDepth + 1 }, () => []);
+  for (const n of inputs) layers[depth.get(n.id) ?? 0].push(n.id);
+
+  // Barycentre ordering: each node moves toward the mean row of its neighbours
+  // in the adjacent sweep direction; ties (and neighbourless nodes) keep place.
+  const rowOf = new Map<string, number>();
+  const refreshRows = () => layers.forEach((layer) => layer.forEach((id, i) => rowOf.set(id, i)));
+  const reorder = (layerIndex: number, neighbours: Map<string, string[]>) => {
+    const layer = layers[layerIndex];
+    const barycentre = layer.map((id, i) => {
+      const seen = neighbours.get(id) ?? [];
+      return seen.length ? seen.reduce((sum, n) => sum + (rowOf.get(n) ?? i), 0) / seen.length : i;
+    });
+    layers[layerIndex] = layer
+      .map((id, i) => ({ id, i, barycentre: barycentre[i] }))
+      .sort((a, b) => a.barycentre - b.barycentre || a.i - b.i)
+      .map((entry) => entry.id);
+    refreshRows();
+  };
+  refreshRows();
+  for (let sweep = 0; sweep < sweeps; sweep++) {
+    for (let d = 1; d <= maxDepth; d++) reorder(d, prereqsOf);
+    for (let d = maxDepth - 1; d >= 0; d--) reorder(d, dependentsOf);
+  }
+
+  const maxDependents = Math.max(1, ...inputs.map((n) => n.dependents));
+  const sized = new Map(inputs.map((n) => [n.id, sizeNode(n, nodeStyle, maxDependents)]));
+  const columnWidths = layers.map((layer) => Math.max(0, ...layer.map((id) => sized.get(id)?.width ?? 0)));
+  const layerHeights = layers.map(
+    (layer) => layer.reduce((sum, id) => sum + (sized.get(id)?.height ?? 0), 0) + TOPIC_MAP_ROW_GAP * Math.max(0, layer.length - 1)
+  );
+  const contentHeight = Math.max(0, ...layerHeights);
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+
+  const nodes: TopicMapLayoutNode[] = [];
+  let columnX = TOPIC_MAP_MARGIN;
+  layers.forEach((layer, d) => {
+    let y = TOPIC_MAP_MARGIN + (contentHeight - layerHeights[d]) / 2;
+    layer.forEach((id, row) => {
+      const s = sized.get(id)!;
+      const x = nodeStyle === "dot" ? columnX : columnX + (columnWidths[d] - s.width) / 2;
+      const cx = nodeStyle === "dot" ? x + s.radius : x + s.width / 2;
+      nodes.push({
+        ...s,
+        depth: d,
+        row,
+        x: round2(x),
+        y: round2(y),
+        width: s.width,
+        height: s.height,
+        cx: round2(cx),
+        cy: round2(y + s.height / 2)
+      });
+      y += s.height + TOPIC_MAP_ROW_GAP;
+    });
+    columnX += columnWidths[d] + TOPIC_MAP_COLUMN_GAP;
+  });
+
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const layoutEdges: TopicMapLayoutEdge[] = wire.map(({ dependent, prerequisite }) => {
+    const source = byId.get(prerequisite)!;
+    const target = byId.get(dependent)!;
+    const x2raw = nodeStyle === "dot" ? target.cx - target.radius : target.x;
+    let x1: number, y1: number, path: string;
+    if (nodeStyle === "dot") {
+      // Dot style: the curve leaves from the bottom of the dot and drops steeply
+      // (first control point straight below) so it passes under the label that
+      // sits right of the dot instead of striking through it. Known alt-style
+      // limitation: when the target row is well above the source, such a curve
+      // can still cross the right end of a two-line label.
+      x1 = source.cx;
+      y1 = source.cy + source.radius + 2;
+      const x2 = Math.max(x1 + 4, x2raw - TOPIC_MAP_ARROW_TRIM_PX);
+      const c1x = x1, c1y = source.cy + 44;
+      const c2x = Math.max(x1 + 4, x2 - 44), c2y = target.cy;
+      path =
+        `M ${round2(x1)} ${round2(y1)} C ${round2(c1x)} ${round2(c1y)}, ` +
+        `${round2(c2x)} ${round2(c2y)}, ${round2(x2)} ${round2(target.cy)}`;
+      return { source: prerequisite, target: dependent, x1: round2(x1), y1: round2(y1), x2: round2(x2), y2: target.cy, path };
+    }
+    // Pill style: leave from the pill's right edge; the horizontal control
+    // offsets make the end tangent horizontal, so the trim (see
+    // TOPIC_MAP_ARROW_TRIM_PX) puts the arrow tip 1px short of the target edge.
+    x1 = source.x + source.width;
+    y1 = source.cy;
+    const x2 = Math.max(x1 + 4, x2raw - TOPIC_MAP_ARROW_TRIM_PX);
+    const dx = Math.max(0, x2 - x1);
+    path =
+      `M ${round2(x1)} ${round2(y1)} C ${round2(x1 + dx / 2)} ${round2(y1)}, ` +
+      `${round2(x2 - dx / 2)} ${round2(target.cy)}, ${round2(x2)} ${round2(target.cy)}`;
+    return { source: prerequisite, target: dependent, x1: round2(x1), y1: source.cy, x2: round2(x2), y2: target.cy, path };
+  });
+
+  return {
+    nodes,
+    edges: layoutEdges,
+    width: round2(columnX - TOPIC_MAP_COLUMN_GAP + TOPIC_MAP_MARGIN),
+    height: round2(contentHeight + 2 * TOPIC_MAP_MARGIN)
+  };
+}
+
+/** Lay out a topic map, one layer set per subject (see the module note above). */
+export function layoutTopicMap(
+  nodes: readonly TopicMapNodeInput[],
+  edges: readonly Edge[],
+  options: TopicMapLayoutOptions = {}
+): TopicMapLayout {
+  const nodeStyle = options.nodeStyle ?? "pill";
+  const sweeps = Math.max(0, options.barycentreSweeps ?? 4);
+  const groups: TopicMapGroupLayout[] = [];
+  const groupIndex = new Map<string, number>();
+  for (const node of nodes) {
+    const key = node.subject_id ?? "";
+    let index = groupIndex.get(key);
+    if (index === undefined) {
+      index = groups.length;
+      groupIndex.set(key, index);
+      groups.push({
+        subjectId: node.subject_id ?? null,
+        subjectName: node.subject_name ?? null,
+        nodes: [],
+        edges: [],
+        width: 0,
+        height: 0
+      });
+    }
+    const group = groups[index];
+    if (!group.subjectName && node.subject_name) group.subjectName = node.subject_name;
+    if (group.subjectId === null && node.subject_id) group.subjectId = node.subject_id;
+  }
+  const buckets = new Map<string, TopicMapNodeInput[]>();
+  for (const node of nodes) {
+    const key = node.subject_id ?? "";
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(node);
+    buckets.set(key, bucket);
+  }
+  for (const group of groups) {
+    const key = group.subjectId ?? "";
+    const laid = layoutGroup(buckets.get(key) ?? [], edges, nodeStyle, sweeps);
+    group.nodes = laid.nodes;
+    group.edges = laid.edges;
+    group.width = laid.width;
+    group.height = laid.height;
+  }
+  const allNodes = groups.flatMap((g) => g.nodes);
+  const allEdges = groups.flatMap((g) => g.edges);
+  return {
+    groups,
+    nodes: allNodes,
+    edges: allEdges,
+    width: Math.max(0, ...groups.map((g) => g.width)),
+    height: groups.length
+      ? groups.reduce((sum, g) => sum + g.height, 0) + TOPIC_MAP_GROUP_GAP * (groups.length - 1)
+      : 0,
+    nodeStyle
+  };
+}

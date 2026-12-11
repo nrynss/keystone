@@ -195,26 +195,54 @@ test("graph marks mastered dependents after a real slip without reload", async (
   await expect(dependent).toHaveAccessibleName("Ratios: worth rechecking, Mastered, needed by 1 other topic");
   await expect(page.getByTestId("concept-fractions")).toContainText("Needs practice again");
   await expect(page.getByTestId("concept-ratios")).toContainText("Worth rechecking");
+  // The worth-rechecking ring is a distinct element behind the node (#72), present
+  // on the marked dependents and absent on the slipped prerequisite itself.
+  await expect(dependent.locator(".risk-ring")).toHaveCount(1);
+  await expect(page.getByTestId("graph-node-rates").locator(".risk-ring")).toHaveCount(1);
+  await expect(prerequisite.locator(".risk-ring")).toHaveCount(0);
+  // Every prerequisite edge carries an arrowhead pointing prerequisite -> dependent.
+  const mapPaths = page.locator('section[aria-labelledby="map-h"] path.edge');
+  await expect(mapPaths).toHaveCount(3);
+  for (const attr of await mapPaths.evaluateAll((els) => els.map((e) => e.getAttribute("marker-end")))) {
+    expect(attr).toMatch(/^url\(#.+\)$/);
+  }
+  await expect(page.locator('section[aria-labelledby="map-h"] marker')).toHaveCount(1);
   // Both same-depth nodes, including the bottom row, must fit entirely inside the SVG viewBox.
   for (const id of ["ratios", "decimals"]) {
-    const bounds = await page.getByTestId(`graph-node-${id}`).evaluate(el => {
+    const box = await page.getByTestId(`graph-node-${id}`).evaluate(el => {
       const svg = (el as SVGElement).ownerSVGElement!;
-      const bottom = svg.viewBox.baseVal.y + svg.viewBox.baseVal.height;
-      return Array.from(el.querySelectorAll("text"), text => {
-        const box = text.getBBox();
-        return { top: box.y, bottom: box.y + box.height, viewBottom: bottom };
-      });
+      const bounds = (el as unknown as SVGGraphicsElement).getBBox();
+      return {
+        top: bounds.y, left: bounds.x,
+        bottom: bounds.y + bounds.height, right: bounds.x + bounds.width,
+        viewBottom: svg.viewBox.baseVal.height, viewRight: svg.viewBox.baseVal.width
+      };
     });
-    expect(bounds).toHaveLength(2);
-    for (const box of bounds) {
-      expect(box.top).toBeGreaterThanOrEqual(0);
-      expect(box.bottom).toBeLessThanOrEqual(box.viewBottom);
-    }
+    expect(box.top).toBeGreaterThanOrEqual(0);
+    expect(box.left).toBeGreaterThanOrEqual(0);
+    expect(box.bottom).toBeLessThanOrEqual(box.viewBottom);
+    expect(box.right).toBeLessThanOrEqual(box.viewRight);
   }
   expect(await page.evaluate(() => (window as unknown as { marker: number }).marker)).toBe(17);
   await page.getByRole("heading", { name: "The map" }).locator("..").screenshot({ path: process.env.GRAPH_SCREENSHOT ?? testInfo.outputPath("concept-graph-slip.png") });
   await dependent.focus();
   await expect(dependent).toBeFocused();
+  // Focus highlights the topic's direct neighbours and dims the rest (#72):
+  // Fractions (needed first) and Rates (needs it) stay lit, Decimals dims.
+  await expect.poll(() => prerequisite.evaluate((el) => el.classList.contains("dim"))).toBe(false);
+  await expect.poll(() => page.getByTestId("graph-node-decimals").evaluate((el) => el.classList.contains("dim"))).toBe(true);
+  await expect
+    .poll(() =>
+      page
+        .locator('path.edge[data-source="fractions"][data-target="decimals"]')
+        .evaluate((el) => el.classList.contains("dim"))
+    )
+    .toBe(true);
+  await expect
+    .poll(() =>
+      page.locator('path.edge[data-source="fractions"][data-target="ratios"]').evaluate((el) => el.classList.contains("dim"))
+    )
+    .toBe(false);
   await dependent.press("Enter");
   await expect(page).toHaveURL(/concept=ratios/);
 });
@@ -230,8 +258,13 @@ test("graph remains usable on a narrow screen in both themes", async ({ page }) 
   await expect.poll(() => graph.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
   for (const theme of ["light", "dark"]) {
     await page.getByRole("button", { name: theme, exact: true }).click();
-    await expect(page.getByTestId("graph-node-ratios")).toContainText("worth rechecking");
-    await expect(page.getByTestId("graph-node-fractions")).toContainText("Needs practice again");
+    // Status words moved off the nodes (#72): they live in the accessible name
+    // (and hover title), which keeps the plain wording in both themes.
+    await expect(page.getByTestId("graph-node-ratios")).toHaveAccessibleName(
+      "Ratios: worth rechecking, Mastered, needed by 1 other topic"
+    );
+    await expect(page.getByTestId("graph-node-fractions")).toHaveAccessibleName(/Needs practice again/);
+    await expect(page.getByTestId("graph-node-ratios").locator("title")).toContainText("worth rechecking");
   }
 });
 
@@ -377,6 +410,51 @@ const emptyPanels = {
   questions: [] as unknown[],
   history: [] as unknown[],
   why: null
+};
+
+/** A 27-topic, two-subject record (15 Alpha + 12 Beta) in layered chains (#72). */
+const bigGraphFixture = () => {
+  const baseNames = [
+    "Fractions and decimals",
+    "Plain language sentences",
+    "Lists and tables",
+    "Ratios and rates",
+    "Percentages of amounts",
+    "Reading scales carefully"
+  ];
+  const statuses = ["mastered", "practising", "not_started", "seen", "due", "slipped"];
+  const layersBySubject: Record<string, number[]> = { alpha: [4, 5, 4, 2], beta: [4, 4, 4] };
+  const concepts: { id: string; name: string; status: string; dependents: number; subject_id: string; subject_name: string }[] = [];
+  const edges: { from: string; to: string }[] = [];
+  for (const [subjectId, layers] of Object.entries(layersBySubject)) {
+    const subjectName = subjectId === "alpha" ? "Alpha" : "Beta";
+    layers.forEach((count, depth) => {
+      for (let i = 0; i < count; i++) {
+        const id = `${subjectId}${depth}-${i}`;
+        concepts.push({
+          id,
+          name: baseNames[(depth * 3 + i) % baseNames.length],
+          status: statuses[(depth * 2 + i) % statuses.length],
+          dependents: depth === 0 ? 3 : 0,
+          subject_id: subjectId,
+          subject_name: subjectName
+        });
+        if (depth > 0) edges.push({ from: id, to: `${subjectId}${depth - 1}-${i % layers[depth - 1]}` });
+      }
+    });
+  }
+  return {
+    concepts: { student: "big-map", concepts, edges },
+    answers: { student: "big-map", total: 0, answers: [] },
+    panels: {
+      student: "big-map",
+      ...emptyPanels,
+      subjects: [
+        { id: "alpha", name: "Alpha", concepts: 15, mastered: 0 },
+        { id: "beta", name: "Beta", concepts: 12, mastered: 0 }
+      ]
+    }
+  };
 };
 
 test("a student with no topics yet gets a sentence for every empty panel", async ({ page }) => {
@@ -616,6 +694,129 @@ test("the subject switcher separates two subjects and remembers the choice", asy
   await page.getByTestId("subject-switcher").selectOption("");
   await expect(page.getByTestId("concept-a1")).toBeVisible();
   await expect(page.getByTestId("concept-b1")).toBeVisible();
+});
+
+test("hover and keyboard focus highlight direct neighbours; clicking a node opens it (#72)", async ({ page }) => {
+  // Hover on the richer graph-demo graph (already slipped by the slip test above):
+  // Fractions' direct dependents (Ratios, Decimals) stay lit, Rates (one step
+  // further) and the Ratios->Rates edge dim.
+  await page.goto(`${base}/students/graph-demo`);
+  await expect(page.getByTestId("concept-fractions")).toContainText("Needs practice again");
+  const isDim = (locator: ReturnType<typeof page.getByTestId>) =>
+    locator.evaluate((el) => el.classList.contains("dim"));
+  // Dependents thicken the outline for real now (inline stroke-width, #72 review):
+  // Fractions (needed by other topics) computes thicker than Rates (needed by none).
+  const computedStrokeWidth = (id: string) =>
+    page
+      .getByTestId(`graph-node-${id}`)
+      .locator(".node-shape")
+      .first()
+      .evaluate((el) => parseFloat(getComputedStyle(el).strokeWidth));
+  expect(await computedStrokeWidth("fractions")).toBeGreaterThan(await computedStrokeWidth("rates"));
+  await page.getByTestId("graph-node-fractions").hover();
+  await expect.poll(() => isDim(page.getByTestId("graph-node-ratios"))).toBe(false);
+  await expect.poll(() => isDim(page.getByTestId("graph-node-decimals"))).toBe(false);
+  await expect.poll(() => isDim(page.getByTestId("graph-node-rates"))).toBe(true);
+  await expect
+    .poll(() =>
+      page.locator('path.edge[data-source="ratios"][data-target="rates"]').evaluate((el) => el.classList.contains("dim"))
+    )
+    .toBe(true);
+
+  // Hover and focus are independent (#72 review): focusing Rates and then moving
+  // the mouse away clears the hover highlight but Rates' focus highlight stays
+  // (Fractions dims as a non-neighbour, Ratios stays lit), until blur clears it.
+  await page.getByTestId("graph-node-rates").focus();
+  await expect(page.getByTestId("graph-node-rates")).toBeFocused();
+  await page.mouse.move(5, 5);
+  await expect.poll(() => isDim(page.getByTestId("graph-node-fractions"))).toBe(true);
+  await expect.poll(() => isDim(page.getByTestId("graph-node-ratios"))).toBe(false);
+  await page.getByTestId("graph-node-rates").blur();
+  await expect.poll(() => isDim(page.getByTestId("graph-node-fractions"))).toBe(false);
+
+  // Keyboard on ann: focus follows the layers (Fractions, then Ratios), focus
+  // highlights neighbours the same way, and Space activates the node like Enter.
+  await page.goto(`${base}/students/ann`);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  const fractions = page.getByTestId("graph-node-fractions");
+  const ratios = page.getByTestId("graph-node-ratios");
+  await fractions.focus();
+  await expect(fractions).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(ratios).toBeFocused();
+  await expect.poll(() => isDim(fractions)).toBe(false);
+  await ratios.press(" ");
+  await expect(page).toHaveURL(/concept=ratios/);
+  await expect(page.getByRole("heading", { name: "Ratios", level: 2 })).toBeVisible();
+
+  // And a plain click on a node opens the same detail.
+  await page.goto(`${base}/students/ann`);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  await page.getByTestId("graph-node-fractions").click();
+  await expect(page).toHaveURL(/concept=fractions/);
+});
+
+test("a 27-topic two-subject map fits its box in All and in a single subject (#72)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await mockStudent(page, "big-map", bigGraphFixture());
+  await page.goto(`${base}/students/big-map`);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  const map = page.locator('section[aria-labelledby="map-h"]');
+  // All subjects: one headed group per subject, every topic and arrow drawn, and
+  // no vertical scrolling inside any map box at laptop width.
+  await expect(map.locator('[data-testid^="graph-node-"]')).toHaveCount(27);
+  await expect(map.locator("path.edge")).toHaveCount(19);
+  await expect(map.locator("h3")).toHaveText(["Alpha", "Beta"]);
+  const fits = () =>
+    map.locator(".graph-scroll").evaluateAll((els) => els.every((el) => el.scrollHeight <= el.clientHeight));
+  await expect.poll(fits).toBe(true);
+
+  // One subject: a single unheaded group with only that subject's topics.
+  await page.getByTestId("subject-switcher").selectOption("alpha");
+  await expect(map.locator('[data-testid^="graph-node-"]')).toHaveCount(15);
+  await expect(map.locator("h3")).toHaveCount(0);
+  await expect(map.getByTestId("graph-node-beta0-0")).toHaveCount(0);
+  await expect.poll(fits).toBe(true);
+});
+
+/**
+ * Captures the topic map (the 27-topic two-subject mock above) under
+ * `docs/media/topic-map/` (#72): dashboard light/dark at 1280px and 375px, plus
+ * the alternative `dot` node style (via `?nodeStyle=dot`) at light 1280px.
+ * Skipped unless TOPIC_MAP_SCREENSHOTS=1:
+ * `TOPIC_MAP_SCREENSHOTS=1 npx playwright test e2e/dashboard.spec.ts -g "capture topic map dashboard"`.
+ * The landing captures live in landing.spec.ts under the same gate.
+ */
+const topicMapShotsDir = fileURLToPath(new URL("../../docs/media/topic-map/", import.meta.url));
+
+for (const scheme of ["light", "dark"] as const) {
+  for (const width of [1280, 375]) {
+    test(`capture topic map dashboard ${scheme}-${width}`, async ({ page }) => {
+      test.skip(!process.env.TOPIC_MAP_SCREENSHOTS, "set TOPIC_MAP_SCREENSHOTS=1 to capture docs/media/topic-map");
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ colorScheme: scheme });
+      await mockStudent(page, "big-map", bigGraphFixture());
+      await page.goto(`${base}/students/big-map`);
+      await expect(page.getByTestId("today-sentence")).toBeVisible();
+      const map = page.locator('section[aria-labelledby="map-h"]');
+      await expect(map.locator("h3")).toHaveText(["Alpha", "Beta"]);
+      mkdirSync(topicMapShotsDir, { recursive: true });
+      await map.screenshot({ path: join(topicMapShotsDir, `dashboard-${scheme}-${width}.png`) });
+    });
+  }
+}
+
+test("capture topic map dashboard dot style light-1280", async ({ page }) => {
+  test.skip(!process.env.TOPIC_MAP_SCREENSHOTS, "set TOPIC_MAP_SCREENSHOTS=1 to capture docs/media/topic-map");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.emulateMedia({ colorScheme: "light" });
+  await mockStudent(page, "big-map", bigGraphFixture());
+  await page.goto(`${base}/students/big-map?nodeStyle=dot`);
+  await expect(page.getByTestId("today-sentence")).toBeVisible();
+  const map = page.locator('section[aria-labelledby="map-h"]');
+  await expect(map.locator("h3")).toHaveText(["Alpha", "Beta"]);
+  mkdirSync(topicMapShotsDir, { recursive: true });
+  await map.screenshot({ path: join(topicMapShotsDir, "dashboard-dot-light-1280.png") });
 });
 
 test("the local home is unchanged and the header links to /help from the dashboard (#46)", async ({ page }) => {

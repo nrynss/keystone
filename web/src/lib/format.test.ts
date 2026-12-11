@@ -4,10 +4,13 @@ import {
   addCalendarDays,
   blockerSplit,
   buildToday,
+  countLayoutCrossings,
+  estimateTextWidth,
   failureText,
   formatChecklist,
   groupTopics,
   joinNames,
+  layoutTopicMap,
   localDay,
   parseDevFlag,
   progressByDay,
@@ -752,5 +755,177 @@ describe("progressByDay", () => {
       ["2026-12-01", { mastered: 2, lost: 0 }],
       ["2026-12-02", { mastered: 0, lost: 1 }]
     ]);
+  });
+});
+
+describe("topic map layout (#72)", () => {
+  const node = (id: string, name: string, dependents = 0, subject?: [string, string]) => ({
+    id,
+    name,
+    status: "not_started",
+    dependents,
+    ...(subject ? { subject_id: subject[0], subject_name: subject[1] } : {})
+  });
+  // Wire edges: `from` is the dependent, `to` the prerequisite it needs first.
+  const wire = (dependent: string, prerequisite: string): Edge => ({ from: dependent, to: prerequisite });
+
+  it("depth is the longest prerequisite path; disconnected topics sit at depth 0", () => {
+    const layout = layoutTopicMap(
+      [node("a", "Alpha"), node("b", "Beta"), node("c", "Gamma"), node("iso", "Alone")],
+      [wire("b", "a"), wire("c", "b")]
+    );
+    const depthOf = Object.fromEntries(layout.nodes.map((n) => [n.id, n.depth]));
+    expect(depthOf).toEqual({ a: 0, b: 1, c: 2, iso: 0 });
+  });
+
+  it("depth handles a diamond", () => {
+    const layout = layoutTopicMap(
+      [node("a", "Alpha"), node("b", "Beta"), node("c", "Gamma"), node("d", "Delta")],
+      [wire("b", "a"), wire("c", "a"), wire("d", "b"), wire("d", "c")]
+    );
+    expect(Object.fromEntries(layout.nodes.map((n) => [n.id, n.depth]))).toEqual({ a: 0, b: 1, c: 1, d: 2 });
+  });
+
+  it("a cycle (impossible by invariant) is guarded, not looped on", () => {
+    const layout = layoutTopicMap([node("a", "Alpha"), node("b", "Beta")], [wire("a", "b"), wire("b", "a")]);
+    expect(layout.nodes.map((n) => n.depth)).toEqual([0, 0]);
+  });
+
+  it("barycentre ordering cuts crossings versus input order", () => {
+    // Input order lists dependents d1,d2,d3 needing p3,p2,p1 — every pair crosses.
+    const nodes = [
+      node("p1", "One"), node("p2", "Two"), node("p3", "Three"),
+      node("d1", "First"), node("d2", "Second"), node("d3", "Third")
+    ];
+    const edges = [wire("d1", "p3"), wire("d2", "p2"), wire("d3", "p1")];
+    const directed = edges.map((e) => ({ source: e.to, target: e.from }));
+    const inputOrder = nodes.map((n, i) => ({ id: n.id, depth: i < 3 ? 0 : 1, row: i % 3 }));
+    const inputCrossings = countLayoutCrossings(inputOrder, directed);
+    expect(inputCrossings).toBe(3);
+
+    const layout = layoutTopicMap(nodes, edges);
+    const layer1 = layout.nodes.filter((n) => n.depth === 1).sort((x, y) => x.row - y.row).map((n) => n.id);
+    expect(layer1).toEqual(["d3", "d2", "d1"]);
+    const laidCrossings = countLayoutCrossings(layout.nodes, layout.edges);
+    expect(laidCrossings).toBeLessThan(inputCrossings);
+    expect(laidCrossings).toBe(0);
+    // With no sweeps the input order (and its crossings) is kept.
+    const unswept = layoutTopicMap(nodes, edges, { barycentreSweeps: 0 });
+    expect(countLayoutCrossings(unswept.nodes, unswept.edges)).toBe(inputCrossings);
+  });
+
+  it("edges run prerequisite to dependent and stop the arrowhead short of the node", () => {
+    const layout = layoutTopicMap([node("a", "Alpha", 1), node("b", "Beta")], [wire("b", "a")]);
+    const [edge] = layout.edges;
+    const source = layout.nodes.find((n) => n.id === "a")!;
+    const target = layout.nodes.find((n) => n.id === "b")!;
+    expect(edge.source).toBe("a");
+    expect(edge.target).toBe("b");
+    expect(edge.x1).toBe(source.x + source.width);
+    // Trim = (marker 10 − refX 8) + 1px tip gap = 3: the tip lands 1px short
+    // of the target edge (see TOPIC_MAP_ARROW_TRIM_PX in format.ts).
+    expect(edge.x2).toBe(target.x - 3);
+    expect(edge.path.startsWith(`M ${edge.x1} ${edge.y1} C`)).toBe(true);
+  });
+
+  it("spacing follows label size, not a fixed cell", () => {
+    const short = layoutTopicMap([node("a", "A"), node("b", "B")], [wire("b", "a")]);
+    const long = layoutTopicMap(
+      [node("a", "Plain language sentences in full"), node("b", "B")],
+      [wire("b", "a")]
+    );
+    const longSource = long.nodes.find((n) => n.id === "a")!;
+    const shortSource = short.nodes.find((n) => n.id === "a")!;
+    expect(longSource.width).toBeGreaterThan(shortSource.width);
+    expect(long.nodes.find((n) => n.id === "b")!.x).toBeGreaterThan(short.nodes.find((n) => n.id === "b")!.x);
+    expect(long.width).toBeGreaterThan(short.width);
+  });
+
+  it("the width estimator treats wide letters as wider than narrow ones", () => {
+    expect(estimateTextWidth("WWWW")).toBeGreaterThan(estimateTextWidth("iiii"));
+    expect(estimateTextWidth("WWWW")).toBeGreaterThan(estimateTextWidth("WWWW", 6));
+  });
+
+  it("full-width scripts and emoji estimate at a full em per glyph", () => {
+    const cjk = "日本語の話題名です";
+    expect([...cjk]).toHaveLength(9);
+    expect(estimateTextWidth(cjk)).toBe(9 * 12.5);
+    expect(estimateTextWidth("😀")).toBe(12.5);
+    // A long CJK name wraps by the estimator and still fits a pill.
+    const layout = layoutTopicMap([node("a", `${cjk}${cjk}`), node("b", "B")], [wire("b", "a")]);
+    const source = layout.nodes.find((n) => n.id === "a")!;
+    expect(source.width).toBeLessThanOrEqual(168);
+    expect(source.lines.join("")).toBe(`${cjk}${cjk}`);
+    for (const line of source.lines) expect(estimateTextWidth(line)).toBeLessThanOrEqual(source.width - 24 + 1);
+  });
+
+  it("pill text fits the pill, the full name survives, and a 27-topic subject fits the 36rem box", () => {
+    const layerSizes = [6, 8, 7, 6];
+    const baseNames = [
+      "Fractions and decimals", "Plain language sentences", "Lists and tables",
+      "Ratios and rates", "Percentages of amounts", "Reading scales carefully"
+    ];
+    const nodes: ReturnType<typeof node>[] = [];
+    const edges: Edge[] = [];
+    layerSizes.forEach((count, depth) => {
+      for (let i = 0; i < count; i++) {
+        const id = `t${depth}-${i}`;
+        nodes.push(node(id, `${baseNames[(depth * 3 + i) % baseNames.length]}`, depth === 0 ? 3 : 0));
+        if (depth > 0) edges.push(wire(id, `t${depth - 1}-${i % layerSizes[depth - 1]}`));
+      }
+    });
+    expect(nodes).toHaveLength(27);
+    const layout = layoutTopicMap(nodes, edges);
+    // 36rem at 16px/rem: the old fixed 170px rows made this graph ~1390px tall.
+    expect(layout.height).toBeLessThanOrEqual(36 * 16);
+    for (const n of layout.nodes) {
+      expect(n.width).toBeLessThanOrEqual(168);
+      expect(n.height).toBeLessThanOrEqual(38);
+      expect(n.lines.join(" ")).toBe(n.name);
+      for (const line of n.lines) expect(estimateTextWidth(line)).toBeLessThanOrEqual(n.width - 24 + 1);
+    }
+  });
+
+  it("dot style sizes the column for the label beside the dot", () => {
+    const layout = layoutTopicMap(
+      [node("a", "Plain language sentences", 2), node("b", "B")],
+      [wire("b", "a")],
+      { nodeStyle: "dot" }
+    );
+    const source = layout.nodes.find((n) => n.id === "a")!;
+    const target = layout.nodes.find((n) => n.id === "b")!;
+    expect(source.lines.join(" ")).toBe("Plain language sentences");
+    expect(source.radius).toBeGreaterThanOrEqual(3);
+    expect(source.radius).toBeLessThanOrEqual(5);
+    expect(source.cx).toBeCloseTo(source.x + source.radius);
+    expect(source.width).toBeGreaterThanOrEqual(source.labelWidth + 16);
+    expect(target.x).toBeGreaterThan(source.x + source.width);
+    expect(source.height).toBeLessThanOrEqual(38);
+    // The curve leaves from the bottom of the dot and drops steeply under the
+    // label, not through it.
+    expect(layout.edges[0].x1).toBe(source.cx);
+    expect(layout.edges[0].y1).toBe(source.cy + source.radius + 2);
+    expect(layout.edges[0].path.startsWith(`M ${source.cx} ${source.cy + source.radius + 2} C ${source.cx} ${source.cy + 44},`)).toBe(true);
+  });
+
+  it("subjects lay out as separate groups with no cross-subject edges", () => {
+    const nodes = [
+      node("a1", "Alpha base", 1, ["alpha", "Alpha"]),
+      node("a2", "Alpha next", 0, ["alpha", "Alpha"]),
+      node("b1", "Beta base", 1, ["beta", "Beta"]),
+      node("b2", "Beta next", 0, ["beta", "Beta"])
+    ];
+    const edges = [wire("a2", "a1"), wire("b2", "b1"), wire("a2", "b1")];
+    const layout = layoutTopicMap(nodes, edges);
+    expect(layout.groups.map((g) => g.subjectName)).toEqual(["Alpha", "Beta"]);
+    expect(layout.groups.map((g) => g.nodes.map((n) => n.id))).toEqual([["a1", "a2"], ["b1", "b2"]]);
+    for (const group of layout.groups) {
+      const ids = new Set(group.nodes.map((n) => n.id));
+      for (const e of group.edges) {
+        expect(ids.has(e.source)).toBe(true);
+        expect(ids.has(e.target)).toBe(true);
+      }
+    }
+    expect(layout.edges).toHaveLength(2);
   });
 });

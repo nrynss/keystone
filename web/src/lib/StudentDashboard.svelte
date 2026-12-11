@@ -74,6 +74,9 @@
   let failure = $state<{ code: string; message: string } | null>(null);
 
   const selected = $derived(page.url.searchParams.get("concept"));
+  // The map's node style (#72): the compact pill everywhere, with `dot` reachable
+  // as `?nodeStyle=dot` so the alternative can be screenshotted and compared.
+  const mapNodeStyle = $derived(page.url.searchParams.get("nodeStyle") === "dot" ? "dot" : "pill");
 
   // The student never changes for one instance: the route keys this component on it.
   const live = untrack(() =>
@@ -449,7 +452,9 @@
 
   <section class="panel" aria-labelledby="map-h">
     <h2 id="map-h">The map</h2>
-    <ConceptGraph concepts={scopedConcepts} edges={scopedEdges} riskIds={panels?.risk_ids ?? []} {student} {selected} />
+    <!-- scopedConcepts is every concept in All-subjects mode (and only the chosen
+         subject's otherwise); ConceptGraph groups an All-subjects map by subject. -->
+    <ConceptGraph concepts={scopedConcepts} edges={scopedEdges} riskIds={panels?.risk_ids ?? []} {student} {selected} nodeStyle={mapNodeStyle} />
     {#if devOn && panels}
       <QueryReveal
         {panels}

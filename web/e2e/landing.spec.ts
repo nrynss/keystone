@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, expect, test, type Browser, type Page } from "@playwright/test";
 
@@ -188,3 +189,68 @@ test("the tool reference on /help lists every tool, and the landing page expands
   }
   await page.context().close();
 });
+
+test("the hero map shows the real sample topics with arrows and stays non-interactive (#72)", async () => {
+  test.setTimeout(120_000);
+  const page = await themedPage("light", 1280);
+  await page.goto(`${base}/`);
+  await expect(page.getByRole("heading", { name: "Your study guide, inside the AI you already use." })).toBeVisible();
+  const hero = page.locator(".hero-graph");
+  // The four real sample-guide topics, names visible in the compact nodes (#46 data).
+  await expect(hero.locator('[data-testid^="graph-node-"]')).toHaveCount(4);
+  for (const [id, name] of [
+    ["fractions", "Fractions"],
+    ["ratios", "Ratios"],
+    ["decimals", "Decimals"],
+    ["percent", "Percentages"]
+  ] as const) {
+    await expect(hero.getByTestId(`graph-node-${id}`)).toContainText(name);
+    await expect(hero.getByTestId(`graph-node-${id}`)).toHaveAttribute("data-risk", "false");
+  }
+  // All four shown topics are mastered in the sample guide.
+  await expect(hero.getByTestId("graph-node-fractions")).toHaveAttribute(
+    "aria-label",
+    "Fractions: Mastered, needed by 9 other topics"
+  );
+  await expect(hero.getByTestId("graph-node-percent")).toHaveAttribute(
+    "aria-label",
+    "Percentages: Mastered, needed by 1 other topic"
+  );
+  // Four prerequisite edges, each with an arrowhead marker.
+  const arrows = hero.locator("path.edge");
+  await expect(arrows).toHaveCount(4);
+  for (const attr of await arrows.evaluateAll((els) => els.map((e) => e.getAttribute("marker-end")))) {
+    expect(attr).toMatch(/^url\(#.+\)$/);
+  }
+  await expect(hero.locator("marker")).toHaveCount(1);
+  // Non-interactive stays non-interactive: no links, no focusable nodes.
+  await expect(hero.locator("a")).toHaveCount(0);
+  const focusable = await hero
+    .locator('[data-testid^="graph-node-"]')
+    .evaluateAll((els) => els.filter((el) => el.hasAttribute("tabindex") || el.tagName.toLowerCase() === "a").length);
+  expect(focusable).toBe(0);
+  await page.context().close();
+});
+
+/**
+ * Captures the landing hero map under `docs/media/topic-map/` (#72), light and
+ * dark at 1280px and 375px. Skipped unless TOPIC_MAP_SCREENSHOTS=1:
+ * `TOPIC_MAP_SCREENSHOTS=1 npx playwright test e2e/landing.spec.ts -g "capture topic map landing"`.
+ */
+const topicMapShotsDir = fileURLToPath(new URL("../../docs/media/topic-map/", import.meta.url));
+
+for (const scheme of ["light", "dark"] as const) {
+  for (const width of [1280, 375]) {
+    test(`capture topic map landing ${scheme}-${width}`, async () => {
+      test.setTimeout(120_000);
+      test.skip(!process.env.TOPIC_MAP_SCREENSHOTS, "set TOPIC_MAP_SCREENSHOTS=1 to capture docs/media/topic-map");
+      const page = await themedPage(scheme, width);
+      await page.goto(`${base}/`);
+      const hero = page.locator(".hero-graph");
+      await expect(hero.getByTestId("graph-node-fractions")).toContainText("Fractions");
+      mkdirSync(topicMapShotsDir, { recursive: true });
+      await hero.screenshot({ path: join(topicMapShotsDir, `landing-${scheme}-${width}.png`) });
+      await page.context().close();
+    });
+  }
+}

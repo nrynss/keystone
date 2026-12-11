@@ -211,16 +211,37 @@ Closest sets first, first
 three groups shown. It is derived from the concepts-and-edges response; no extra API field was
 needed (the checklist above was the one genuine gap, and is why `checklists` exists).
 
-**4. The map.** The concept graph, below the unlocks. Full topic names are wrapped onto several
-lines (never truncated), with the full name and status as the hover title and accessible name.
-Known limit: an extremely long name wraps onto as many lines as it needs, which can make its
-row of the map tall; there is deliberately no line cap (a cap would truncate the visible name).
-Prerequisites are on the left, node size reflects how many topics need it, and the key uses the
-plain status words. A red outline means *worth rechecking*: a mastered topic a needed-first topic
-of which now needs practice again (the panels `risk_ids`, every such topic). The browser test
-records a wrong answer for Fractions and checks that its direct and transitive dependents become
-marked without a reload.
+**4. The map.** The concept graph, below the unlocks (#72). Each topic is a compact pill with
+its name inside (the alternative `dot` style — a small status dot with the label beside it —
+is behind the `nodeStyle` prop / `?nodeStyle=dot`; the pill is the default on the dashboard
+and the landing page because it keeps the name in the node, caps a column at the pill width
+for long names, and gives a bigger click target; screenshots of both are in
+[media/topic-map/](media/topic-map/README.md)). Full names are wrapped (never truncated),
+with the full name, plain status and dependents count as the hover title and accessible name;
+the status word no longer sits under every node — the pill's fill (and dashed outline for
+due) carries it, per the key. Prerequisites are on the left and every prerequisite edge is a
+curved arrow pointing at the topic that needs it next, stopping at the node's edge, in the
+`--accent` theme colour in both themes. How many topics need a topic now only thickens its
+outline a little (dots grow just 6–10px). A red ring means *worth rechecking*: a mastered
+topic a needed-first topic of which now needs practice again (the panels `risk_ids`, every
+such topic). Layout is pure (`layoutTopicMap` in `format.ts`): depth layers left to right,
+barycentre ordering within a layer to cut crossings, and spacing from the labels (a
+deterministic per-character width estimator sizes each pill; a column is as wide as its
+widest label) instead of the old fixed 220×170px cells. A synthetic 27-topic subject
+(widest layer 8) lays out 796×320px — inside the map box's 36rem (576px) height with no
+vertical scrolling at laptop width, where the old cells were ~1390px tall; the 36rem cap
+remains only as a safety valve (about a dozen two-line pills in the widest layer fit it,
+and at phone width the map scrolls sideways instead of squeezing). Hovering or focusing a
+topic highlights its direct prerequisites and dependents and dims the rest; clicking (or
+Enter/Space) opens it, and focus order follows the layers. In All subjects mode each subject
+is its own headed group (no edges cross subjects); a chosen subject is the single group.
+The browser test records a wrong answer for Fractions and checks that its direct and
+transitive dependents become marked without a reload.
 [Screenshot after the simulated slip](media/concept-graph-slip.png)
+
+**Owner acceptance outstanding (#72).** The compact map is covered by unit and Playwright
+tests and screenshots, but the owner's own 27-topic record has not yet been checked against
+it; that acceptance is still to do and must not be read as done.
 
 **5. History.** The answers table with plain columns — When, Topic, Question, Your answer,
 Result (correct / incorrect / ungraded; no grader column) — newest first, with the full total.
@@ -315,7 +336,11 @@ cargo build --release
   disclosure), the banned-words default-view check, the mastered and slipped graph states, and
   zero-topic and practising-only students fed by route interception (the demo seeds only `ann`
   and `graph-demo`), the latter also covering the empty topic groups and empty detail panel in
-  the browser.
+  the browser. The map tests (#72) cover the arrowheads, the worth-rechecking ring, hover/
+  focus highlighting and node activation, and a route-intercepted 27-topic two-subject record
+  fitting its box in All and single-subject modes; `TOPIC_MAP_SCREENSHOTS=1` captures
+  `docs/media/topic-map/` (see its README). The landing spec asserts the hero map's real
+  sample topics, arrows and non-interactivity.
   `e2e/public.spec.ts` runs public mode (`public_demo`) behind a TLS proxy with a throwaway
   `openssl` certificate and submits Keystone's own sign-in, consent and sign-out forms, checking
   the `Origin` and `Sec-Fetch-Site` Chromium sends, including from pages forced to `no-referrer`
