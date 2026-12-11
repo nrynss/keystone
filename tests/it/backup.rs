@@ -90,7 +90,149 @@ fn failed_snapshot_removes_plaintext_staging_when_deletion_is_pending() {
     manager.begin_deletion("ann").unwrap();
     let root = tmp.path().join("backups");
     assert!(backup::snapshot(&manager, None, &root, 14).is_err());
-    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != ".snapshot.lock")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn cancellation_releases_snapshot_waiting_for_a_live_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager =
+        Arc::new(StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap());
+    let store = manager.store("ann").unwrap();
+    let connection = store.connect().unwrap();
+    let root = tmp.path().join("backups");
+    let worker_root = root.clone();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_manager = manager.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tx.send(backup::snapshot_with_cancel(
+            &worker_manager,
+            None,
+            &worker_root,
+            14,
+            &worker_stop,
+        ))
+        .unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+    stop.cancel();
+    assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+    worker.join().unwrap();
+    drop(connection);
+    let leftovers = std::fs::read_dir(root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name() != ".snapshot.lock")
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn second_writer_cannot_clean_an_active_snapshot_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager =
+        Arc::new(StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap());
+    let store = manager.store("ann").unwrap();
+    let connection = store.connect().unwrap();
+    let root = tmp.path().join("backups");
+    let first_manager = manager.clone();
+    let first_root = root.clone();
+    let (first_tx, first_rx) = mpsc::channel();
+    let first = std::thread::spawn(move || {
+        first_tx
+            .send(backup::snapshot(&first_manager, None, &first_root, 14))
+            .unwrap();
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let staging_exists = loop {
+        let exists = std::fs::read_dir(&root).ok().is_some_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|e| e.path().join("ann.rl.tmp").exists())
+        });
+        if exists || std::time::Instant::now() >= deadline {
+            break exists;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        staging_exists,
+        "first writer should have staged before waiting on the live connection"
+    );
+    let second_manager = manager.clone();
+    let second_root = root.clone();
+    let (second_tx, second_rx) = mpsc::channel();
+    let second = std::thread::spawn(move || {
+        second_tx
+            .send(backup::snapshot(&second_manager, None, &second_root, 14))
+            .unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    drop(connection);
+    let first_result = first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _ = second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+    assert!(first_result.is_ok());
+    assert_eq!(
+        std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != ".snapshot.lock")
+            .filter(|entry| entry.path().join("manifest.json").is_file())
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_refuses_a_dangling_symlink_target() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("snapshot");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("manifest.json"), b"not reached").unwrap();
+    let target = tmp.path().join("restore");
+    symlink(tmp.path().join("missing"), &target).unwrap();
+    assert!(backup::restore(&source, &target).is_err());
+    assert!(
+        std::fs::symlink_metadata(target)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn concurrent_restores_never_replace_the_published_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("snapshot");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("manifest.json"),
+        br#"{"format":1,"keystone_commit":"test","relate_version":"1.6.0","files":[]}"#,
+    )
+    .unwrap();
+    let target = tmp.path().join("restored");
+    let source_a = source.clone();
+    let target_a = target.clone();
+    let source_b = source.clone();
+    let target_b = target.clone();
+    let a = std::thread::spawn(move || backup::restore(&source_a, &target_a));
+    let b = std::thread::spawn(move || backup::restore(&source_b, &target_b));
+    let results = [a.join().unwrap(), b.join().unwrap()];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(target.is_dir());
 }
 
 #[tokio::test(flavor = "multi_thread")]

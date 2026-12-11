@@ -315,6 +315,10 @@ impl HttpServer {
 
     /// Drains and stops everything, then checkpoints and closes the stores (module docs).
     pub async fn shutdown(self) -> Result<(), BoxError> {
+        if let Some(backup) = &self.backup {
+            // Free snapshot/deletion ordering and connection gates before draining requests.
+            backup.request_stop();
+        }
         if let Some(auth) = &self.auth {
             // Requests still sending their head or an auth body are abandoned now, not waited on.
             auth.begin_shutdown();

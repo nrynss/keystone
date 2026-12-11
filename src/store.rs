@@ -43,6 +43,7 @@ use relate::{Connection, Database};
 
 use crate::schema::{self, Meta, StoreConfig};
 use crate::{Error, Result};
+use tokio_util::sync::CancellationToken;
 
 /// Longest student id, in characters.
 pub const MAX_STUDENT_ID_LEN: usize = 64;
@@ -57,6 +58,13 @@ const RESERVED: &[&str] = &[
 /// [`StoreManager::students`]).
 pub(crate) fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn snapshot_cancelled() -> Error {
+    Error::Io {
+        path: "snapshot".into(),
+        source: std::io::Error::new(std::io::ErrorKind::Interrupted, "snapshot cancelled"),
+    }
 }
 
 /// Whether `e` is Relate refusing to open a file whose lock another `Database` (in practice,
@@ -136,22 +144,35 @@ impl ConnectionGate {
         state.0 += 1;
         ConnectionPermit(self.clone())
     }
-    fn exclusive(&self) -> ExclusivePermit<'_> {
+    fn exclusive_cancellable(&self, stop: &CancellationToken) -> Option<ExclusivePermit<'_>> {
         let mut state = lock(&self.state);
         while state.1 {
+            if stop.is_cancelled() {
+                return None;
+            }
             state = self
                 .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(state, std::time::Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if stop.is_cancelled() {
+            return None;
         }
         state.1 = true;
         while state.0 != 0 {
+            if stop.is_cancelled() {
+                state.1 = false;
+                self.changed.notify_all();
+                return None;
+            }
             state = self
                 .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(state, std::time::Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
-        ExclusivePermit(self)
+        Some(ExclusivePermit(self))
     }
 }
 impl Drop for ConnectionPermit {
@@ -191,19 +212,41 @@ impl Store {
         &self.meta
     }
 
-    /// Checkpoint and copy while no connection can read or write this database.
-    pub(crate) fn snapshot_copy(&self, out: &mut std::fs::File) -> Result<()> {
-        let _exclusive = self.gate.exclusive();
+    pub(crate) fn snapshot_copy_cancellable(
+        &self,
+        out: &mut std::fs::File,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let _exclusive = self
+            .gate
+            .exclusive_cancellable(stop)
+            .ok_or_else(snapshot_cancelled)?;
+        if stop.is_cancelled() {
+            return Err(snapshot_cancelled());
+        }
         self.db.checkpoint()?;
         let path = self.db_path();
         let mut input = std::fs::File::open(path).map_err(|source| Error::Io {
             path: path.display().to_string(),
             source,
         })?;
-        std::io::copy(&mut input, out).map_err(|source| Error::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let mut buf = [0u8; 65536];
+        loop {
+            if stop.is_cancelled() {
+                return Err(snapshot_cancelled());
+            }
+            let n = std::io::Read::read(&mut input, &mut buf).map_err(|source| Error::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(out, &buf[..n]).map_err(|source| Error::Io {
+                path: "snapshot staging".into(),
+                source,
+            })?;
+        }
         Ok(())
     }
 

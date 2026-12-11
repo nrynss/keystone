@@ -20,8 +20,8 @@ for snapshot in "$BACKUP_DIR"/*; do
   # Never resurrect an expired object after a long outage: its lifecycle starts at upload.
   taken=$(date -u -d "${name:0:8} ${name:9:2}:${name:11:2}:${name:13:2} UTC" +%s)
   now=$(date -u +%s)
-  if (( taken > now || now - taken >= 14 * 86400 )); then
-    echo "skipping snapshot outside 14-day window: $name" >&2
+  if (( taken > now || now - taken >= 86400 )); then
+    echo "skipping snapshot outside 24-hour upload window: $name" >&2
     continue
   fi
   found=1

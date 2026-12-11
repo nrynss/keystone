@@ -100,8 +100,8 @@
   <p>
     The server can take daily snapshots and keeps the newest complete snapshot for each of 14 UTC
     dates locally. Encrypted copies are uploaded to a private Cloudflare R2 bucket in the EU; its
-    lifecycle rule deletes objects 14 days after upload, so an off-box copy can remain longer than
-    14 days after capture if upload is delayed. Snapshots older than 14 days are skipped. The
+    lifecycle rule deletes objects 14 days after upload. Upload runs hourly and skips snapshots
+    older than 24 hours, so an uploaded copy can remain up to about 15 days after capture. The
     hosted restore process must still be verified before this protection can be relied on. Backups
     include personal data and answer keys.
   </p>

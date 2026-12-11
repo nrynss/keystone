@@ -387,9 +387,10 @@ on the recovery machine with a compatible `age-keygen` (with age 1.4, use
 `age-keygen -pq=false`). Keep the age private identity off the server. The service runs as uid/gid 65532, which must
 be able to read both configuration files and snapshots. It uploads only timestamp-named
 snapshot directories containing `manifest.json`; it does not overwrite existing R2 objects,
-so retries do not extend their lifecycle. It skips snapshots 14 days old or older so a long
-outage cannot recreate an expired object. R2 expiry runs from upload, so an object expires 14 days
-after upload and may remain nearly 28 days after capture. It streams the archive into age and uploads the
+so retries do not extend their lifecycle. The timer runs hourly and uploads only snapshots younger
+than 24 hours, preventing a long outage from backfilling older personal data. R2 expiry runs from
+upload, so an uploaded object expires after 14 days and may remain about 15 days after capture. It
+streams the archive into age and uploads the
 encrypted file. Each R2 request has a finite connection and total deadline. Check
 `journalctl -u keystone-backup.service` for errors.
 

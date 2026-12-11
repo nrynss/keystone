@@ -362,18 +362,57 @@ impl AuthStore {
         Ok(self.db.checkpoint_if_pending()?)
     }
 
-    /// Checkpoint and copy while authentication writes are excluded.
-    pub(crate) fn snapshot_copy(&self, out: &mut std::fs::File) -> Result<()> {
-        let _guard = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn snapshot_copy_cancellable(
+        &self,
+        out: &mut std::fs::File,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let _guard = loop {
+            if stop.is_cancelled() {
+                return Err(Error::Io {
+                    path: self.path.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "snapshot cancelled",
+                    ),
+                });
+            }
+            match self.writes.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+            }
+        };
         self.db.checkpoint()?;
         let mut source = std::fs::File::open(&self.path).map_err(|source| Error::Io {
             path: self.path.display().to_string(),
             source,
         })?;
-        std::io::copy(&mut source, out).map_err(|source| Error::Io {
-            path: self.path.display().to_string(),
-            source,
-        })?;
+        let mut buf = [0u8; 65536];
+        loop {
+            if stop.is_cancelled() {
+                return Err(Error::Io {
+                    path: self.path.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "snapshot cancelled",
+                    ),
+                });
+            }
+            let n = std::io::Read::read(&mut source, &mut buf).map_err(|source| Error::Io {
+                path: self.path.display().to_string(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(out, &buf[..n]).map_err(|source| Error::Io {
+                path: "snapshot staging".into(),
+                source,
+            })?;
+        }
         Ok(())
     }
 

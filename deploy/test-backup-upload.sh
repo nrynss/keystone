@@ -5,8 +5,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 name=$(date -u +%Y%m%dT%H%M%SZ)
 incomplete=$(date -u -d "1 second ago" +%Y%m%dT%H%M%SZ)
-mkdir -p "$tmp/bin" "$tmp/backups/$name" "$tmp/backups/$incomplete"
+eligible=$(date -u -d "23 hours ago" +%Y%m%dT%H%M%SZ)
+stale=$(date -u -d "25 hours ago" +%Y%m%dT%H%M%SZ)
+mkdir -p "$tmp/bin" "$tmp/backups/$name" "$tmp/backups/$incomplete" "$tmp/backups/$eligible" "$tmp/backups/$stale"
 printf '{}' > "$tmp/backups/$name/manifest.json"
+printf '{}' > "$tmp/backups/$eligible/manifest.json"
+printf '{}' > "$tmp/backups/$stale/manifest.json"
 printf 'student data' > "$tmp/backups/$name/student.rl"
 printf 'incomplete' > "$tmp/backups/$incomplete/student.rl"
 cat > "$tmp/bin/curl" <<'MOCK'
@@ -37,13 +41,12 @@ export BACKUP_ENABLED=0
 if "$repo/deploy/backup-upload.sh"; then echo 'disabled upload was accepted' >&2; exit 1; fi
 export BACKUP_ENABLED=1
 "$repo/deploy/backup-upload.sh"
-[[ $(wc -l < "$CALLS") == 1 ]]
+[[ $(wc -l < "$CALLS") == 2 ]]
 tar -tf "$UPLOAD" | grep -q "$name/student.rl"
-mkdir -p "$tmp/backups/20000101T000000Z"
-printf '{}' > "$tmp/backups/20000101T000000Z/manifest.json"
+! grep -q "$stale" "$CALLS"
 export HEAD_STATUS=200
 "$repo/deploy/backup-upload.sh"
-[[ $(wc -l < "$CALLS") == 1 ]]
+[[ $(wc -l < "$CALLS") == 2 ]]
 export HEAD_STATUS=403
 if "$repo/deploy/backup-upload.sh"; then echo 'expected HEAD failure' >&2; exit 1; fi
 export R2_ENDPOINT=https://abc.r2.cloudflarestorage.com

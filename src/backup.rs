@@ -13,6 +13,11 @@ use crate::mcp::auth::{Auth, COMMIT};
 use crate::store::{StoreManager, validate_student_id};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+static RESTORE_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn snapshot_cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "snapshot cancelled")
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
@@ -37,11 +42,20 @@ struct Entry {
 }
 
 fn digest(path: &Path) -> Result<(u64, String)> {
+    digest_with_cancel(path, None)
+}
+fn digest_with_cancel(
+    path: &Path,
+    stop: Option<&CancellationToken>,
+) -> Result<(u64, String)> {
     let mut f = File::open(path)?;
     let mut hash = Sha256::new();
     let mut size = 0;
     let mut buf = [0u8; 65536];
     loop {
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return Err(snapshot_cancelled().into());
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -79,6 +93,60 @@ fn private_new_file(path: &Path) -> io::Result<File> {
 }
 fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
+}
+fn publish_no_replace(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in restore path"))?;
+        let target = std::ffi::CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in restore path"))?;
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in restore path"))?;
+        let target = std::ffi::CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in restore path"))?;
+        let result = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (source, target);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace restore publication requires Linux",
+        ))
+    }
 }
 fn timestamp() -> String {
     jiff::Timestamp::now()
@@ -119,7 +187,7 @@ fn valid_path(name: &str) -> bool {
     name.strip_suffix(".rl")
         .is_some_and(|id| validate_student_id(id).is_ok())
 }
-fn stage<F>(dir: &Path, name: &str, copy: F) -> Result<Entry>
+fn stage<F>(dir: &Path, name: &str, stop: &CancellationToken, copy: F) -> Result<Entry>
 where
     F: FnOnce(&mut File) -> Result<()>,
 {
@@ -129,9 +197,15 @@ where
     let temp = target.with_extension("rl.tmp");
     let mut out = private_new_file(&temp)?;
     copy(&mut out)?;
+    if stop.is_cancelled() {
+        return Err(snapshot_cancelled().into());
+    }
     out.sync_all()?;
     drop(out);
-    let (size, sha256) = digest(&temp)?;
+    let (size, sha256) = digest_with_cancel(&temp, Some(stop))?;
+    if stop.is_cancelled() {
+        return Err(snapshot_cancelled().into());
+    }
     fs::rename(&temp, &target)?;
     sync_dir(parent)?;
     Ok(Entry {
@@ -148,15 +222,59 @@ pub fn snapshot(
     root: &Path,
     keep: usize,
 ) -> Result<PathBuf> {
+    snapshot_with_cancel(manager, auth, root, keep, &CancellationToken::new())
+}
+
+fn root_writer_lock(root: &Path, stop: &CancellationToken) -> Result<File> {
+    let path = root.join(".snapshot.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err("snapshot lock is not a regular file".into());
+    }
+    file.sync_all()?;
+    sync_dir(root)?;
+    loop {
+        if stop.is_cancelled() {
+            return Err(snapshot_cancelled().into());
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+pub fn snapshot_with_cancel(
+    manager: &StoreManager,
+    auth: Option<&Auth>,
+    root: &Path,
+    keep: usize,
+    stop: &CancellationToken,
+) -> Result<PathBuf> {
     if keep == 0 {
         return Err("backup retention must be at least one".into());
     }
     private_dir(root, true)?;
+    let _root_lock = root_writer_lock(root, stop)?;
+    if stop.is_cancelled() {
+        return Err(snapshot_cancelled().into());
+    }
     clean_staging(root)?;
     let name = timestamp();
     let dir = root.join(name);
     private_dir(&dir, false)?; // never overwrite an earlier snapshot
-    let result = snapshot_into(manager, auth, root, keep, &dir);
+    let result = snapshot_into(manager, auth, root, keep, &dir, stop);
     if result.is_err() {
         // The directory name is ours and was created exclusively above. Remove plaintext
         // remnants on every failure so interrupted runs cannot accumulate private data.
@@ -172,9 +290,16 @@ fn snapshot_into(
     root: &Path,
     keep: usize,
     dir: &Path,
+    stop: &CancellationToken,
 ) -> Result<PathBuf> {
+    // Orders the whole captured state against deletion, including auth rows and the final
+    // manifest rename. Acquired before enumeration; released only after publication.
+    // TODO: use StoreManager's global publication lease once account deletion exposes it.
     let mut files = Vec::new();
     for student in manager.students()? {
+        if stop.is_cancelled() {
+            return Err(snapshot_cancelled().into());
+        }
         // The lifecycle lease spans the marker checks and file copy. Deletion may publish its
         // marker without the lease, but cannot unlink or clear it until this copy is finished.
         let _lifecycle = manager.lifecycle_read_lease(&student)?;
@@ -184,8 +309,8 @@ fn snapshot_into(
         let Some(store) = manager.existing_store(&student)? else {
             return Err("student disappeared during snapshot".into());
         };
-        files.push(stage(dir, &format!("{student}.rl"), |out| {
-            store.snapshot_copy(out)?;
+        files.push(stage(dir, &format!("{student}.rl"), stop, |out| {
+            store.snapshot_copy_cancellable(out, stop)?;
             Ok(())
         })?);
         if manager.deletion_pending(&student)? {
@@ -193,10 +318,16 @@ fn snapshot_into(
         }
     }
     if let Some(auth) = auth {
-        files.push(stage(dir, ".auth/auth.rl", |out| {
-            auth.store().snapshot_copy(out)?;
+        if stop.is_cancelled() {
+            return Err(snapshot_cancelled().into());
+        }
+        files.push(stage(dir, ".auth/auth.rl", stop, |out| {
+            auth.store().snapshot_copy_cancellable(out, stop)?;
             Ok(())
         })?);
+    }
+    if stop.is_cancelled() {
+        return Err(snapshot_cancelled().into());
     }
     let manifest = Manifest {
         format: 1,
@@ -264,7 +395,12 @@ pub fn restore(snapshot: &Path, target: &Path) -> Result<()> {
         .file_name()
         .ok_or("restore target has no name")?
         .to_string_lossy();
-    let scratch = parent.join(format!(".{name}.restore-{}", timestamp()));
+    let scratch = parent.join(format!(
+        ".{name}.restore-{}-{}-{}",
+        timestamp(),
+        std::process::id(),
+        RESTORE_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     private_dir(&scratch, false)?;
     let result = restore_into(snapshot, &scratch);
     if let Err(e) = result {
@@ -272,11 +408,15 @@ pub fn restore(snapshot: &Path, target: &Path) -> Result<()> {
         return Err(e);
     }
     // Publication is a single same-filesystem rename after every member was checked and synced.
-    if let Err(e) = fs::rename(&scratch, target) {
+    if let Err(e) = publish_no_replace(&scratch, target) {
         let _ = fs::remove_dir_all(&scratch);
         return Err(e.into());
     }
-    sync_dir(parent)?;
+    if let Err(e) = sync_dir(parent) {
+        let _ = fs::remove_dir_all(target);
+        let _ = sync_dir(parent);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -354,8 +494,9 @@ impl Scheduler {
                 let manager = manager.clone();
                 let auth = auth.clone();
                 let root = root.clone();
+                let stop = stopped.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    snapshot(&manager, auth.as_deref(), &root, keep)
+                    snapshot_with_cancel(&manager, auth.as_deref(), &root, keep, &stop)
                 })
                 .await;
                 let mut s = status
@@ -382,16 +523,19 @@ impl Scheduler {
         });
         Self { stop, task }
     }
-    pub async fn stop(self) {
+    pub fn request_stop(&self) {
         self.stop.cancel();
+    }
+    pub async fn stop(self) {
+        self.request_stop();
         let mut task = self.task;
-        if tokio::time::timeout(Duration::from_secs(30), &mut task)
+        if tokio::time::timeout(Duration::from_secs(5), &mut task)
             .await
             .is_err()
         {
             task.abort();
             let _ = task.await;
-            tracing::warn!("snapshot scheduler did not stop within 30s; cancellation requested");
+            tracing::warn!("snapshot scheduler did not stop within 5s; cancellation requested");
         }
     }
 }

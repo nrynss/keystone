@@ -29,20 +29,38 @@ fi
 exit 0
 MOCK
 chmod +x "$tmp/bin/"*
+assert_present() {
+  local pattern=$1 file=$2
+  if grep -qx -- "$pattern" "$file"; then return 0; else
+    local status=$?
+    echo "expected '$pattern' in $file (grep status $status)" >&2
+    exit 1
+  fi
+}
+assert_absent() {
+  local pattern=$1 file=$2 status
+  if grep -qx -- "$pattern" "$file"; then
+    echo "unexpected '$pattern' in $file" >&2
+    exit 1
+  else
+    status=$?
+    [[ $status == 1 ]] || { echo "grep failed with status $status for $file" >&2; exit "$status"; }
+  fi
+}
 export PATH="$tmp/bin:$PATH" ENV_FILE="$tmp/env" DATA_DIR="$tmp/data" SECRETS_DIR="$tmp/secrets"
 export BACKUP_CONFIG="$tmp/config" BACKUP_DIR="$tmp/backups" IMAGE=mock DOCKER_CALLS="$tmp/calls" RUN_STATE="$tmp/state"
 export SUPPORT=yes
 "$repo/deploy/docker-run.sh" > /dev/null
-! grep -qx -- '--backup-dir' "$DOCKER_CALLS"
+assert_absent '--backup-dir' "$DOCKER_CALLS"
 printf 'BACKUP_ENABLED=1\nAGE_RECIPIENT=age1example\n' > "$BACKUP_CONFIG"
 rm -f "$RUN_STATE"
 "$repo/deploy/docker-run.sh" > /dev/null
-grep -qx -- '--backup-dir' "$DOCKER_CALLS"
-grep -qx -- "$BACKUP_DIR:/backups" "$DOCKER_CALLS"
+assert_present '--backup-dir' "$DOCKER_CALLS"
+assert_present "$BACKUP_DIR:/backups" "$DOCKER_CALLS"
 [[ -d $BACKUP_DIR ]]
 export SUPPORT=no
 rm -f "$RUN_STATE"
 "$repo/deploy/docker-run.sh" > /dev/null
-! grep -qx -- '--backup-dir' "$DOCKER_CALLS"
+assert_absent '--backup-dir' "$DOCKER_CALLS"
 printf 'BACKUP_ENABLED=1\nBACKUP_ENABLED=0\n' > "$BACKUP_CONFIG"
 if "$repo/deploy/docker-run.sh" > /dev/null 2>&1; then echo 'duplicate opt-in was accepted' >&2; exit 1; fi
