@@ -124,6 +124,23 @@ test.beforeEach(() => {
   noReferrer = false;
 });
 
+test("the auth page mobile navigation supports Enter, Escape, focus return and link selection", async () => {
+  const page = await newPage();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`${base}/auth/login`);
+  const summary = page.locator(".top-menu summary");
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".top-menu")).toHaveAttribute("open", "");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".top-menu")).not.toHaveAttribute("open", "");
+  await expect(summary).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.getByRole("link", { name: "Built on Relate" }).click();
+  await expect(page).toHaveURL(/\/relate$/);
+  await page.context().close();
+});
+
 async function newPage(): Promise<Page> {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   return context.newPage();

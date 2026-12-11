@@ -212,6 +212,11 @@ button {
   font: inherit;
   color: inherit;
 }
+button, .btn { border:1px solid var(--line); border-radius:var(--radius-control); padding:.55rem .9rem; background:var(--surface); color:var(--text); font-weight:600; }
+.btn { display:inline-block; padding:.65rem 1rem; text-decoration:none; font-weight:650; }
+.btn.primary, button.primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+.btn.secondary, button.secondary { background:var(--surface); color:var(--text); border-color:var(--line); }
+.btn.quiet, button.quiet { background:transparent; color:var(--accent); border-color:transparent; }
 
 .num {
   font-family: var(--font-numeric);

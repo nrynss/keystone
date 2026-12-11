@@ -93,6 +93,7 @@ for (const scheme of ["light", "dark"] as const) {
         await page.goto(`${base}${path}`);
         await expect(page.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
         await expectNoSeriousAxe(page);
+        await expectUniqueLandmarks(page);
         await page.context().close();
       });
     }
@@ -220,7 +221,30 @@ test("the tool reference on /help lists every tool, and the landing page expands
     await expect(page.locator(`#tools td.num`, { hasText: name }).first()).toBeVisible();
   }
   await expect(page.locator("#tools td:first-child .tool-mode")).toHaveCount(await page.locator("#tools tbody tr").count());
+  for (const [name, mode] of [["at_risk", "Read-only"], ["add_concepts", "Writes"], ["due_for_review", "Writes"]]) {
+    await expect(page.locator("#tools tbody tr").filter({ hasText: name }).locator(".tool-mode")).toHaveText(mode);
+  }
   await expectUniqueLandmarks(page);
+  await page.context().close();
+});
+
+test("the mobile navigation opens by keyboard, returns focus on Escape, and focuses hash targets", async () => {
+  const page = await themedPage("light", 375);
+  await page.goto(`${base}/`);
+  const menu = page.getByRole("button", { name: "Sections menu" });
+  await menu.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("navigation", { name: "Sections" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(menu).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.getByRole("link", { name: "Connect", exact: true }).click();
+  await expect(page).toHaveURL(/#connect$/);
+  await expect(page.locator("#connect")).toBeFocused();
+  await expect(page.locator('nav[aria-label="Sections"] a[href="/#connect"]')).toHaveAttribute("aria-current", "location");
+  await expect(page.getByRole("navigation", { name: "Sections" })).toBeHidden();
   await page.context().close();
 });
 

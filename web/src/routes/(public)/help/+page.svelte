@@ -399,7 +399,7 @@
     font-size: 0.82rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    max-width: var(--prose-width);
+    max-width: none;
   }
   .table-wrap {
     overflow-x: auto;
@@ -418,7 +418,8 @@
     vertical-align: top;
     overflow-wrap: anywhere;
   }
-  .tools th:first-child, .tools td:first-child { white-space: nowrap; overflow-wrap: normal; }
+  .tools th { white-space: nowrap; }
+  .tools td:first-child { white-space: nowrap; overflow-wrap: normal; }
   .tool-mode { display:block; font:600 .7rem var(--font-ui); color:var(--dim); }
   .tools td:nth-child(2) { min-width: 20rem; }
   .tools td:nth-child(3) { min-width: 15rem; }

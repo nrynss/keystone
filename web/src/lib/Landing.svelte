@@ -87,8 +87,6 @@
   .eyebrow { color:var(--accent); font-weight:700; font-size:.85rem; text-transform:uppercase; letter-spacing:.08em; }
   .small { font-size:.9rem; color:var(--dim); }
   .actions { display:flex; flex-wrap:wrap; gap:.75rem; margin:1.5rem 0; }
-  .btn { display:inline-block; border:1px solid var(--line); border-radius:var(--radius-control); padding:.65rem 1rem; color:var(--text); background:var(--surface); font-weight:650; text-decoration:none; }
-  .btn.primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
   .visual, .steps article, .clients a { border:1px solid var(--line); border-radius:var(--radius-panel); background:var(--surface); padding:1.5rem; min-width:0; }
   .steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1rem; margin-top:1.5rem; }
   .steps span { color:var(--accent); font-weight:700; }

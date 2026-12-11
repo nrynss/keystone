@@ -11,6 +11,14 @@
   function menuKeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && menuOpen) { menuOpen = false; menuButton?.focus(); }
   }
+  function navClick(event: MouseEvent) {
+    menuOpen = false;
+    const url = new URL((event.currentTarget as HTMLAnchorElement).href);
+    if (url.pathname === pathname && url.hash) {
+      const target = document.querySelector<HTMLElement>(url.hash);
+      if (target) { target.tabIndex = -1; target.focus({ preventScroll: true }); }
+    }
+  }
 
   // A single trailing slash is the same page (the server allows /help/ and /privacy/ too).
   const pathname = $derived(
@@ -68,12 +76,12 @@
   <div class="mobile-nav">
     <button bind:this={menuButton} type="button" aria-label="Sections menu" aria-expanded={menuOpen} onclick={() => menuOpen = !menuOpen}>Menu</button>
     <nav aria-label="Sections" class:open={menuOpen}>
-      <a onclick={() => menuOpen = false} aria-current={pathname === "/" && page.url.hash === "#how-it-works" ? "location" : undefined} href="/#how-it-works">How it works</a>
-      <a onclick={() => menuOpen = false} aria-current={pathname === "/" && page.url.hash === "#connect" ? "location" : undefined} href="/#connect">Connect</a>
-      <a onclick={() => menuOpen = false} href="/relate" aria-current={pathname === "/relate" ? "page" : undefined}>Built on Relate</a>
-      <a onclick={() => menuOpen = false} href="/help" aria-current={pathname === "/help" ? "page" : undefined}>Help</a>
-      <a onclick={() => menuOpen = false} href="/privacy" aria-current={pathname === "/privacy" ? "page" : undefined}>Privacy</a>
-      <a onclick={() => menuOpen = false} href={REPO_URL}>GitHub</a>
+      <a onclick={navClick} aria-current={pathname === "/" && page.url.hash === "#how-it-works" ? "location" : undefined} href="/#how-it-works">How it works</a>
+      <a onclick={navClick} aria-current={pathname === "/" && page.url.hash === "#connect" ? "location" : undefined} href="/#connect">Connect</a>
+      <a onclick={navClick} href="/relate" aria-current={pathname === "/relate" ? "page" : undefined}>Built on Relate</a>
+      <a onclick={navClick} href="/help" aria-current={pathname === "/help" ? "page" : undefined}>Help</a>
+      <a onclick={navClick} href="/privacy" aria-current={pathname === "/privacy" ? "page" : undefined}>Privacy</a>
+      <a onclick={navClick} href={REPO_URL}>GitHub</a>
     </nav>
   </div>
   <span class="spacer"></span>
@@ -84,7 +92,7 @@
     {#if probe.name}
       <span class="who">{probe.name}</span>
     {/if}
-    <a class="sign-in" href={`/students/${encodeURIComponent(probe.student)}`} aria-current={page.url.pathname.startsWith(`/students/${encodeURIComponent(probe.student)}`) ? "page" : undefined}>My dashboard</a>
+    <a class="sign-in" href={`/students/${encodeURIComponent(probe.student)}`} aria-current={pathname === `/students/${encodeURIComponent(probe.student)}` ? "page" : undefined}>My dashboard</a>
   {/if}
 </header>
 
