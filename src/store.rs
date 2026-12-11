@@ -177,6 +177,8 @@ pub struct Store {
     db: Database,
     meta: Meta,
     gate: Arc<ConnectionGate>,
+    // Held until the database closes, including eviction and shutdown.
+    _lifecycle: std::fs::File,
 }
 
 impl Store {
@@ -341,6 +343,30 @@ impl StoreManager {
         Ok(ids)
     }
 
+    /// Cross-manager lifecycle lock, separate from the Relate file so it stays held while the
+    /// database is closed and unlinked. Lock files are stable and must never be removed.
+    fn lifecycle_lock(&self, student: &str) -> Result<std::fs::File> {
+        validate_student_id(student)?;
+        let dir = self.dir.join(".lifecycle");
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        file.try_lock().map_err(|source| match source {
+            std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+            std::fs::TryLockError::Error(source) => io(source),
+        })?;
+        Ok(file)
+    }
+
     fn deletion_dir(&self) -> PathBuf {
         self.dir.join(".deletions")
     }
@@ -415,7 +441,9 @@ impl StoreManager {
             return Err(Error::StoreInUse);
         }
         *guard = None;
-        // Probe Relate ownership before removing an uncached store: another process may hold it.
+        // The stable lifecycle lock excludes other StoreManagers through unlink. Probe Relate as
+        // well for an owner that bypassed StoreManager (e.g. an older Keystone binary).
+        let _lifecycle = self.lifecycle_lock(student)?;
         if is_regular_file(&path) {
             let probe = Database::open(path.to_string_lossy().as_ref()).map_err(|e| {
                 if matches!(e.unlocated(), relate::Error::Locked(_)) {
@@ -650,6 +678,11 @@ impl StoreManager {
             self.forget_if_idle(student, &slot);
             return Err(Error::StoreQuota);
         }
+        let lifecycle = self.lifecycle_lock(student)?;
+        // A different manager may have created the marker while we waited for admission.
+        if self.deletion_pending(student)? {
+            return Err(Error::AccountDeleting);
+        }
         let existed = std::fs::symlink_metadata(&path).is_ok();
         let (db, meta) = match schema::open_with_limit(
             &path,
@@ -680,6 +713,7 @@ impl StoreManager {
             db,
             meta,
             gate: Arc::default(),
+            _lifecycle: lifecycle,
         });
         *guard = Some(store.clone());
         Ok(Some(store))

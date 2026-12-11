@@ -108,7 +108,7 @@ fn eviction_and_reopen_keep_data() {
     for (i, id) in ids.iter().enumerate().rev() {
         assert_eq!(count_probes(&m, id), (i % 3) as i64 + 1, "{id}");
     }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 50);
+    assert_eq!(m.students().unwrap().len(), 50);
 }
 
 #[test]
@@ -466,7 +466,15 @@ fn a_store_that_cannot_be_created_leaves_nothing_behind() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert!(left.is_empty(), "{left:?}");
+    // Lifecycle locks are stable empty coordination files, not student stores, and cannot
+    // be unlinked safely while another process might hold or wait on one.
+    assert_eq!(left, vec![std::ffi::OsString::from(".lifecycle")]);
+    assert_eq!(
+        std::fs::metadata(dir.path().join(".lifecycle/kol"))
+            .unwrap()
+            .len(),
+        0
+    );
     assert!(m.students().unwrap().is_empty());
     assert!(m.existing_store("kol").unwrap().is_none());
     assert_eq!(m.cached(), 0);
