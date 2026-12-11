@@ -44,10 +44,7 @@ struct Entry {
 fn digest(path: &Path) -> Result<(u64, String)> {
     digest_with_cancel(path, None)
 }
-fn digest_with_cancel(
-    path: &Path,
-    stop: Option<&CancellationToken>,
-) -> Result<(u64, String)> {
+fn digest_with_cancel(path: &Path, stop: Option<&CancellationToken>) -> Result<(u64, String)> {
     let mut f = File::open(path)?;
     let mut hash = Sha256::new();
     let mut size = 0;
@@ -294,7 +291,15 @@ fn snapshot_into(
 ) -> Result<PathBuf> {
     // Orders the whole captured state against deletion, including auth rows and the final
     // manifest rename. Acquired before enumeration; released only after publication.
-    // TODO: use StoreManager's global publication lease once account deletion exposes it.
+    let _publication = manager
+        .snapshot_publication_read_lease_cancellable(stop)
+        .map_err(|error| {
+            if stop.is_cancelled() {
+                Box::new(snapshot_cancelled()) as Box<dyn std::error::Error + Send + Sync>
+            } else {
+                Box::new(error) as Box<dyn std::error::Error + Send + Sync>
+            }
+        })?;
     let mut files = Vec::new();
     for student in manager.students()? {
         if stop.is_cancelled() {
@@ -533,9 +538,13 @@ impl Scheduler {
             .await
             .is_err()
         {
-            task.abort();
+            // Do not detach the spawn_blocking capture: StoreManager shutdown must not race it.
+            // Every wait and streaming step is cancellation-aware, so this is only a diagnostic
+            // threshold for slow local checkpoints or filesystem syncs.
+            tracing::warn!(
+                "snapshot scheduler still unwinding after cancellation; waiting for capture to release stores"
+            );
             let _ = task.await;
-            tracing::warn!("snapshot scheduler did not stop within 5s; cancellation requested");
         }
     }
 }

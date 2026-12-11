@@ -194,6 +194,68 @@ fn second_writer_cannot_clean_an_active_snapshot_stage() {
     );
 }
 
+#[test]
+fn deletion_publication_lease_waits_for_complete_snapshot_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager =
+        Arc::new(StoreManager::new(tmp.path().join("data"), 1, StoreConfig::default()).unwrap());
+    let store = manager.store("ann").unwrap();
+    let connection = store.connect().unwrap();
+    let root = tmp.path().join("backups");
+    let snapshot_manager = manager.clone();
+    let snapshot_root = root.clone();
+    let (snapshot_tx, snapshot_rx) = mpsc::channel();
+    let snapshot = std::thread::spawn(move || {
+        snapshot_tx
+            .send(backup::snapshot(
+                &snapshot_manager,
+                None,
+                &snapshot_root,
+                14,
+            ))
+            .unwrap();
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let staged = std::fs::read_dir(&root).ok().is_some_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| entry.path().join("ann.rl.tmp").exists())
+        });
+        if staged {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshot did not reach staged copy"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deletion_manager = manager.clone();
+    let (deletion_tx, deletion_rx) = mpsc::channel();
+    let deletion = std::thread::spawn(move || {
+        let lease = deletion_manager
+            .snapshot_publication_delete_lease()
+            .unwrap();
+        deletion_tx.send(lease).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        deletion_rx.try_recv().is_err(),
+        "deletion must wait for snapshot publication"
+    );
+    drop(connection);
+    let snapshot_path = snapshot_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(snapshot_path.join("manifest.json").is_file());
+    let deletion_lease = deletion_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(deletion_lease);
+    snapshot.join().unwrap();
+    deletion.join().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn restore_refuses_a_dangling_symlink_target() {
