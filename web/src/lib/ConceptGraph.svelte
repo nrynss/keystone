@@ -103,8 +103,8 @@
   {#if !compact}
   <p class="explanation">
     Read left to right: learn this, then that. Arrows point from a topic to the topics that need
-    it next. Colour shows progress — see the key — and hovering a topic highlights what it needs
-    first and what needs it. A red ring means worth rechecking: a topic it needs first needs
+    it next. Colour shows progress — see the key{#if interactive} — and hovering a topic highlights
+    what it needs first and what needs it{/if}. A red ring means worth rechecking: a topic it needs first needs
     practice again.
   </p>
   <div class="legend" aria-label="Map key">

@@ -111,11 +111,13 @@ test("the landing page carries the connect guides with honest statuses and a wor
   await page.goto(`${base}/`);
   await expect(page.getByRole("heading", { name: "Your study guide, inside the AI you already use." })).toBeVisible();
 
-  // The hero is a real sample map, with no placeholder or invented embed.
+  // The hero is a real sample map, with no placeholder or embedded player.
   await expect(page.locator(".hero-graph svg")).toBeVisible();
   await expect(page.getByText("Demo video — coming soon")).toHaveCount(0);
   await expect(page.locator("iframe")).toHaveCount(0);
-  await expect(page.locator('a[href*="youtube"]')).toHaveCount(0);
+  // The demo video is a plain link to the real upload, never an embedded player.
+  await expect(page.locator('a[href*="youtube"]')).toHaveCount(1);
+  await expect(page.locator('a[href*="youtube"]')).toHaveAttribute("href", "https://www.youtube.com/watch?v=QgnVWNNPsdo");
 
   // Anchor navigation reaches Connect.
   await page.getByRole("link", { name: "Connect to your AI" }).first().click();

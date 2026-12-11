@@ -4,7 +4,8 @@
 //!
 //! The pages wear the dashboard's dress (`docs/design/landing-page.md`): the token values from
 //! `web/src/app.css`, copied here because a server-rendered page may load nothing from elsewhere,
-//! light and dark by the browser's own `prefers-color-scheme` (no theme switch of their own), and
+//! light and dark by the browser's `prefers-color-scheme` unless the student chose one on the
+//! dashboard (the same stored choice, and the same theme switch, restored before first paint), and
 //! the brand mark from `web/src/routes/+layout.svelte`, inline. Only token pairs the dashboard's
 //! contrast gate measures (`web/src/lib/theme.test.ts`) are drawn: text on ground, surface and
 //! sunken; dim on surface and raised; accent on surface; `on-accent` on accent; warn on
@@ -30,6 +31,14 @@ const STYLE: &str = ":root{color-scheme:light;--ground:#f3efe7;--surface:#fffdf8
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--ground:#151310;--surface:#1d1a16;\
 --raised:#25211c;--sunken:#100e0c;--line:#3d362c;--text:#efe9dd;--dim:#b3a994;\
 --accent:#e39a62;--on-accent:#1a120b;--warn:#dcae52;--warn-soft:#3b2f17;--stop:#e8827a}}\
+:root[data-theme=light]{color-scheme:light;--ground:#f3efe7;--surface:#fffdf8;--raised:#faf6ee;\
+--sunken:#e9e3d6;--line:#cfc6b2;--text:#1f1b16;--dim:#5a5247;--accent:#8c3f12;\
+--on-accent:#ffffff;--warn:#7a5000;--warn-soft:#f2e5c6;--stop:#a73530}\
+:root[data-theme=dark]{color-scheme:dark;--ground:#151310;--surface:#1d1a16;\
+--raised:#25211c;--sunken:#100e0c;--line:#3d362c;--text:#efe9dd;--dim:#b3a994;\
+--accent:#e39a62;--on-accent:#1a120b;--warn:#dcae52;--warn-soft:#3b2f17;--stop:#e8827a}\
+.theme{display:grid;place-items:center;width:2rem;height:2rem;padding:0;margin-left:.5rem;border:1px solid var(--line);\
+border-radius:var(--radius-control);background:var(--surface);color:var(--text);cursor:pointer;flex:none}\
 *{box-sizing:border-box}body{margin:0;background:var(--ground);color:var(--text);\
 font-family:var(--font-ui);font-size:16px;line-height:1.5;padding:1rem .75rem}\
 .panel{max-width:36rem;margin:1.5rem auto;background:var(--surface);border:1px solid var(--line);\
@@ -81,7 +90,18 @@ var h=document.querySelector('.top'),b=document.querySelector('.top-menu-toggle'
 function close(){h.classList.remove('nav-open');b.setAttribute('aria-expanded','false')}\
 b.addEventListener('click',function(){var o=b.getAttribute('aria-expanded')==='true';if(o)close();else{h.classList.add('nav-open');b.setAttribute('aria-expanded','true')}});\
 h.addEventListener('keydown',function(e){if(e.key==='Escape'&&b.getAttribute('aria-expanded')==='true'){close();b.focus()}});\
-n.querySelectorAll('a').forEach(function(a){a.addEventListener('click',close)})}";
+n.querySelectorAll('a').forEach(function(a){a.addEventListener('click',close)})}\
+var tb=document.querySelector('.theme');if(tb){var K='chaaya-theme',d=document.documentElement;\
+function mode(){var m=null;try{m=localStorage.getItem(K)}catch(e){}return m==='light'||m==='dark'?m:'system'}\
+function show(){var m=mode();tb.setAttribute('aria-label','Theme: '+m+'. Change theme');tb.title='Theme: '+m+'. Click to cycle system, light and dark.'}\
+show();tb.addEventListener('click',function(){var sys=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light',opp=sys==='dark'?'light':'dark',m=mode(),\
+nx=m==='system'?opp:m===opp?sys:'system';try{if(nx==='system')localStorage.setItem(K,'system');else localStorage.setItem(K,nx)}catch(e){}\
+if(nx==='system')delete d.dataset.theme;else d.dataset.theme=nx;show()})}";
+
+/// Restores the theme chosen on the dashboard (`@nrynss/chaaya`'s `themeScript`, same storage
+/// key) before first paint, so a student who picked dark there does not land on a light page.
+const THEME_HEAD: &str = "(function(){var m=null;try{m=localStorage.getItem(\"chaaya-theme\")}catch(e){}\
+if(m===\"light\"||m===\"dark\"){document.documentElement.dataset.theme=m}})()";
 
 fn csp_hash(s: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(s.as_bytes())))
@@ -125,11 +145,13 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{} - Keystone</title><style>{STYLE}</style></head><body>\
+         <title>{} - Keystone</title><script>{THEME_HEAD}</script><style>{STYLE}</style></head><body>\
          <header class=\"top\">{BRAND}<button class=\"top-menu-toggle\" type=\"button\" aria-expanded=\"false\" aria-controls=\"auth-nav\">Menu</button><nav id=\"auth-nav\" aria-label=\"Main\">\
          <a href=\"/#how-it-works\">How it works</a><a href=\"/#connect\">Connect</a>\
          <a href=\"/relate\">Built on Relate</a><a href=\"/help\">Help</a><a href=\"/privacy\">Privacy</a>\
-         <a href=\"https://github.com/nrynss/keystone\">GitHub</a>{sign_in}</nav></header>\
+         <a href=\"https://github.com/nrynss/keystone\">GitHub</a>{sign_in}</nav><button class=\"theme\" type=\"button\" aria-label=\"Change theme\">\
+<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" aria-hidden=\"true\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">\
+<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 3.5a8.5 8.5 0 0 1 0 17z\" fill=\"currentColor\"/></svg></button></header>\
          <main class=\"panel\">{body}</main>\
          <script>{SCRIPT}</script></body></html>",
         esc(title),
@@ -140,9 +162,10 @@ fn page(status: StatusCode, title: &str, body: &str, form_action: &str) -> Respo
         }
     );
     let csp = format!(
-        "default-src 'none'; style-src {}; script-src {}; form-action {form_action}; \
+        "default-src 'none'; style-src {}; script-src {} {}; form-action {form_action}; \
          frame-ancestors 'none'; base-uri 'none'",
         csp_hash(STYLE),
+        csp_hash(THEME_HEAD),
         csp_hash(SCRIPT)
     );
     let mut res = (status, html).into_response();
@@ -883,13 +906,16 @@ mod tests {
                 .unwrap();
             assert_eq!(style, STYLE, "{name}");
             assert!(csp.contains(&csp_hash(style)), "{name}: {csp}");
-            let script = body
+            // Two scripts: the theme restore in the head, then the page script.
+            let scripts: Vec<&str> = body
                 .split("<script>")
-                .nth(1)
-                .and_then(|b| b.split("</script>").next())
-                .unwrap();
-            assert_eq!(script, SCRIPT, "{name}");
-            assert!(csp.contains(&csp_hash(script)), "{name}: {csp}");
+                .skip(1)
+                .filter_map(|b| b.split("</script>").next())
+                .collect();
+            assert_eq!(scripts, [THEME_HEAD, SCRIPT], "{name}");
+            for script in scripts {
+                assert!(csp.contains(&csp_hash(script)), "{name}: {csp}");
+            }
         }
     }
 

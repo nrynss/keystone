@@ -11,7 +11,9 @@ Files follow docs/design/landing-page.md section 8:
   used as clip posters and as the `<picture>` stills;
 - total media in this directory at most 25 MB: `npm run build` runs
   `scripts/check-media.mjs`, which fails past those budgets;
-- the full demo video is hosted externally, never shipped in the binary.
+- the full demo video is hosted externally, never shipped in the binary: the landing page links to
+  it on YouTube with `demo-video-poster.avif`/`.webp` (1280×720, the video's thumbnail), and embeds
+  no player.
 
 Dark only: the shoot captured the dark theme alone, so each screenshot ships as a single
 dark variant that both light and dark themes use. No light versions are faked; replace the
