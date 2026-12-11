@@ -44,12 +44,11 @@
   <p>
     Stored separately from study records.{#if config.github}{' '}For a GitHub account: GitHub's numeric user id (which
     never changes), your latest GitHub login and profile name, and your first and last sign-in.{/if}{#if config.email}{' '}For an email account: your normalised address (lower-cased; the email itself is sent to the address as you
-    typed it), and your first and last sign-in. The address is kept so that a deletion
-    confirmation can be sent to it; it is not used for anything else, and no mailing is ever sent.
+    typed it), and your first and last sign-in. The address is kept for account identification and deletion confirmation.
     An address that asks for a code but never completes a sign-in is not stored: only a record
     keyed by a hash of that sign-in attempt is kept, holding a hash of the code and your account
     id (which is itself a hash of the address) — never the address itself in that record — and it
-    expires.{/if}
+    expires within about 20 minutes.{/if}
   </p>
   {#if config.email}
     <p>
@@ -69,7 +68,9 @@
 
   <h3>Logs</h3>
   <p>
-    The server logs to its own console (start-up lines, errors, and refused requests). At the
+    The server logs to its own console (start-up lines, errors, and refused requests). Email account
+    IDs in logs are unsalted SHA-256 hashes of lower-cased addresses: someone who knows an address
+    can match it to its log lines. At the
     default log level, logs never carry answer keys. Protocol-level debug logging is off unless
     whoever runs the server turns it on deliberately; it can include your answers.
   </p>
@@ -78,9 +79,11 @@
 <section aria-labelledby="where-h">
   <h2 id="where-h">Where it lives</h2>
   <p>
-    On the hosted server, study files live in the operator's data directory (one
+    The hosted server runs on a Hetzner server in Germany. The operator can read the raw study
+    and sign-in files and any backups, including answer keys. Study files live in the operator's data directory (one
     <span class="num">&lt;student-id&gt;.rl</span> file per student), and sign-in data in its own
-    separate file in the same directory tree. On your own machine, the same files are in the
+    separate <span class="num">.auth/auth.rl</span> file in the same directory tree, along with
+    sessions, clients, grants, tokens and pending email-code hashes. On your own machine, the same files are in the
     <span class="num">--data</span> directory you chose (by default <span class="num">data/</span>) —
     the file is the record, and it can be moved or inspected with the Relate command line.
   </p>
@@ -95,22 +98,23 @@
     after registering — or sooner if the cap on unused clients needs the space.
   </p>
   <p>
-    <em>
-      The backup schedule and restore testing are being finalised; until they are published, treat
-      the operator's copies of the data directory (including any backups) as able to read the raw
-      files, answer keys included.
-    </em>
+    The planned backup setup takes daily snapshots and keeps 14 locally. Encrypted off-box copies
+    are intended for a private Cloudflare R2 bucket in the EU with a 14-day expiry. Upload and a
+    restore from an off-box copy must still be verified on the hosted server before this protection
+    can be relied on. Backups include personal data and answer keys.
   </p>
 </section>
 
 <section aria-labelledby="deletion-h">
   <h2 id="deletion-h">Deleting your data</h2>
   <p>
-    There is no self-serve account deletion yet. To have your sign-in record and study file
-    deleted, contact the operator of the server you use — for the hosted server, that is whoever
-    runs keystone.nryn.dev (reach them through the <a href={REPO_URL}>project repository</a>). On a
-    server you run yourself, stop Keystone and delete the files in its data directory; that is the
-    whole record.
+    On the hosted server, choose “Delete my account” at the bottom of your dashboard and confirm
+    your identity as shown. This removes your study file and account, sessions, grants, tokens and
+    pending email codes from the live data, and signs you out. A later sign-in starts a fresh record.
+    Some internal usage-budget and lease records may remain after deletion. Older backups may retain
+    deleted data until they expire; restoring one may bring that data back.
+    The intended backup retention is 14 days, subject to the setup and verification described above.
+    On a server you run yourself, stop Keystone and delete the files in its data directory.
   </p>
   <p>
     Deleting an exported copy is the same either way: it is a file, and deleting the file deletes
