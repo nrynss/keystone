@@ -4924,3 +4924,33 @@ async fn account_delete_requires_session_csrf_and_exact_name() {
     assert!(dir.path().join("gh-101.rl").exists());
     p.server.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_delete_refuses_an_expired_cookie() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), HOST, |_, _| {}).await;
+    let browser = Browser::new(&p);
+    dashboard_login(&p, &browser, (111, "expired")).await;
+    p.server.manager().store("gh-111").unwrap();
+    let me: Json = browser
+        .get(&format!("{}/auth/me", p.base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    p.advance(7 * 86_400 + 1);
+    let response = browser
+        .post_form(
+            &format!("{}/auth/account/delete", p.base),
+            &[
+                ("csrf", me["csrf"].as_str().unwrap()),
+                ("confirmation", "expired"),
+            ],
+            Some(&p.base),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join(".deletions/gh-111").exists());
+    assert!(dir.path().join("gh-111.rl").exists());
+    p.server.shutdown().await.unwrap();
+}
