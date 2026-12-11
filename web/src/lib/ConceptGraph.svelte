@@ -1,7 +1,10 @@
 <script lang="ts">
   import type { ConceptSummary, Edge } from "./types";
   import { statusLabel, wrapLabel } from "./format";
-  let { concepts, edges, riskIds, student, selected }: { concepts: ConceptSummary[]; edges: Edge[]; riskIds: string[]; student: string; selected: string | null } = $props();
+  // `interactive` defaults to the dashboard behaviour (nodes link to the student's page).
+  // The landing page turns it off: its nodes are a picture of a sample guide, and a link
+  // would send a signed-out visitor to sign-in.
+  let { concepts, edges, riskIds, student, selected, interactive = true }: { concepts: ConceptSummary[]; edges: Edge[]; riskIds: string[]; student: string; selected: string | null; interactive?: boolean } = $props();
   const ROW_H = 170;
   const layout = $derived.by(() => {
     const depths = new Map(concepts.map(c => [c.id, 0]));
@@ -55,12 +58,21 @@
     <svg viewBox={`0 0 ${layout.width} ${layout.height}`} width={layout.width} height={layout.height} aria-label="Topic map, topics needed first on the left">
       {#each layout.lines as line}<line x1={line.to.x} y1={line.to.y} x2={line.from.x} y2={line.from.y} />{/each}
       {#each layout.nodes as node (node.id)}
-        <a href={`/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(node.id)}`} aria-label={nodeLabel(node)} aria-current={selected === node.id ? "true" : undefined} data-testid={`graph-node-${node.id}`} data-risk={risk.has(node.id)}>
+        {#snippet nodeBody()}
           <title>{nodeLabel(node)}</title>
           <circle class={`${node.status} ${risk.has(node.id) ? "risk" : ""}`} cx={node.x} cy={node.y} r={node.radius} />
           <text x={node.x} y={node.linesY} text-anchor="middle">{#each node.lines as line, i}<tspan x={node.x} dy={i === 0 ? 0 : 16}>{line}</tspan>{/each}</text>{" "}
           <text class:risk-label={risk.has(node.id)} class="status-label" x={node.x} y={node.linesY + node.lines.length * 16 + 4} text-anchor="middle">{risk.has(node.id) ? "worth rechecking" : statusLabel(node.status)}</text>
-        </a>
+        {/snippet}
+        {#if interactive}
+          <a href={`/students/${encodeURIComponent(student)}?concept=${encodeURIComponent(node.id)}`} aria-label={nodeLabel(node)} aria-current={selected === node.id ? "true" : undefined} data-testid={`graph-node-${node.id}`} data-risk={risk.has(node.id)}>
+            {@render nodeBody()}
+          </a>
+        {:else}
+          <g data-testid={`graph-node-${node.id}`} data-risk={risk.has(node.id)} aria-label={nodeLabel(node)}>
+            {@render nodeBody()}
+          </g>
+        {/if}
       {/each}
     </svg>
   </div>

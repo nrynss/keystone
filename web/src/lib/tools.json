@@ -1,0 +1,92 @@
+[
+  {
+    "name": "add_concepts",
+    "description": "Add concepts to the student's concept graph, each with the concepts it requires (prerequisites) and the materials it comes from. All or nothing; cycles are refused. Existing concepts are kept as they are. Similarity candidates are advisory; ask the student to confirm before merging or linking.",
+    "inputs": "1 to 100 topics, each with an id, a name, what it needs first, and where it came from",
+    "example": "Add fractions, ratios and percentages, with ratios needing fractions first."
+  },
+  {
+    "name": "add_material",
+    "description": "Record a study material (a syllabus, chapter or notes) that concepts come from. Adding an existing id again changes nothing.",
+    "inputs": "id, title, and the text or source (optional)",
+    "example": "Add this chapter as material, id ch1, with the text as its source."
+  },
+  {
+    "name": "add_questions",
+    "description": "Add questions that test concepts, with their answer keys. Kinds: mcq, numeric, short_exact (graded by Keystone, count as evidence) and free_text (graded by you, never evidence). Keys are stored and never shown until the question is answered. All or nothing.",
+    "inputs": "1 to 50 questions with their answer keys: multiple choice, numeric, short answer, or open answer",
+    "example": "Add a multiple-choice question for fractions."
+  },
+  {
+    "name": "at_risk",
+    "description": "Mastered concepts at risk because a prerequisite slipped (with the chain to it), and load-bearing concepts that are slipped or due.",
+    "inputs": "limit (optional)",
+    "example": "What is at risk?"
+  },
+  {
+    "name": "due_for_review",
+    "description": "Concepts due for review (mastered, review interval elapsed), most depended on first. Moves newly due concepts to due and lists them in newly_due. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
+    "inputs": "limit (optional)",
+    "example": "Keystone review: what is due today?"
+  },
+  {
+    "name": "get_question",
+    "description": "Get a question to ask the student: prompt, kind and options. Never returns the answer key.",
+    "inputs": "question_id",
+    "example": "Ask me the next fractions question."
+  },
+  {
+    "name": "grade_free_text",
+    "description": "Record your grade of a free_text answer against its rubric. Kept in the answer log, never counted as mastery evidence. Each answer is graded once.",
+    "inputs": "answer_id, correct (true or false)",
+    "example": "That open answer is good. Please record it as correct."
+  },
+  {
+    "name": "help",
+    "description": "Explain how Keystone works to the student, in plain words: how to start, the daily rhythm, how mastery is earned, the dashboard, and what to do about mistakes. Call this when the student asks how Keystone works, how to start, how mastery works, or what to do about a topic added by mistake. With no topic it returns the full guide; topics are start, daily, mastery, dashboard and mistakes. Read-only; it opens no store.",
+    "inputs": "topic (optional): start, daily, mastery, dashboard, mistakes",
+    "example": "How does Keystone work?"
+  },
+  {
+    "name": "link_concepts",
+    "description": "Link two related concepts without merging or changing prerequisites.",
+    "inputs": "source and target topic ids",
+    "example": "Link decimals and fractions as related topics."
+  },
+  {
+    "name": "merge_concepts",
+    "description": "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state.",
+    "inputs": "source and target topic ids",
+    "example": "Merge the duplicate topic into the right one."
+  },
+  {
+    "name": "next_to_study",
+    "description": "What to study next: concepts whose prerequisites are mastered, most urgent first (slipped, due, then most depended on), each with Keystone's explanation. Also moves mastered concepts whose review interval has elapsed to due. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
+    "inputs": "limit (optional)",
+    "example": "What should I study next, and why?"
+  },
+  {
+    "name": "progress",
+    "description": "A summary of the student's progress: concepts per rung, questions, answers (Keystone-graded and model-graded), and review counts. On a record with no topics yet it also carries a getting_started block explaining how to begin.",
+    "inputs": "none",
+    "example": "Show my progress."
+  },
+  {
+    "name": "recall",
+    "description": "Find what the student means and what may be behind it: concepts matching the text (by meaning and by keyword) and their prerequisites, walked through the concept graph, ranked half on how weak and load-bearing each is (status, recent slips, dependents) and half on how well it matches. Each result says why it is there: a direct hit, or a prerequisite of a hit at some depth. Read-only.",
+    "inputs": "text, with limit and depth optional",
+    "example": "What am I stuck on? I am confused about ratios."
+  },
+  {
+    "name": "submit_answer",
+    "description": "Submit the student's answer exactly as given. Keystone grades mcq, numeric and short_exact answers, records them, and returns whether it was correct, the key (now that it is answered) and the mastery change. A free_text answer is recorded ungraded with its rubric; grade it with grade_free_text.",
+    "inputs": "question_id, and the answer exactly as given",
+    "example": "My answer is b."
+  },
+  {
+    "name": "why",
+    "description": "Why a concept is where it is: its status, every mastery gate (days, questions, spread, score, cooldown) with current and required values, and the prerequisites blocking it.",
+    "inputs": "concept_id",
+    "example": "Why is Ratios not mastered yet?"
+  }
+]

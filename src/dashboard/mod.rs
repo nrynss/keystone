@@ -61,8 +61,11 @@
 //!
 //! Under `keystone serve --http --public-host` the same routes are served by [`public_router`]:
 //! the `Host` must be the public host, and every route needs a signed-in browser ([`SignIn`]): an
-//! API request without one is 401 `unauthenticated`, a page route is redirected to the sign-in,
-//! and static assets (paths with a file extension: they hold no data) are served. A signed-in
+//! API request without one is 401 `unauthenticated`, a student's dashboard page is redirected to
+//! the sign-in, and static assets (paths with a file extension: they hold no data) are served.
+//! The public pages (`/`, `/help`, `/privacy`, [`is_public_page`]) are served signed-out too: the
+//! page itself decides, from `/auth/me`, between the landing page and the signed-in dashboard.
+//! A signed-in
 //! viewer sees only their own student: `/api/students` lists only them, and any other student
 //! id is 404 `not_found`, exactly like a student that does not exist.
 //!
@@ -420,19 +423,28 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     res
 }
 
-/// Whether `path` is one of the page's own routes (`web/src/routes`): `/` and
-/// `/students/{id}`. Only these send a signed-out browser to sign in; anything else is a 404, so
-/// a stray or probing URL starts no sign-in.
+/// Whether `path` is a public page: the landing page at `/` and the static `/help` and
+/// `/privacy` pages (#46). These are served signed-out in public mode (the page itself decides
+/// between the landing page and the signed-in dashboard from `/auth/me`), and they reveal
+/// nothing about accounts. A trailing slash is the same page.
+fn is_public_page(path: &str) -> bool {
+    matches!(path, "/" | "/help" | "/help/" | "/privacy" | "/privacy/")
+}
+
+/// Whether `path` is a student's dashboard page (`/students/{id}`): the page routes that hold
+/// study data. Only these send a signed-out browser to sign in; anything else that is neither a
+/// public page nor a static file is a 404, so a stray or probing URL starts no sign-in.
 fn is_page_route(path: &str) -> bool {
     match path.strip_prefix("/students/") {
         Some(id) => !id.is_empty() && !id.contains('/') && !id.contains('.'),
-        None => path == "/",
+        None => false,
     }
 }
 
 /// Public mode: attaches the signed-in [`Viewer`], or refuses (API: 401) or redirects to the
-/// sign-in (the page's own routes, on `GET`). Static files (a path whose last segment has an
-/// extension) hold no student data and are served to anyone; any other path is a 404.
+/// sign-in (a student's dashboard page, on `GET`). Public pages ([`is_public_page`]) and static
+/// files (a path whose last segment has an extension) hold no student data and are served to
+/// anyone; any other path is a 404.
 async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
     if let Some(viewer) = sign_in.viewer(req.headers()).await {
         if is_api && let Err(wait) = sign_in.check_request(&viewer.student) {
@@ -445,6 +457,11 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
         return ApiError::Unauthenticated.into_response();
     }
     let path = req.uri().path();
+    if is_public_page(path) {
+        // The landing, help and privacy pages hold no student data and are served signed-out;
+        // at `/` the page shows the landing page or the signed-in dashboard from `/auth/me`.
+        return next.run(req).await;
+    }
     if path.rsplit('/').next().unwrap_or("").contains('.') && !path.starts_with("/.well-known/") {
         return next.run(req).await;
     }
@@ -1072,4 +1089,45 @@ async fn events(
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_page_route, is_public_page};
+
+    #[test]
+    fn public_pages_are_the_landing_help_and_privacy_routes() {
+        for path in ["/", "/help", "/help/", "/privacy", "/privacy/"] {
+            assert!(is_public_page(path), "{path} should be public");
+            assert!(!is_page_route(path), "{path} must not require sign-in");
+        }
+        for path in [
+            "/students/ann",
+            "/foo",
+            "/help/extra",
+            "/privacy/x",
+            "/HELP",
+            "",
+        ] {
+            assert!(!is_public_page(path), "{path} must not be public");
+        }
+    }
+
+    #[test]
+    fn only_a_students_dashboard_page_requires_sign_in() {
+        assert!(is_page_route("/students/ann"));
+        assert!(is_page_route("/students/gh-1001"));
+        for path in [
+            "/",
+            "/help",
+            "/students/",
+            "/students",
+            "/students/ann/extra",
+            "/students/ann.rl",
+            "/foo",
+            "",
+        ] {
+            assert!(!is_page_route(path), "{path} must not redirect to sign-in");
+        }
+    }
 }

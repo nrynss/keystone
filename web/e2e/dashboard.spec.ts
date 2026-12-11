@@ -536,3 +536,18 @@ test("a due blocker reads check-first in the row, the detail and what unlocks ne
   await expect(page.locator('section[aria-labelledby="unlocks-h"]')).not.toContainText("Rates");
   await expectNoBannedTerms(page);
 });
+
+test("the local home is unchanged and the header links to /help from the dashboard (#46)", async ({ page }) => {
+  // Local (loopback, no sign-in) mode keeps today's behaviour at /: the student list, not
+  // the landing page.
+  await page.goto(`${base}/`);
+  await expect(page.getByRole("heading", { name: "Students" })).toBeVisible();
+  await page.goto(`${base}/students/ann`);
+  await expect(page.getByRole("heading", { name: "ann", level: 1 })).toBeVisible();
+  await page.getByRole("link", { name: "Help" }).click();
+  await expect(page).toHaveURL(/\/help$/);
+  await expect(page.getByRole("heading", { name: "Help", level: 1 })).toBeVisible();
+  await expect(
+    page.getByText("Open your assistant and say Keystone review", { exact: true })
+  ).toBeVisible();
+});

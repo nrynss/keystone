@@ -1,1 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M9 4h14l-3 24h-8z" fill="#3b5bdb"/><path d="M2 8l7-4 3 24H4z M30 8l-7-4-3 24h8z" fill="#9aa5b8"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <title>Keystone</title>
+  <style>
+    path { fill: #8c3f12; }
+    @media (prefers-color-scheme: dark) {
+      path { fill: #e39a62; }
+    }
+  </style>
+  <path d="M3 21V12a9 9 0 0 1 18 0v9h-5v-8.5a4 4 0 0 0-8 0V21z" />
+</svg>

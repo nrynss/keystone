@@ -19,7 +19,7 @@
     "prepare": "svelte-kit sync",
     "gen": "node scripts/gen-theme-init.mjs",
     "dev": "npm run gen && vite dev",
-    "build": "npm run gen && vite build",
+    "build": "npm run gen && node scripts/check-media.mjs && vite build",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
     "test:e2e": "playwright test"

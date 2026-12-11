@@ -348,6 +348,55 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
     );
 }
 
+/// The landing page's tool reference (`web/src/lib/tools.json`, rendered at `/` and
+/// `/help#tools`) is a snapshot of this server's tool list: name and description must match
+/// the router exactly, so the page cannot drift from the tools a client actually gets.
+/// The snapshot's `inputs` and `example` fields are authored for the page (the test does
+/// not compare input schemas). Display order on the page is alphabetical, as here.
+#[tokio::test]
+async fn tool_reference_snapshot_matches_the_server() {
+    let fx = fixture().await;
+    let mut server: Vec<(String, String)> = fx
+        .client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t.name.to_string(),
+                t.description.clone().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    server.sort();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/web/src/lib/tools.json");
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let snapshot: Json = serde_json::from_str(&text).unwrap();
+    let mut page: Vec<(String, String)> = snapshot
+        .as_array()
+        .expect("tools.json is an array")
+        .iter()
+        .map(|t| {
+            (
+                t["name"].as_str().expect("tool name").to_string(),
+                t["description"]
+                    .as_str()
+                    .expect("tool description")
+                    .to_string(),
+            )
+        })
+        .collect();
+    page.sort();
+    assert_eq!(
+        page, server,
+        "web/src/lib/tools.json drifted from the server tool list; regenerate its \
+         name/description pairs from list_all_tools (sorted) and keep the authored \
+         inputs/example fields"
+    );
+    assert_eq!(page.len(), 15, "the snapshot lists every tool");
+}
+
 #[tokio::test]
 async fn unknown_fields_and_wrong_types_are_refused_by_the_schema() {
     let fx = fixture().await;
