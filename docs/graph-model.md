@@ -976,8 +976,9 @@ store gains its single default subject then, while a read-only open leaves the f
 version 1 kept the key on `Question` and had no timezone, `day`, `seq` or ladder fields). `schema::apply` reads the Meta node first and fails with `Error::SchemaVersion`,
 before changing anything, if the store's version is not exactly this build's: a newer store may
 mean things this build does not know, and there is no migration for an older one. `schema::open_read_only(path)`
-opens a store without applying anything (for the dashboard) and returns its Meta, with the same
-version check.
+opens a store without applying anything and returns its Meta, with the same
+version check. (The dashboard does not use it: its reads share the serve process's
+`StoreManager` through `existing_store` — writable schema applies — and run only read queries.)
 
 ## Simulation
 

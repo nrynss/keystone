@@ -21,7 +21,8 @@ to the mastery changes they support.
 
 Named Cypher queries read and update the graph. Transactions commit grading and its mastery
 updates together. Recall uses Relate full-text search, adds vector search when embeddings
-are enabled, and follows prerequisite links to explain results. [Graph model and query details](docs/graph-model.md)
+are enabled, and follows prerequisite links to explain results. [Graph model and query details](docs/graph-model.md) ·
+[Built on Relate](https://keystone.nryn.dev/relate)
 
 ## Setup and run
 

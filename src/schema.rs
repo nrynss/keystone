@@ -113,7 +113,11 @@ pub fn open_with_limit(
 
 /// Opens an existing store read-only, without applying anything, and returns its Meta. The
 /// concept vector index is checked against the Meta contract ([`Error::VectorIndexMismatch`]).
-/// This is what the dashboard uses. Fails with [`Error::SchemaVersion`] on a version mismatch
+/// The dashboard does not use this: its reads share the serve process's `StoreManager`
+/// (`existing_store`), whose opens are writable schema applies, and its handlers run only read
+/// queries on those connections. This open is for callers that need a store without applying
+/// anything — Keystone's read paths are written to work on it, and the integration tests open
+/// stores this way. Fails with [`Error::SchemaVersion`] on a version mismatch
 /// and [`Error::MissingMeta`] if the file was never opened with [`open`].
 pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Database, Meta)> {
     let path = path.as_ref().to_string_lossy();
