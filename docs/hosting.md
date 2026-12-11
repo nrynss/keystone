@@ -332,6 +332,30 @@ encrypt it, because the auth store holds token hashes and account emails. To res
 container, replace `/srv/keystone/data` with the archive's `data/`, run
 `chown -R 65532:65532 /srv/keystone/data`, and start the container.
 
+### Staged off-box uploader
+
+`deploy/backup-upload.sh` and `deploy/keystone-backup.{service,timer}` are staging
+artifacts; they do not by themselves create consistent snapshots, and the timer is not
+installed or enabled by deployment. Do not enable it until server snapshots and restore
+verification are available. The configured EU R2 bucket has a 14-day lifecycle, but an
+end-to-end upload and restore has not yet been demonstrated.
+
+The host needs `age`, `curl` with AWS SigV4 support and `tar`. The service reads the R2
+credentials and EU endpoint from `/etc/keystone/secrets/r2-backup` and the public recipient
+from `/etc/keystone/backup.conf`:
+
+```ini
+AGE_RECIPIENT=age1...public-key...
+# Optional; defaults to /srv/keystone/backups:
+# BACKUP_DIR=/srv/keystone/backups
+```
+
+Keep the age private identity off the server. The service runs as uid/gid 65532, which must
+be able to read both configuration files and snapshots. It uploads only timestamp-named
+snapshot directories containing `manifest.json`; it does not overwrite existing R2 objects,
+so retries do not extend their lifecycle. It streams the archive into age and uploads the
+encrypted file. Check `journalctl -u keystone-backup.service` for errors.
+
 ### Logs
 
 ```sh
