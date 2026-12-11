@@ -341,7 +341,7 @@ tool call to see its input and output.
   | `GET /mcp` unauthenticated gets the `resource_metadata` challenge (MCP spec discovery) | 401 with `resource_metadata="https://HOST/.well-known/oauth-protected-resource/mcp"`, `scope="keystone"` | OK |
   | `/.well-known/openid-configuration` must not serve a half-OIDC document (a non-OP answering it with OAuth metadata fails validation; reported live by another MCP server, tend #812, 2026-12-07) | 404 JSON; Keystone is not an OpenID provider | OK |
   | Pushed authorization requests (PAR) | No current OpenAI or MCP document requires PAR for connector creation; not implemented and not advertised | Not applicable |
-  | `client_id_metadata_document_supported` (MCP client-registration priority: CIMD before DCR) | `false` on the hosted server — accurate: no CIMD prefixes are configured there. Since #78 step 1b the fetch accepts a document when `none` is among its *effective* methods (the plural `token_endpoint_auth_methods_supported` when present, authoritative over the singular preference; else the singular `token_endpoint_auth_method`; else default `none`), so ChatGPT's document — singular `private_key_jwt`, plural `["none", "private_key_jwt"]` — is accepted as a public client and signs in with `none` + PKCE. `private_key_jwt` *verification* is still not implemented (step 3 below) | Accurate today; operator experiment next, see below |
+  | `client_id_metadata_document_supported` (MCP client-registration priority: CIMD before DCR) | `false` on the hosted server at the time of investigation, before the ChatGPT origin was configured. Since #78 step 1b the fetch accepts a document when `none` is among its *effective* methods (the plural `token_endpoint_auth_methods_supported` when present, authoritative over the singular preference; else the singular `token_endpoint_auth_method`; else default `none`), so ChatGPT's document — singular `private_key_jwt`, plural `["none", "private_key_jwt"]` — is accepted as a public client and signs in with `none` + PKCE. `private_key_jwt` *verification* is still not implemented (step 3 below) | The production deploy enables CIMD for the ChatGPT OAuth prefix. Live ChatGPT verification is pending |
 
 - **Conclusion.** No metadata field is wrong or missing relative to what Keystone implements,
   so there is no metadata-only fix to make: every value above already matches the implemented
@@ -369,9 +369,8 @@ tool call to see its input and output.
      matrix, and an integration test drives a ChatGPT-shaped document (singular
      `private_key_jwt` + plural `["none", "private_key_jwt"]` + `jwks_uri`) through
      authorize and token exchange as a public client.
-  2. *Step 1 experiment — owner action, no code left:* add
-     `--cimd-origin https://chatgpt.com/oauth/` on the hosted server and retry *Create*
-     choosing automatic/CIMD registration. With step 1b, ChatGPT's plain
+  2. *Hosted verification:* after the production workflow deploys with
+     `--cimd-origin https://chatgpt.com/oauth/`, retry *Create* choosing CIMD registration. With step 1b, ChatGPT's plain
      `client.json` URL is fetchable as-is (no `?token_endpoint_auth_method=none`
      variant needed, though that would also be accepted). If ChatGPT negotiates
      `none` — as OpenAI's intersection rule predicts when the server advertises only
