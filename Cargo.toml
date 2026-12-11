@@ -1,6 +1,6 @@
 [package]
 name = "keystone"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # One integration-test binary (tests/it/main.rs), not one per file: each binary links ONNX
 # Runtime, so separate ones dominated the build time and the size of target/.

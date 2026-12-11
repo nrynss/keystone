@@ -3,7 +3,7 @@
 Keystone is an AI-chat study guide that uses a Relate graph to track what a student has mastered and what they should study next.
 
 **[Try it at keystone.nryn.dev](https://keystone.nryn.dev)** · **[Watch the 2-minute demo](https://www.youtube.com/watch?v=QgnVWNNPsdo)** ·
-**[How to use it](#try-it)** · **[Download v0.1.0](https://github.com/nrynss/keystone/releases/tag/v0.1.0)** ·
+**[How to use it](#try-it)** · **[Download v0.1.1](https://github.com/nrynss/keystone/releases/tag/v0.1.1)** ·
 **[Built on Relate](https://keystone.nryn.dev/relate)**
 
 [![Keystone demo video: one study graph, every AI](docs/media/demo/video-thumbnail.jpg)](https://www.youtube.com/watch?v=QgnVWNNPsdo)
@@ -117,7 +117,7 @@ needs glibc 2.39 or later (Ubuntu 24.04, Debian 13 or newer). The macOS binary i
 macOS 13.4 or later.
 
 ```sh
-version=v0.1.0
+version=v0.1.1
 target=x86_64-unknown-linux-gnu        # or aarch64-apple-darwin
 base=https://github.com/nrynss/keystone/releases/download/$version
 curl -fsSLO "$base/keystone-$version-$target.tar.gz"
