@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_AUTH_CONFIG, probeConfig, probeSessionFull } from "./session";
+import { DEFAULT_AUTH_CONFIG, parseOperator, probeConfig, probeSessionFull } from "./session";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -66,6 +66,18 @@ describe("probeSessionFull", () => {
       () => json({ github: true, email: false })
     );
     expect((await probeSessionFull()).operator).toBe(true);
+  });
+
+  it("rejects a truthy non-boolean operator flag", async () => {
+    stubFetch(
+      () => json({ student: "gh-1", name: "Op", login: "op", csrf: "x", operator: "true" }),
+      () => json({ github: true, email: false })
+    );
+    expect((await probeSessionFull()).operator).toBe(false);
+    expect(parseOperator(true)).toBe(true);
+    expect(parseOperator("true")).toBe(false);
+    expect(parseOperator(1)).toBe(false);
+    expect(parseOperator(undefined)).toBe(false);
   });
 
   it("falls back to the login when /auth/me has no name, never to the internal id", async () => {

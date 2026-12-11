@@ -278,7 +278,8 @@ to review them as they appear.
 Every remote client uses the same URL, `https://keystone.nryn.dev/mcp`, optionally with
 `?tz=Asia/Kolkata` (or another IANA zone) to set the zone of a student created on first contact.
 No client id or secret: clients register themselves (Dynamic Client Registration) and sign you in
-through Keystone's page (GitHub or an emailed code), then its consent page. Where a client asks how
+through Keystone's page (GitHub, or an emailed code on a server with email sign-in turned
+on), then its consent page. Where a client asks how
 to register, pick automatic registration (DCR): Keystone's Client ID Metadata Document support is
 off unless the operator lists trusted origins. The dashboard for your account is
 `https://keystone.nryn.dev/`.

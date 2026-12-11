@@ -41,6 +41,12 @@ export interface SessionProbe {
   config: AuthConfig;
 }
 
+/** The `/auth/me` operator flag: true only for the boolean `true` — a truthy string or
+ * number is not the operator (#74). */
+export function parseOperator(value: unknown): boolean {
+  return value === true;
+}
+
 const str = (body: unknown, key: string): string | null => {
   if (typeof body !== "object" || body === null || !(key in body)) return null;
   const v = (body as Record<string, unknown>)[key];
@@ -93,10 +99,7 @@ export async function probeSessionFull(signal?: AbortSignal): Promise<SessionPro
           login = str(body, "login");
           // The server sends the effective name; fall back to the login, never the id.
           name = str(body, "name") ?? login;
-          operator =
-            typeof body === "object" &&
-            body !== null &&
-            (body as Record<string, unknown>).operator === true;
+          operator = parseOperator((body as Record<string, unknown>).operator);
         }
       }
     }
