@@ -243,6 +243,12 @@ pub fn to_call_result(r: ToolResult, dashboard_url: Option<&str>) -> CallToolRes
 #[tool_router]
 impl StudyServer {
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Record a study material (a syllabus, chapter or notes) that concepts come from. \
         Adding an existing id again changes nothing."
     )]
@@ -254,6 +260,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Find or create a subject (such as a whole course or language) by name: \
         topics belong to exactly one subject, and add_concepts puts its topics in the subject \
         it names. Adding a name that already exists (ignoring case and extra spaces) returns \
@@ -264,6 +276,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "List the student's subjects with their live topic counts (topics and \
         mastered topics). Read-only."
     )]
@@ -275,6 +293,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Add concepts to the student's concept graph, each with the concepts it requires \
         (prerequisites) and the materials it comes from. All or nothing; cycles are refused. \
         Existing concepts are kept as they are; re-adding a retired concept's id restores it. \
@@ -294,6 +318,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Merge source into target after the student confirms they are duplicates. The target retains its identity and mastery state. Both concepts must be in the same subject."
     )]
     async fn merge_concepts(
@@ -304,6 +334,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Link two related concepts without merging or changing prerequisites. The two concepts may be in different subjects."
     )]
     async fn link_concepts(
@@ -314,6 +350,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Retire a concept that was added by mistake or is no longer needed: the topic \
         and its prerequisite edges stop counting everywhere (it no longer appears in study lists or \
         progress and no longer holds back topics built on it), but its questions, answers and \
@@ -330,6 +372,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Restore a retired concept: it and its prerequisite edges count again. \
         Restoring a topic that is not retired is a harmless no-op."
     )]
@@ -341,6 +389,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Remove one prerequisite link: unlink_concepts(source, target) removes the \
         link saying source requires target (source is the topic built on target). Ask the student \
         first when it changes what they need to learn. Related links are not touched; removing a \
@@ -354,6 +408,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Add questions that test concepts, with their answer keys. Kinds: mcq, numeric, \
         short_exact (graded by Keystone, count as evidence) and free_text (graded by you, never \
         evidence). Keys are stored and never shown until the question is answered. All or nothing."
@@ -366,6 +426,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Get a question to ask the student: prompt, kind and options. Never returns \
         the answer key."
     )]
@@ -377,6 +443,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Submit the student's answer exactly as given. Keystone grades mcq, numeric and \
         short_exact answers, records them, and returns whether it was correct, the key (now that \
         it is answered) and the mastery change. A free_text answer is recorded ungraded with its \
@@ -390,6 +462,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Record your grade of a free_text answer against its rubric. Kept in the \
         answer log, never counted as mastery evidence. Each answer is graded once."
     )]
@@ -401,6 +479,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "What to study next: concepts whose prerequisites are mastered, most urgent \
         first (slipped, due, then most depended on), each with Keystone's explanation. Also moves \
         mastered concepts whose review interval has elapsed to due. Pass subject to restrict the \
@@ -415,6 +499,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Why a concept is where it is: its status, every mastery gate (days, questions, \
         spread, score, cooldown) with current and required values, and the prerequisites blocking it."
     )]
@@ -423,6 +513,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Mastered concepts at risk because a prerequisite slipped (with the chain to \
         it), and load-bearing concepts that are slipped or due. Pass subject to restrict both \
         lists to one subject."
@@ -432,6 +528,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Concepts due for review (mastered, review interval elapsed), most depended on \
         first. Moves newly due concepts to due and lists them in newly_due. Pass subject to \
         restrict the list to one subject. On a record with no \
@@ -442,6 +544,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Find what the student means and what may be behind it: concepts matching the \
         text (by meaning and by keyword) and their prerequisites, walked through the concept graph, \
         ranked half on how weak and load-bearing each is (status, recent slips, dependents) and \
@@ -454,6 +562,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "A summary of the student's progress: concepts per rung, questions, answers \
         (Keystone-graded and model-graded), and review counts. Pass subject to count only that \
         subject. On a record with no topics yet \
@@ -464,6 +578,12 @@ impl StudyServer {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Explain how Keystone works to the student, in plain words: how to start, \
         the daily rhythm, how mastery is earned, the dashboard, and what to do about mistakes. \
         Call this when the student asks how Keystone works, how to start, how mastery works, \

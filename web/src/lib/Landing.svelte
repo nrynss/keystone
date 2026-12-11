@@ -298,7 +298,8 @@ ORDER BY seq</pre>
   <h2 id="tools-h">Tools</h2>
   <p class="prose">
     Your assistant reaches Keystone through {TOOLS.length} tools. These are for the assistant, not for you to
-    call by hand — you just ask in chat. The full list with inputs is on the
+    call by hand — you just ask in chat. A tool marked <strong>Read-only</strong> never changes your
+    record; the others (<strong>Writes</strong>) do, so your chat may ask you to confirm those. The full list with inputs is on the
     <a href="/help#tools">help page</a>.
   </p>
   <table class="tools">
@@ -308,7 +309,12 @@ ORDER BY seq</pre>
     <tbody>
       {#each TOOLS.slice(0, 6) as tool (tool.name)}
         <tr>
-          <td class="num">{tool.name}</td>
+          <td class="num"
+            >{tool.name}
+            <span class="tool-kind" data-readonly={tool.annotations.readOnlyHint}
+              >{tool.annotations.readOnlyHint ? "Read-only" : "Writes"}</span
+            ></td
+          >
           <td>{tool.description}</td>
           <td>“{tool.example}”</td>
         </tr>
@@ -324,7 +330,12 @@ ORDER BY seq</pre>
       <tbody>
         {#each TOOLS.slice(6) as tool (tool.name)}
           <tr>
-            <td class="num">{tool.name}</td>
+            <td class="num"
+              >{tool.name}
+              <span class="tool-kind" data-readonly={tool.annotations.readOnlyHint}
+                >{tool.annotations.readOnlyHint ? "Read-only" : "Writes"}</span
+              ></td
+            >
             <td>{tool.description}</td>
             <td>“{tool.example}”</td>
           </tr>
@@ -527,6 +538,22 @@ ORDER BY seq</pre>
   }
   .pill[data-status="parked"] {
     color: var(--faint);
+  }
+  .tool-kind {
+    display: inline-block;
+    margin-left: 0.4rem;
+    padding: 0.05em 0.5em;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--raised);
+    color: var(--dim);
+    font-size: 0.78rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .tool-kind[data-readonly="true"] {
+    color: var(--ok);
+    border-color: var(--ok);
   }
   .where {
     color: var(--dim);

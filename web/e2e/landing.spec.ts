@@ -210,7 +210,18 @@ test("the tool reference on /help lists every tool, and the landing page expands
   }
   await page.goto(`${base}/`);
   await page.getByText(/Show all 20 tools/).click();
-  await expect(page.getByRole("cell", { name: "why", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: /^why\b/ })).toBeVisible();
+  // The Read-only/Writes tag mirrors the tool's readOnlyHint annotation (#78): a pure
+  // read is tagged Read-only, a write is not — due_for_review included, since it can
+  // apply due reviews.
+  const kindTag = (name: string) =>
+    page
+      .locator("#tools tbody tr")
+      .filter({ has: page.locator("td.num", { hasText: new RegExp(`^${name}`) }) })
+      .locator(".tool-kind");
+  await expect(kindTag("at_risk")).toHaveText("Read-only");
+  await expect(kindTag("add_concepts")).toHaveText("Writes");
+  await expect(kindTag("due_for_review")).toHaveText("Writes");
   // The query excerpts are verbatim from the named query files (queries/*.cypher):
   // distinctive lines from next_to_study and questions_evidence must be present as shown.
   const how = page.locator("#how-it-works");

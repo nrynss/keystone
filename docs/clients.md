@@ -337,9 +337,17 @@ Then, in *OAuth advanced settings*:
 The callback ChatGPT shows, `https://chatgpt.com/connector_platform_oauth_redirect`, must match
 the one registered.
 
-**Known issue: confirmations on reads.** ChatGPT treats every tool without a `readOnlyHint`
-annotation as a write and asks for confirmation by default; Keystone's tools carry no annotations yet, so expect a confirmation
-on reads too (you can remember the choice for the conversation).
+**Confirmations on reads: annotations shipped (#78), live recheck pending.** ChatGPT
+treats every tool without a `readOnlyHint` annotation as a write (OpenAI's guide says it
+"respect[s] the `readOnlyHint` tool annotation" and that tools without it are treated as
+write actions), and Keystone's tools carried no annotations, so ChatGPT asked for
+confirmation on reads too. Every tool now declares explicit annotations (the audited set
+is in [mcp.md](mcp.md#tools)): `progress`, `at_risk`, `why`, `recall`, `get_question`,
+`list_subjects` and `help` are read-only; `next_to_study` and `due_for_review` are not,
+because they can apply due reviews. ChatGPT should therefore run the read-only tools
+without asking and still ask before writes — but that has **not yet been rechecked in
+ChatGPT itself**: the owner check is to run `progress` in a fresh ChatGPT conversation on
+the hosted server and confirm no confirmation is requested (#78).
 
 ### Gemini app
 

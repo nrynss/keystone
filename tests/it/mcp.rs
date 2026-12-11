@@ -354,31 +354,42 @@ async fn lists_the_study_tools_with_bounded_strict_schemas() {
 }
 
 /// The landing page's tool reference (`web/src/lib/tools.json`, rendered at `/` and
-/// `/help#tools`) is a snapshot of this server's tool list: name and description must match
-/// the router exactly, so the page cannot drift from the tools a client actually gets.
-/// The snapshot's `inputs` and `example` fields are authored for the page (the test does
-/// not compare input schemas). Display order on the page is alphabetical, as here.
+/// `/help#tools`) is a snapshot of this server's tool list: name, description and
+/// annotations must match the router exactly, so the page cannot drift from the tools a
+/// client actually gets. The snapshot's `inputs` and `example` fields are authored for
+/// the page (the test does not compare input schemas). Display order on the page is
+/// alphabetical, as here.
 #[tokio::test]
 async fn tool_reference_snapshot_matches_the_server() {
     let fx = fixture().await;
-    let mut server: Vec<(String, String)> = fx
+    let mut server: Vec<(String, String, Json)> = fx
         .client
         .list_all_tools()
         .await
         .unwrap()
         .iter()
         .map(|t| {
+            let a = t
+                .annotations
+                .as_ref()
+                .expect("every tool declares annotations (#78)");
             (
                 t.name.to_string(),
                 t.description.clone().unwrap_or_default().to_string(),
+                json!({
+                    "readOnlyHint": a.read_only_hint,
+                    "destructiveHint": a.destructive_hint,
+                    "idempotentHint": a.idempotent_hint,
+                    "openWorldHint": a.open_world_hint,
+                }),
             )
         })
         .collect();
-    server.sort();
+    server.sort_by(|a, b| a.0.cmp(&b.0));
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/web/src/lib/tools.json");
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let snapshot: Json = serde_json::from_str(&text).unwrap();
-    let mut page: Vec<(String, String)> = snapshot
+    let mut page: Vec<(String, String, Json)> = snapshot
         .as_array()
         .expect("tools.json is an array")
         .iter()
@@ -389,17 +400,119 @@ async fn tool_reference_snapshot_matches_the_server() {
                     .as_str()
                     .expect("tool description")
                     .to_string(),
+                t["annotations"]
+                    .as_object()
+                    .expect("tool annotations")
+                    .clone()
+                    .into(),
             )
         })
         .collect();
-    page.sort();
+    page.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         page, server,
         "web/src/lib/tools.json drifted from the server tool list; regenerate its \
-         name/description pairs from list_all_tools (sorted) and keep the authored \
+         name/description/annotations from list_all_tools (sorted) and keep the authored \
          inputs/example fields"
     );
     assert_eq!(page.len(), 20, "the snapshot lists every tool");
+}
+
+/// Every tool's MCP annotations (#78), audited against what the tool actually writes
+/// (`src/mcp/tools.rs`): `(name, read_only_hint, destructive_hint, idempotent_hint)`.
+/// `open_world_hint` is `false` for every tool (they touch only the student's own
+/// store) and no tool sets an annotation `title`, so both are asserted uniformly below.
+///
+/// * Read-only is true only where the tool writes nothing: `list_subjects`,
+///   `get_question`, `why`, `at_risk`, `recall`, `progress` (store reads) and `help`
+///   (no store at all). `next_to_study` and `due_for_review` are *not* read-only: on
+///   some paths they apply due reviews (`mastery::apply_due_reviews` writes
+///   MasteryChanges), and `remove_concept` writes unless `dry_run`. A read-only tool
+///   repeated has no effect, so it is also idempotent and never destructive.
+/// * Destructive is true only for `merge_concepts`, which deletes the source concept
+///   and cannot be undone. `remove_concept` only retires (its questions, answers and
+///   history stay, and `restore_concept` reverses it) and `unlink_concepts` removes
+///   one prerequisite edge (re-addable with `add_concepts`), so neither is destructive
+///   in the rmcp sense ("may perform destructive updates"; false means only additive).
+/// * Idempotent follows the rmcp wording: repeated calls with the same arguments have
+///   no additional effect. That holds for the find-or-create and MERGE-on-id writers
+///   (`add_material`, `add_subject`, `add_concepts`, `link_concepts`), for
+///   `remove_concept`/`restore_concept`/`unlink_concepts` (a repeat is a harmless
+///   no-op), and for `next_to_study`/`due_for_review` (a repeat applies no further due
+///   transitions; only the `newly_due` report differs). It does not hold for
+///   `submit_answer` (a new answer each call), `add_questions` (a repeat is refused
+///   `already_exists`, or mints new ids) or `grade_free_text` (a repeat is refused),
+///   nor for `merge_concepts` (a repeat finds the source gone).
+///
+/// Adding a tool without a row here fails this test (the name sets must match), as its
+/// annotations must be audited before it ships.
+#[tokio::test]
+async fn every_tool_declares_the_audited_annotations() {
+    const EXPECTED: [(&str, bool, bool, bool); 20] = [
+        ("add_concepts", false, false, true),
+        ("add_material", false, false, true),
+        ("add_questions", false, false, false),
+        ("add_subject", false, false, true),
+        ("at_risk", true, false, true),
+        ("due_for_review", false, false, true),
+        ("get_question", true, false, true),
+        ("grade_free_text", false, false, false),
+        ("help", true, false, true),
+        ("link_concepts", false, false, true),
+        ("list_subjects", true, false, true),
+        ("merge_concepts", false, true, false),
+        ("next_to_study", false, false, true),
+        ("progress", true, false, true),
+        ("recall", true, false, true),
+        ("remove_concept", false, false, true),
+        ("restore_concept", false, false, true),
+        ("submit_answer", false, false, false),
+        ("unlink_concepts", false, false, true),
+        ("why", true, false, true),
+    ];
+    let fx = fixture().await;
+    let listed = fx.client.list_all_tools().await.unwrap();
+    let mut names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
+    names.sort_unstable();
+    let mut wanted: Vec<&str> = EXPECTED.iter().map(|e| e.0).collect();
+    wanted.sort_unstable();
+    assert_eq!(
+        names, wanted,
+        "the router's tools and the annotation audit table disagree; audit the new \
+         tool's writes and add its row (name, read-only, destructive, idempotent)"
+    );
+    for t in &listed {
+        let (_, read_only, destructive, idempotent) = EXPECTED
+            .iter()
+            .find(|e| e.0 == t.name)
+            .expect("audited above");
+        let a = t.annotations.as_ref().unwrap_or_else(|| {
+            panic!(
+                "{} declares no annotations; every tool must set all four hints (#78)",
+                t.name
+            )
+        });
+        assert_eq!(a.title, None, "{}: no annotation title", t.name);
+        assert_eq!(
+            a.read_only_hint,
+            Some(*read_only),
+            "{}: readOnlyHint",
+            t.name
+        );
+        assert_eq!(
+            a.destructive_hint,
+            Some(*destructive),
+            "{}: destructiveHint",
+            t.name
+        );
+        assert_eq!(
+            a.idempotent_hint,
+            Some(*idempotent),
+            "{}: idempotentHint",
+            t.name
+        );
+        assert_eq!(a.open_world_hint, Some(false), "{}: openWorldHint", t.name);
+    }
 }
 
 #[tokio::test]
