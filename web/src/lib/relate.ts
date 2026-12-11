@@ -30,6 +30,7 @@ export const RELATE_EXAMPLES: RelateExample[] = [
     queryFile: "next_to_study.cypher",
     excerptLines: [
       "// Frontier concepts ready to study: not mastered, with every direct prerequisite mastered.",
+      OMISSION,
       "MATCH (c:Concept)",
       "WHERE c.status <> 'mastered' AND c.retired_at IS NULL",
       OMISSION,
@@ -74,6 +75,7 @@ export const RELATE_EXAMPLES: RelateExample[] = [
     queryFile: "at_risk.cypher",
     excerptLines: [
       "// Mastered concepts that transitively depend on a slipped prerequisite (bounded to depth 12",
+      OMISSION,
       "MATCH (s:Concept {status: 'slipped'})<-[:REQUIRES*1..12]-(m:Concept {status: 'mastered'})",
       "WHERE s.retired_at IS NULL AND m.retired_at IS NULL",
       "RETURN DISTINCT m.id AS concept_id, m.name AS concept_name, m.dependents AS dependents,",
@@ -110,8 +112,8 @@ export const RELATE_EXAMPLES: RelateExample[] = [
       "  WHERE NOT b.id IN visited0 AND b.retired_at IS NULL"
     ],
     result: [
-      "Ran on the sample copy with the real embedding model loaded: the vector half ran, but the sample's topics carry no vectors, so no cosine came back — the hits below are the keyword half's, with the walk.",
-      "Fractions (direct hit, BM25 1.185, relevance 1.0) and Decimals (“Fractions written in base ten”, BM25 1.079), then Arithmetic, reached one REQUIRES hop down from Fractions."
+      "Search text: “fractions” — one word, in the student's question above. Ran on the sample copy with the real embedding model loaded: the vector half ran, but the sample's topics carry no vectors, so no cosine came back — the hits below are the keyword half's, with the walk.",
+      "Fractions (direct hit, BM25 1.185, relevance 1.0 for that one-word search) and Decimals (“Fractions written in base ten”, BM25 1.079), then Arithmetic, reached one REQUIRES hop down from Fractions."
     ]
   },
   {

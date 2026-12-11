@@ -128,9 +128,16 @@
     <li>
       <strong>Embedded, single-file.</strong> One <span class="num">.rl</span> file per student
       (<span class="num">src/store.rs</span>, <span class="num">StoreManager</span>). The
-      dashboard opens stores read-only (<span class="num">schema::open_read_only</span>,
-      <span class="num">src/schema.rs</span>), while writes go through the writable open that
-      applies the schema (<span class="num">schema::open</span>/<span class="num">apply</span>).
+      dashboard shares the serve process's <span class="num">StoreManager</span>: its handlers
+      reach a student's store through <span class="num">existing_store</span>, which checks for a
+      regular <span class="num">.rl</span> file first (a symlink does not count) and does not
+      intentionally create a store, and they run only read queries on it. Writes go through the
+      manager's writable open, which applies the schema (<span class="num">schema::open</span>/<span
+        class="num">apply</span
+      >, <span class="num">src/schema.rs</span>). A separate read-only open
+      (<span class="num">schema::open_read_only</span>) opens a store without applying anything;
+      Keystone's read paths are written to work on it, and the integration tests exercise them
+      that way.
       Anyone can inspect a file directly with the Relate CLI, for example:
       <pre class="num snippet">relate query --read-only --database samples/algebra.rl "MATCH (c:Concept) RETURN count(*) AS concepts"</pre>
     </li>

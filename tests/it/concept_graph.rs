@@ -300,8 +300,11 @@ fn dependents_on_the_4x9_diamond_are_correct_and_fast() {
     let t = Instant::now();
     let added = graph::add_concepts(&mut st.conn, &[], &diamond(4, 9), NOW).unwrap();
     let took = t.elapsed();
+    // 20 s, not 5 s: the bound guards the minutes-scale planner blowup of #53, and on a
+    // loaded machine this add alone measured 5.1–6.2 s (passes unloaded in ~1 s), so 5 s
+    // flaked under load variance. 20 s is still thirty times below the blowup.
     assert!(
-        took < Duration::from_secs(5),
+        took < Duration::from_secs(20),
         "adding the diamond took {took:?}"
     );
     assert_eq!(added.new_edges.len(), 8 * 16);

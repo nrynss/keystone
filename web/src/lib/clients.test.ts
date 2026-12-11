@@ -65,7 +65,12 @@ describe("connect guide cards against docs/clients.md", () => {
     // of the docs' check, so a card cannot silently drop part of it.
     const fragments: Record<string, string[]> = {
       claude: ["ask for `progress`"],
-      chatgpt: ["pick the plugin, ask for `progress`"],
+      chatgpt: [
+        "select the plugin with `@`",
+        "ask it to run the `progress` tool",
+        "Allow low-risk tools",
+        "ran without a tool confirmation on the hosted server on 2026-12-11"
+      ],
       gemini: ["pick the app, ask for `progress`", "asks you to confirm write actions"],
       grok: ["ask for `progress` in a chat"],
       "claude-code": ["claude mcp list", "claude mcp get keystone` shows one"],
