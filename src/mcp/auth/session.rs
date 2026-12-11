@@ -295,12 +295,26 @@ pub async fn delete_account(
         );
     };
     let store = auth.store.clone();
+    let publication_manager = manager.clone();
+    let auth_for_flows = auth.clone();
+    let session_value = value.clone();
+    let session_now = auth.now();
     let result = tokio::task::spawn_blocking(move || -> crate::Result<Vec<String>> {
-        manager.begin_deletion(&account)?;
+        let _publication = publication_manager.snapshot_publication_delete_lease()?;
+        let lease = manager.acquire_deletion_lease(&account)?;
+        if !store
+            .session(&session_value, session_now)?
+            .is_some_and(|(owner, _, _)| owner == account)
+        {
+            return Err(crate::Error::AccountDeleting);
+        }
+        manager.mark_deletion(&lease)?;
+        auth_for_flows.flows.clear();
         let hashes = store.delete_account(&account)?;
         store.checkpoint()?;
-        manager.remove_deleted_store(&account)?;
-        manager.clear_deletion(&account)?;
+        manager.remove_deleted_store_with_lease(&lease)?;
+        manager.clear_deletion_with_lease(lease)?;
+        let _ = auth_for_flows.account_deletions.send(account.clone());
         Ok(hashes)
     })
     .await;

@@ -4752,6 +4752,17 @@ async fn account_delete_requires_session_csrf_and_exact_name() {
     let cookie = dashboard_login(&p, &b, (101, "alice")).await;
     let other = Browser::new(&p);
     dashboard_login(&p, &other, (102, "bob")).await;
+    let client = register(&p, CALLBACK).await;
+    let stale_access = sign_in(&p, &client, (101, "alice")).await.access;
+    let opened = post_mcp(&p, &[("authorization", &format!("Bearer {stale_access}"))]).await;
+    assert!(opened.status().is_success(), "{}", opened.status());
+    let old_mcp_session = opened
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     p.server.manager().store("gh-101").unwrap();
     p.server.manager().store("gh-102").unwrap();
     let me: Json = b
@@ -4816,19 +4827,35 @@ async fn account_delete_requires_session_csrf_and_exact_name() {
         .await
         .unwrap();
     assert_eq!(stale.status(), 401);
-    assert!(dir.path().join(".deletions/gh-101").exists());
-    p.server.shutdown().await.unwrap();
-    let recovered = start(dir.path()).await;
     assert!(!dir.path().join(".deletions/gh-101").exists());
-    let fresh = Browser::new(&recovered);
-    dashboard_login(&recovered, &fresh, (101, "alice")).await;
+    assert_eq!(status_with_token(&p, &stale_access).await.0, 401);
+    // The deleted account can sign in again immediately, in the same process, with a new
+    // session and an empty study store.
+    let fresh_access = sign_in(&p, &client, (101, "alice")).await.access;
+    let mut old_session_result = None;
+    for _ in 0..20 {
+        let res = post_mcp(
+            &p,
+            &[
+                ("authorization", &format!("Bearer {fresh_access}")),
+                ("mcp-session-id", &old_mcp_session),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+        )
+        .await;
+        if res.status() == StatusCode::NOT_FOUND {
+            old_session_result = Some(res.status());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(old_session_result, Some(StatusCode::NOT_FOUND));
+    let fresh = Browser::new(&p);
+    dashboard_login(&p, &fresh, (101, "alice")).await;
     assert_eq!(
-        fresh
-            .get(&format!("{}/auth/me", recovered.base))
-            .await
-            .status(),
+        fresh.get(&format!("{}/auth/me", p.base)).await.status(),
         200
     );
     assert!(!dir.path().join("gh-101.rl").exists());
-    recovered.server.shutdown().await.unwrap();
+    p.server.shutdown().await.unwrap();
 }

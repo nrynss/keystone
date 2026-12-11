@@ -788,6 +788,12 @@ pub(super) async fn signed_in(
     user: Identity,
     now: i64,
 ) -> Response {
+    // Deletion clears pending flows while holding the account/global deletion fences. A callback
+    // that comes back after that point must not recreate an auth row or session from its stale
+    // upstream proof.
+    if auth.flows.get(flow_id, now).is_none() {
+        return already_completed();
+    }
     let account = user.store_id();
     // Per account, now that the upstream has said who it is: one account cannot mint grants
     // and sessions faster than this, whatever addresses it signs in from.
@@ -804,18 +810,32 @@ pub(super) async fn signed_in(
         clear_flow(&mut res);
         return res;
     }
-    {
+    let admission = {
         let store = auth.store.clone();
+        let deletion_manager = auth.deletion_manager.get().cloned();
         let (acc, who) = (account.clone(), user.clone());
-        let saved = blocking(move || match &who {
-            Identity::Github(u) => {
-                store.upsert_account(&acc, u.id, &u.login, u.name.as_deref(), now)
-            }
-            Identity::Email(u) => store.upsert_email_account(&acc, &u.address, now),
+        let saved = blocking(move || {
+            let admission = match deletion_manager {
+                Some(manager) => {
+                    let lease = manager.account_admission_lease(&acc)?;
+                    if manager.deletion_pending(&acc)? {
+                        return Err(crate::Error::AccountDeleting);
+                    }
+                    Some(lease)
+                }
+                None => None,
+            };
+            let saved = match &who {
+                Identity::Github(u) => {
+                    store.upsert_account(&acc, u.id, &u.login, u.name.as_deref(), now)
+                }
+                Identity::Email(u) => store.upsert_email_account(&acc, &u.address, now),
+            };
+            saved.map(|()| admission)
         })
         .await;
         match saved {
-            Ok(Ok(())) => {}
+            Ok(Ok(admission)) => admission,
             Ok(Err(e)) => {
                 auth.flows.remove(flow_id);
                 return internal(e);
@@ -825,7 +845,7 @@ pub(super) async fn signed_in(
                 return res;
             }
         }
-    }
+    };
     match flow.kind {
         FlowKind::Mcp(req) => {
             let until = now + auth.settings.lifetimes.flow;
@@ -833,6 +853,7 @@ pub(super) async fn signed_in(
             if !auth.flows.claim_user(flow_id, user.clone(), until) {
                 return already_completed();
             }
+            drop(admission);
             pages::consent(
                 &auth.settings,
                 &req,
@@ -848,7 +869,9 @@ pub(super) async fn signed_in(
                 Some(f) if f.user.is_none() => {}
                 _ => return already_completed(),
             }
-            super::session::start_session(auth, &account, &next).await
+            let response = super::session::start_session(auth, &account, &next).await;
+            drop(admission);
+            response
         }
     }
 }
@@ -929,6 +952,10 @@ pub async fn consent(
     } else {
         Some(tz.to_string())
     };
+    let admission = match auth.account_admission(&user.store_id()) {
+        Ok(lease) => lease,
+        Err(error) => return internal(error),
+    };
     // One consent, one code: whichever request takes the flow issues it.
     match auth.flows.remove(&flow_id) {
         Some(taken) if ct_eq(&taken.csrf, &flow.csrf) => {}
@@ -955,6 +982,7 @@ pub async fn consent(
         Ok(Err(e)) => return internal(e),
         Err(res) => return res,
     };
+    drop(admission);
     let mut p = vec![("code", code.as_str())];
     if !req.state.is_empty() {
         p.push(("state", &req.state));

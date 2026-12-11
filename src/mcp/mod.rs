@@ -605,6 +605,45 @@ impl ServerHandler for StudyServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Public HTTP admission happened before rmcp parsed the request and selected its
+        // session. Recheck the exact bearer at tool dispatch so a token revoked while the
+        // transport was delayed cannot enter a long-running operation.
+        let route = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<http::StudentRoute>())
+            .cloned();
+        let _account_admission = if let Some(route) = route.as_ref()
+            && let Some(auth) = route.auth.as_ref()
+        {
+            let Some(parts) = context.extensions.get::<axum::http::request::Parts>() else {
+                return Ok(CallToolResponse::Complete(to_call_result(
+                    Err(ToolError::invalid("missing authenticated request context")),
+                    None,
+                )));
+            };
+            let admission = match auth.account_admission(&route.student) {
+                Ok(lease) => lease,
+                Err(_) => {
+                    return Ok(CallToolResponse::Complete(to_call_result(
+                        Err(ToolError::invalid("account deletion is in progress")),
+                        None,
+                    )));
+                }
+            };
+            match auth.authenticate(&parts.headers).await {
+                Ok(token) if token.account == route.student => {}
+                _ => {
+                    return Ok(CallToolResponse::Complete(to_call_result(
+                        Err(ToolError::invalid("the access token is no longer valid")),
+                        None,
+                    )));
+                }
+            }
+            admission
+        } else {
+            None
+        };
         let bound = match self.bind(&context).await {
             Ok(bound) => bound,
             // No student is known to this session (no student in the URL, or the session is

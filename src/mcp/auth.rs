@@ -1015,6 +1015,12 @@ impl Flows {
         self.lock().map.remove(&hash(id))
     }
 
+    /// Deletion invalidates every in-flight upstream proof. Some flows do not know their
+    /// account until the delayed callback or code check completes.
+    fn clear(&self) {
+        self.lock().map.clear();
+    }
+
     fn purge(&self, now_s: i64) {
         self.lock().map.retain(|_, f| f.expires_s > now_s);
     }
@@ -1067,6 +1073,8 @@ pub struct Auth {
     backup_status: crate::backup::SharedStatus,
     /// Hashes of dashboard sessions just signed out (open event streams end on them).
     logouts: tokio::sync::broadcast::Sender<String>,
+    /// MCP transports opened under an account must end when that account is deleted.
+    account_deletions: tokio::sync::broadcast::Sender<String>,
     session_recheck: Duration,
     deletion_manager: std::sync::OnceLock<Arc<crate::store::StoreManager>>,
     /// Shutdown has begun: idle connections close and auth bodies still arriving are dropped.
@@ -1173,6 +1181,7 @@ impl Auth {
             email_send_failures: std::sync::atomic::AtomicU64::new(0),
             backup_status: Default::default(),
             logouts: tokio::sync::broadcast::channel(1024).0,
+            account_deletions: tokio::sync::broadcast::channel(128).0,
             session_recheck: cfg.session_recheck,
             deletion_manager: std::sync::OnceLock::new(),
             closing: CancellationToken::new(),
@@ -1219,6 +1228,23 @@ impl Auth {
         self.flows.len()
     }
 
+    pub(crate) fn subscribe_account_deletions(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.account_deletions.subscribe()
+    }
+
+    /// Lease an account's identity write against deletion. A flow reaching this point while
+    /// deletion owns the account fence is refused; it must start again after deletion completes.
+    pub(crate) fn account_admission(&self, account: &str) -> crate::Result<Option<std::fs::File>> {
+        let Some(manager) = self.deletion_manager.get() else {
+            return Ok(None);
+        };
+        let lease = manager.account_admission_lease(account)?;
+        if manager.deletion_pending(account)? {
+            return Err(crate::Error::AccountDeleting);
+        }
+        Ok(Some(lease))
+    }
+
     /// Whether a GitHub account may sign in (the allowlist; everyone when it is empty).
     pub fn allows(&self, user: &GithubUser) -> bool {
         self.allow.allows(user.id, Some(&user.login))
@@ -1257,11 +1283,12 @@ impl Auth {
             // accounts from authenticating. The marker is intentionally retained on every
             // failure so this account remains quarantined and is retried on the next startup.
             let recovered = (|| -> crate::Result<()> {
-                manager.begin_deletion(&id)?;
+                let _publication = manager.snapshot_publication_delete_lease()?;
+                let lease = manager.begin_deletion(&id)?;
                 self.store.delete_account(&id)?;
                 self.store.checkpoint()?;
-                manager.remove_deleted_store(&id)?;
-                manager.clear_deletion(&id)
+                manager.remove_deleted_store_with_lease(&lease)?;
+                manager.clear_deletion_with_lease(lease)
             })();
             if let Err(error) = recovered {
                 tracing::error!(account = %id, error = %error, "account deletion recovery pending");

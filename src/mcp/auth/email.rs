@@ -545,6 +545,7 @@ pub async fn send(
         return used_up();
     }
     let store = auth.store.clone();
+    let admission_auth = auth.clone();
     let expires = now + auth.settings.lifetimes.email_code;
     let (acc, flow_key) = (account.clone(), hash(&flow_id));
     let code = new_code();
@@ -556,6 +557,7 @@ pub async fn send(
         hash(&super::random_token("unmatchable\0"))
     };
     match tokio::task::spawn_blocking(move || {
+        let _admission = admission_auth.account_admission(&acc)?;
         store.put_email_code(&flow_key, &acc, &h, expires, now)
     })
     .await
@@ -637,10 +639,12 @@ pub async fn verify(
     let account = store_id(&address);
     let now = auth.now();
     let store = auth.store.clone();
+    let admission_auth = auth.clone();
     let h = code_hash(&flow_id, &code);
     let (acc, flow_key) = (account.clone(), hash(&flow_id));
     let max = i64::try_from(auth.limits.email_code_attempts).unwrap_or(i64::MAX);
     let outcome = match tokio::task::spawn_blocking(move || {
+        let _admission = admission_auth.account_admission(&acc)?;
         store.check_email_code(&flow_key, &acc, &h, max, now)
     })
     .await

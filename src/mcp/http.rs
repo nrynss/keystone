@@ -70,7 +70,7 @@ const HASH_HEX: usize = 16;
 
 /// The student a request is for: what the HTTP layer puts in the request's extensions for the
 /// tool handler.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct StudentRoute {
     /// The store id ([`store_id`] of the URL's identity).
     pub student: String,
@@ -78,6 +78,8 @@ pub struct StudentRoute {
     pub timezone: Option<String>,
     /// Public mode: the student is a signed-in account, not a URL.
     pub public: bool,
+    /// Public-mode auth used again at actual tool dispatch, after transport/body delays.
+    pub auth: Option<Arc<crate::mcp::auth::Auth>>,
 }
 
 // Identity -> store id ----------------------------------------------------------------------------
@@ -330,6 +332,10 @@ impl McpHttp {
         assert!(opts.max_sessions > 0, "max_sessions must be at least 1");
         let cancel = CancellationToken::new();
         let sessions = Arc::new(BoundedSessions::new(opts.max_sessions, opts.session_idle));
+        let deletions = match &mode {
+            Mode::Public(auth) => Some(auth.subscribe_account_deletions()),
+            Mode::Loopback { .. } => None,
+        };
         let service = StreamableHttpService::new(
             move || Ok(StudyServer::per_request(tools.clone())),
             sessions.clone(),
@@ -341,7 +347,7 @@ impl McpHttp {
                 .with_sse_retry(None)
                 .with_cancellation_token(cancel.clone()),
         );
-        Self {
+        let http = Self {
             state: Arc::new(HttpState {
                 service,
                 sessions,
@@ -351,7 +357,26 @@ impl McpHttp {
                 cancel,
                 init_locks: WriterLocks::default(),
             }),
+        };
+        if let Some(mut deletions) = deletions
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let sessions = http.state.sessions.clone();
+            runtime.spawn(async move {
+                loop {
+                    match deletions.recv().await {
+                        Ok(account) => sessions.close_account(&account).await,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // A lagged receiver cannot know which sessions must be invalidated;
+                            // closing every owned session restores a safe empty state.
+                            sessions.close_all().await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
         }
+        http
     }
 
     /// The router: [`ROUTE`] only (loopback), or `/mcp` with [`ROUTE`] answering 404 (public),
@@ -504,6 +529,7 @@ async fn handle(
             student,
             timezone,
             public: false,
+            auth: None,
         },
         req,
     )
@@ -546,6 +572,7 @@ async fn handle_public(
                 student: owner,
                 timezone: None,
                 public: true,
+                auth: None,
             },
             req,
         )
@@ -574,6 +601,7 @@ async fn handle_public(
             student: token.account,
             timezone,
             public: true,
+            auth: Some(auth.clone()),
         },
         req,
     )
@@ -934,6 +962,27 @@ mod sessions {
                 if let Err(e) = SessionManager::close_session(self, &id).await {
                     tracing::debug!(error = %e, "closing an MCP session");
                 }
+            }
+        }
+
+        /// Ends every transport owned by an account after successful account deletion.
+        pub async fn close_account(&self, account: &str) {
+            let ids: Vec<SessionId> = self
+                .owners()
+                .map
+                .iter()
+                .filter(|(_, (owner, _, _))| owner == account)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                let _ = SessionManager::close_session(self, &id).await;
+            }
+        }
+
+        pub async fn close_all(&self) {
+            let ids: Vec<SessionId> = self.owners().map.keys().cloned().collect();
+            for id in ids {
+                let _ = SessionManager::close_session(self, &id).await;
             }
         }
 

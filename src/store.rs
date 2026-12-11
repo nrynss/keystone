@@ -269,6 +269,12 @@ pub struct StoreManager {
     admission: Mutex<()>,
 }
 
+/// Exclusive account fence held from deletion admission through auth and store cleanup.
+pub struct DeletionLease {
+    student: String,
+    file: std::fs::File,
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -385,20 +391,103 @@ impl StoreManager {
             .truncate(false)
             .open(dir.join(student))
             .map_err(io)?;
-        let locked = if exclusive {
-            file.try_lock()
+        if exclusive {
+            file.try_lock().map_err(|source| match source {
+                std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+                std::fs::TryLockError::Error(source) => io(source),
+            })?;
         } else {
-            file.try_lock_shared()
+            file.try_lock_shared().map_err(|source| match source {
+                std::fs::TryLockError::WouldBlock => Error::StoreInUse,
+                std::fs::TryLockError::Error(source) => io(source),
+            })?;
+        }
+        Ok(file)
+    }
+
+    fn deletion_fence_wait(&self, student: &str) -> Result<std::fs::File> {
+        validate_student_id(student)?;
+        let dir = self.dir.join(".deletion-fences");
+        let io = |source| Error::Io {
+            path: dir.display().to_string(),
+            source,
         };
-        locked.map_err(|source| match source {
-            std::fs::TryLockError::WouldBlock => Error::StoreInUse,
-            std::fs::TryLockError::Error(source) => io(source),
-        })?;
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(student))
+            .map_err(io)?;
+        file.lock().map_err(io)?;
         Ok(file)
     }
 
     fn deletion_dir(&self) -> PathBuf {
         self.dir.join(".deletions")
+    }
+
+    fn snapshot_publication_lease(&self, exclusive: bool) -> Result<std::fs::File> {
+        let path = self.dir.join(".snapshot-publication");
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        if exclusive {
+            file.lock().map_err(io)?;
+        } else {
+            file.lock_shared().map_err(io)?;
+        }
+        Ok(file)
+    }
+
+    /// Shared guard held from account enumeration through snapshot manifest publication.
+    pub fn snapshot_publication_read_lease(&self) -> Result<std::fs::File> {
+        self.snapshot_publication_lease(false)
+    }
+
+    /// Cancellable form for snapshot workers waiting behind account deletion.
+    pub fn snapshot_publication_read_lease_cancellable(
+        &self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<std::fs::File> {
+        let path = self.dir.join(".snapshot-publication");
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        loop {
+            if stop.is_cancelled() {
+                return Err(Error::StoreManagerClosed);
+            }
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(source)) => return Err(io(source)),
+            }
+        }
+    }
+
+    /// Exclusive guard held from deletion admission through marker clear.
+    pub fn snapshot_publication_delete_lease(&self) -> Result<std::fs::File> {
+        self.snapshot_publication_lease(true)
     }
 
     /// Whether a durable deletion marker exists. Invalid ids are never used as paths.
@@ -416,8 +505,31 @@ impl StoreManager {
 
     /// Durably blocks store admission before credentials are revoked. The slot lock orders this
     /// marker against an open already in progress. A marker must remain until recovery completes.
-    pub fn begin_deletion(&self, student: &str) -> Result<()> {
+    pub fn begin_deletion(&self, student: &str) -> Result<DeletionLease> {
         validate_student_id(student)?;
+        let fence = self.deletion_fence_wait(student)?;
+        self.write_deletion_marker(student)?;
+        Ok(DeletionLease {
+            student: student.to_string(),
+            file: fence,
+        })
+    }
+
+    pub fn acquire_deletion_lease(&self, student: &str) -> Result<DeletionLease> {
+        validate_student_id(student)?;
+        let fence = self.deletion_fence(student, true)?;
+        Ok(DeletionLease {
+            student: student.to_string(),
+            file: fence,
+        })
+    }
+
+    pub fn mark_deletion(&self, lease: &DeletionLease) -> Result<()> {
+        self.validate_deletion_lease(lease, false)?;
+        self.write_deletion_marker(&lease.student)
+    }
+
+    fn write_deletion_marker(&self, student: &str) -> Result<()> {
         let slot = {
             let mut inner = lock(&self.inner);
             inner
@@ -437,13 +549,13 @@ impl StoreManager {
         std::fs::File::open(&self.dir)
             .and_then(|d| d.sync_all())
             .map_err(io)?;
-        let file = std::fs::OpenOptions::new()
+        let marker = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(dir.join(student))
             .map_err(io)?;
-        file.sync_all().map_err(io)?;
+        marker.sync_all().map_err(io)?;
         std::fs::File::open(&dir)
             .and_then(|d| d.sync_all())
             .map_err(io)?;
@@ -453,7 +565,14 @@ impl StoreManager {
     /// Close an idle cached store and remove its file and sidecars. Never unlink a store while
     /// another handle is alive. On any error the marker remains for retry after restart.
     pub fn remove_deleted_store(&self, student: &str) -> Result<()> {
+        let _fence = self.deletion_fence(student, true)?;
         self.remove_deleted_store_inner(student)
+    }
+
+    /// Remove a store under the exclusive lease returned by [`Self::begin_deletion`].
+    pub fn remove_deleted_store_with_lease(&self, lease: &DeletionLease) -> Result<()> {
+        self.validate_deletion_lease(lease, true)?;
+        self.remove_deleted_store_inner(&lease.student)
     }
 
     fn remove_deleted_store_inner(&self, student: &str) -> Result<()> {
@@ -478,7 +597,6 @@ impl StoreManager {
         // The stable lifecycle lock excludes current StoreManagers. Relate's reset operation
         // takes its own exclusive bundle lease, which also excludes owners that bypassed this
         // manager (for example, an older Keystone binary), through the unlink itself.
-        let _fence = self.deletion_fence(student, true)?;
         let _lifecycle = self.lifecycle_lock(student)?;
         relate_storage::reset_uri(path.to_string_lossy().as_ref(), None).map_err(|e| {
             if matches!(e.unlocated(), relate::Error::Locked(_)) {
@@ -560,6 +678,20 @@ impl StoreManager {
         self.clear_deletion_marker(student)
     }
 
+    /// Clear the marker while retaining the account's deletion fence.
+    pub fn clear_deletion_with_lease(&self, lease: DeletionLease) -> Result<()> {
+        self.validate_deletion_lease(&lease, true)?;
+        self.clear_deletion_marker(&lease.student)
+    }
+
+    fn validate_deletion_lease(&self, lease: &DeletionLease, require_marker: bool) -> Result<()> {
+        let _ = &lease.file;
+        if require_marker && !self.deletion_pending(&lease.student)? {
+            return Err(Error::AccountDeleting);
+        }
+        Ok(())
+    }
+
     fn clear_deletion_marker(&self, student: &str) -> Result<()> {
         let dir = self.deletion_dir();
         let io = |source| Error::Io {
@@ -577,6 +709,12 @@ impl StoreManager {
     /// waits for existing readers, then excludes new readers until the marker is cleared.
     pub fn lifecycle_read_lease(&self, student: &str) -> Result<std::fs::File> {
         self.deletion_fence(student, false)
+    }
+
+    /// Acquire a read lease for auth writes that are valid only while the account is not being
+    /// deleted. Callers must check `deletion_pending` while this lease is held.
+    pub fn account_admission_lease(&self, student: &str) -> Result<std::fs::File> {
+        self.lifecycle_read_lease(student)
     }
 
     /// Number of stores currently held by the cache (may briefly exceed the capacity while
