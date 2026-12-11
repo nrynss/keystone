@@ -10,11 +10,11 @@
    */
   const nodes = [
     { id: "material", label: "Material", x: 12, y: 78 },
-    { id: "concept", label: "Concept", x: 196, y: 78 },
-    { id: "question", label: "Question", x: 380, y: 78 },
-    { id: "answer", label: "Answer", x: 564, y: 78 },
-    { id: "subject", label: "Subject", x: 196, y: 188 },
-    { id: "change", label: "MasteryChange", x: 380, y: 188 }
+    { id: "concept", label: "Concept", x: 252, y: 78 },
+    { id: "question", label: "Question", x: 492, y: 78 },
+    { id: "answer", label: "Answer", x: 732, y: 78 },
+    { id: "subject", label: "Subject", x: 252, y: 188 },
+    { id: "change", label: "MasteryChange", x: 492, y: 188 }
   ] as const;
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const edges = [
@@ -32,7 +32,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex: the region can be scrolled with a keyboard -->
 <div class="diagram-scroll" tabindex="0" role="region" aria-label="Store schema diagram">
-  <svg viewBox="0 0 740 268" width="740" height="268" role="img" aria-labelledby="schema-title schema-desc">
+  <svg viewBox="0 0 894 268" width="894" height="268" role="img" aria-labelledby="schema-title schema-desc">
     <title id="schema-title">One Relate file per student: nodes and edges</title>
     <desc id="schema-desc">
       Material, Concept, Question, Answer, Subject and MasteryChange nodes — the six kinds
@@ -53,12 +53,12 @@
         <text class="edge-label" x={a.x + 88} y={162} text-anchor="middle">in subject</text>
       {:else if edge.from === "change" && edge.to === "answer"}
         <path d="M {a.x + boxW} {a.y + 22} L {b.x} {b.y + 22}" fill="none" />
-        <text class="edge-label" x={548} y={150} text-anchor="middle">evidence</text>
+        <text class="edge-label" x={700} y={148} text-anchor="middle">evidence</text>
       {:else if edge.from === "change"}
         <path d="M {a.x + 40} {a.y} L {b.x + 40} {b.y + boxH}" fill="none" />
       {:else}
         <path d="M {a.x + boxW} {a.y + 22} L {b.x} {b.y + 22}" fill="none" />
-        <text class="edge-label" x={(a.x + b.x + boxW) / 2} y={a.y + 12} text-anchor="middle">{edge.label}</text>
+        <text class="edge-label" x={(a.x + b.x + boxW) / 2} y={a.y + 14} text-anchor="middle">{edge.label}</text>
       {/if}
     {/each}
     {#each nodes as node (node.id)}

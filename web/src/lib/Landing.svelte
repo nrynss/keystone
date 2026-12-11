@@ -89,6 +89,9 @@
   <p><a href="/help#client-guides">Read the connect guide →</a></p>
 </section>
 <section id="demo" aria-labelledby="demo-h"><p class="eyebrow">One record, any assistant</p><h2 id="demo-h">The same lesson in every client</h2>
+  <!-- A link, not an embedded player: an iframe would need a frame-src for YouTube in the CSP and
+       would send every visitor's request there. The poster is our own image. -->
+  <a class="video" href="https://www.youtube.com/watch?v=QgnVWNNPsdo"><picture><source srcset="/media/demo-video-poster.avif" type="image/avif" /><img src="/media/demo-video-poster.webp" alt="" width="1280" height="720" loading="lazy" /></picture><span class="video-label"><span class="play" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><path d="M8 5v14l11-7z" fill="currentColor"/></svg></span>Watch the 2-minute demo on YouTube</span></a>
   <div class="demos">{#each demos as d (d.id)}<figure>{#if motionOk}<video src="/media/{d.clip}.mp4" poster="/media/{d.still}.webp" aria-label={d.alt} autoplay loop muted playsinline preload="metadata"></video>{:else}<picture><source srcset="/media/{d.still}.avif" type="image/avif" /><img src="/media/{d.still}.webp" alt={d.alt} width="640" height="400" loading="lazy" /></picture>{/if}<figcaption>{d.caption}</figcaption></figure>{/each}</div>
   <figure class="history"><picture><source srcset="/media/demo-dashboard-map-history.avif" type="image/avif" /><img src="/media/demo-dashboard-map-history.webp" alt="Dashboard map and history table listing answers given through Claude and Grok" width="1206" height="637" loading="lazy" /></picture><figcaption>Answers from every client land in one history.</figcaption></figure>
 </section>
@@ -121,6 +124,11 @@
   .demos { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1rem; margin-top:1.5rem; }
   figure { margin:0; min-width:0; }
   figcaption { color:var(--dim); font-size:.9rem; margin-top:.5rem; }
+  .video { position:relative; display:block; max-width:48rem; margin:0 0 1.5rem; border:1px solid var(--line); border-radius:var(--radius-panel); overflow:hidden; color:var(--text); text-decoration:none; }
+  .video img { display:block; width:100%; height:auto; }
+  .video .play { display:inline-grid; place-items:center; width:1.9rem; height:1.9rem; margin-right:.6rem; vertical-align:middle; border-radius:50%; background:var(--accent); color:var(--ground); }
+  .video-label { display:flex; align-items:center; padding:.6rem .9rem; background:var(--surface); font-weight:600; }
+  .video:hover .video-label { color:var(--accent); }
   .demos img, .demos video { display:block; width:100%; aspect-ratio:16/10; object-fit:cover; object-position:top left; border:1px solid var(--line); border-radius:var(--radius-panel); background:var(--surface); }
   .history { margin-top:1.5rem; }
   .privacy { border-top:1px solid var(--line); padding-top:1rem; }
