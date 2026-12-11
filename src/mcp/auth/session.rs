@@ -317,6 +317,9 @@ pub async fn delete_account(
             return Err(crate::Error::AccountDeleting);
         }
         manager.mark_deletion(&lease)?;
+        // Upstream callbacks may not have revealed their account yet, so these in-flight
+        // proofs cannot be safely selected by account. Existing authenticated sessions are
+        // untouched; browsers with a pending sign-in simply start that sign-in again.
         auth_for_flows.flows.clear();
         let hashes = store.delete_account(&account)?;
         store.checkpoint()?;
