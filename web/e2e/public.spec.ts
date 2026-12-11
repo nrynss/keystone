@@ -261,6 +261,11 @@ test("signed in, / is the landing page with the person's name and My dashboard (
   await expect(mine).toBeVisible();
   await expect(mine).toHaveAttribute("href", "/students/gh-1");
   expect(await page.locator("body").innerText()).not.toContain("gh-1");
+  // Every landing call to action (hero, dashboard section, final) is "My dashboard" too.
+  for (const link of await page.getByRole("link", { name: /My dashboard/ }).all()) {
+    await expect(link).toHaveAttribute("href", "/students/gh-1");
+  }
+  await expect(page.getByText("Sign in to your dashboard")).toHaveCount(0);
 
   // The dashboard heading and title are the person's name too.
   await mine.click();
@@ -273,6 +278,43 @@ test("signed in, / is the landing page with the person's name and My dashboard (
   await page.goto(`${base}/operator`);
   await expect(page.getByRole("heading", { name: "Students" })).toBeVisible();
   await expect(page.getByRole("link", { name: "gh-1" })).toBeVisible();
+});
+
+test("signed in without the operator field, /operator shows the generic 404 view (#74)", async () => {
+  const page = await newPage();
+  // Sign in for real: on this harness the demo user is the operator, and its /auth/me
+  // carries `operator: true` (the test above). Strike that one field by intercepting
+  // /auth/me, which is exactly the answer a non-operator gets — the HTTP-layer
+  // indistinguishability of /operator itself is covered by the Rust integration tests;
+  // this checks the client-side rendering given such an answer, honestly labelled.
+  await page.goto(`${base}/auth/login`);
+  await page.getByRole("button", { name: "Continue with GitHub" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Your study guide, inside the AI you already use." })
+  ).toBeVisible();
+  // (route.fetch cannot resolve keystone.test outside the browser, so the non-operator
+  // answer is synthesised in exactly the pre-feature shape.)
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        student: "gh-1",
+        name: "Demo Student",
+        login: "demo",
+        csrf: "intercepted"
+      })
+    })
+  );
+
+  await page.goto(`${base}/definitely-not-a-route`);
+  await expect(page.getByRole("heading", { name: "404" })).toBeVisible();
+  const unknownText = await page.locator("main").innerText();
+
+  await page.goto(`${base}/operator`);
+  await expect(page.getByRole("heading", { name: "404" })).toBeVisible();
+  expect(await page.locator("main").innerText()).toBe(unknownText);
+  await expect(page.getByRole("heading", { name: "Students" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "gh-1" })).toHaveCount(0);
 });
 
 test("signed out, /operator is the same 404 as an unknown path (#74)", async () => {

@@ -4317,27 +4317,95 @@ async fn operator_page_is_stealth_for_everyone_but_the_operator() {
     }
     let students: Json = op.get(&api("/api/students")).await.json().await.unwrap();
     assert_eq!(students["students"], json!(["gh-100", "gh-200"]));
+    // Only the operator's /auth/me carries the operator field (#74 review).
+    let me: Json = op.get(&api("/auth/me")).await.json().await.unwrap();
+    assert_eq!(me["operator"], json!(true));
 
-    // Another signed-in student: the same 404 as the unknown path, byte for byte, and only
-    // their own id from the API.
+    // Another signed-in student: /operator is the SPA shell fallthrough, byte for byte like
+    // any unknown path signed-in — status, content-type and body all match, so nothing at
+    // the HTTP layer distinguishes it (#74 review). Their /api/students is still only their
+    // own id, and their /auth/me has no operator field at all.
     p.signs_in_next(200, "bob");
     let bob = Browser::new(&p);
     dashboard_sign_in(&p, &bob).await;
+    let unknown_in = bob.get(&api("/definitely-not-a-route")).await;
+    let (unknown_status, unknown_type, unknown_shell) = (
+        unknown_in.status(),
+        unknown_in.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .to_string(),
+        unknown_in.text().await.unwrap(),
+    );
+    assert_eq!(
+        unknown_status,
+        StatusCode::OK,
+        "the signed-in unknown-route reference"
+    );
     for path in ["/operator", "/operator/"] {
         let res = bob.get(&api(path)).await;
         assert_eq!(
             res.status(),
-            StatusCode::NOT_FOUND,
+            unknown_status,
+            "signed-in non-operator {path}"
+        );
+        assert_eq!(
+            res.headers()["content-type"].to_str().unwrap(),
+            unknown_type,
             "signed-in non-operator {path}"
         );
         assert_eq!(
             res.text().await.unwrap(),
-            unknown_body,
+            unknown_shell,
             "signed-in non-operator {path}"
         );
     }
+    let me: Json = bob.get(&api("/auth/me")).await.json().await.unwrap();
+    assert!(
+        me.get("operator").is_none(),
+        "a non-operator's /auth/me is exactly the pre-feature shape: {me}"
+    );
     let students: Json = bob.get(&api("/api/students")).await.json().await.unwrap();
     assert_eq!(students["students"], json!(["gh-200"]));
+    p.server.shutdown().await.unwrap();
+}
+
+/// With no operator configured, a signed-in `/operator` is the same shell fallthrough as any
+/// unknown route, and `/auth/me` never carries the field (#74 review).
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_page_without_an_operator_configured_is_just_an_unknown_route() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gh-100.rl"), b"").unwrap();
+    let p = start(dir.path()).await;
+    let api = |path: &str| format!("{}{path}", p.base);
+    p.signs_in_next(100, "op");
+    let b = Browser::new(&p);
+    dashboard_sign_in(&p, &b).await;
+    let unknown = b.get(&api("/definitely-not-a-route")).await;
+    let (status, ctype, shell) = (
+        unknown.status(),
+        unknown.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .to_string(),
+        unknown.text().await.unwrap(),
+    );
+    for path in ["/operator", "/operator/"] {
+        let res = b.get(&api(path)).await;
+        assert_eq!(res.status(), status, "no-operator-configured {path}");
+        assert_eq!(
+            res.headers()["content-type"].to_str().unwrap(),
+            ctype,
+            "no-operator-configured {path}"
+        );
+        assert_eq!(
+            res.text().await.unwrap(),
+            shell,
+            "no-operator-configured {path}"
+        );
+    }
+    let me: Json = b.get(&api("/auth/me")).await.json().await.unwrap();
+    assert!(me.get("operator").is_none(), "{me}");
     p.server.shutdown().await.unwrap();
 }
 
@@ -4400,6 +4468,10 @@ async fn an_email_account_s_name_is_its_address() {
     assert_eq!(me["student"], em("ann@school.edu"));
     assert_eq!(me["login"], "ann@school.edu");
     assert_eq!(me["name"], "ann@school.edu");
+    assert!(
+        me.get("operator").is_none(),
+        "no operator configured here: {me}"
+    );
     p.server.shutdown().await.unwrap();
 }
 

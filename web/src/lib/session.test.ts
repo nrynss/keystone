@@ -56,7 +56,16 @@ describe("probeSessionFull", () => {
     expect(probe.student).toBe("gh-1");
     expect(probe.name).toBe("Demo Student");
     expect(probe.login).toBe("demo");
+    expect(probe.operator).toBe(false);
     expect(probe.config).toEqual({ github: true, email: false });
+  });
+
+  it("reads the operator flag only when /auth/me carries it (#74)", async () => {
+    stubFetch(
+      () => json({ student: "gh-1", name: "Op", login: "op", csrf: "x", operator: true }),
+      () => json({ github: true, email: false })
+    );
+    expect((await probeSessionFull()).operator).toBe(true);
   });
 
   it("falls back to the login when /auth/me has no name, never to the internal id", async () => {

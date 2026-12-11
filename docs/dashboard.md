@@ -20,9 +20,14 @@ same page and API on the public host, behind sign-in (`/auth/login`, a
 page for everyone, signed in or out (#74): a signed-in visitor gets the landing page with
 their name and a *My dashboard* link in the header, never a list of students. The all-students
 list lives only at `/operator`, linked from nowhere, and only the configured operator
-(`--operator` / `KEYSTONE_OPERATOR`) may open it: anyone else, signed in or out, gets the
-unknown-path 404, and only the operator's `/api/students` lists everyone. In loopback mode
-there is no operator concept, so `/operator` serves the same chooser as `/` (loopback trust).
+(`--operator` / `KEYSTONE_OPERATOR`) sees it there. For anyone else `/operator` is
+indistinguishable from an unknown path: signed-out, the same JSON 404 as any signed-out
+unknown path; signed-in, the same SPA shell fallthrough as any signed-in unknown path, and
+the page renders the same generic 404 view (the operator is told apart client-side — their
+`/auth/me` alone carries `operator: true` — and only their `/api/students` lists everyone).
+With no operator configured, signed-in `/operator` is likewise just the shell. In loopback
+mode there is no operator concept, so `/operator` serves the same chooser as `/` (loopback
+trust).
 A signed-in student otherwise sees **only their own store**: `/api/students` lists just them
 (once their store exists), any other student's API path is 404 (the same as a student who does
 not exist), an API request without a session is 401 `unauthenticated`, and only a GET of a

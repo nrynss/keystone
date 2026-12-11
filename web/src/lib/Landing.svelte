@@ -362,7 +362,11 @@ ORDER BY seq</pre>
   </p>
   <p class="ctas">
     <a class="btn primary" href="#connect">Connect to your AI</a>
-    <a class="btn" href="/auth/login">Sign in to your dashboard</a>
+    <a
+      class="btn"
+      href={dashboardHref}
+      aria-label={student && name ? `${dashboardLabel} for ${name}` : undefined}>{dashboardLabel}</a
+    >
   </p>
 </section>
 

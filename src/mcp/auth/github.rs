@@ -140,6 +140,7 @@ const MAX_NAME_CHARS: usize = 100;
 pub(crate) fn sanitise_name(name: Option<&str>) -> Option<String> {
     let raw = name?;
     let mut out = String::new();
+    let mut len = 0usize;
     let mut spaced = false;
     for c in raw.chars() {
         if c.is_control() || super::email::is_format(c) {
@@ -149,12 +150,16 @@ pub(crate) fn sanitise_name(name: Option<&str>) -> Option<String> {
             spaced = true;
             continue;
         }
-        if spaced && !out.is_empty() {
+        // The separating space is pushed only when a character still fits after it, so the
+        // result never exceeds the cap and never ends in a space.
+        if spaced && !out.is_empty() && len < MAX_NAME_CHARS - 1 {
             out.push(' ');
+            len += 1;
         }
         spaced = false;
         out.push(c);
-        if out.chars().count() >= MAX_NAME_CHARS {
+        len += 1;
+        if len >= MAX_NAME_CHARS {
             break;
         }
     }
@@ -361,6 +366,14 @@ mod tests {
         assert_eq!(sanitise_name(None), None);
         let long = "é".repeat(150);
         assert_eq!(sanitise_name(Some(&long)).unwrap().chars().count(), 100);
+        // At the boundary the separating space must not push past the cap or trail the
+        // result: a 99-character word, a space and a long word fit exactly 100 characters,
+        // the last being the second word's first letter.
+        let boundary = format!("{} {}", "a".repeat(99), "b".repeat(50));
+        let capped = sanitise_name(Some(&boundary)).unwrap();
+        assert_eq!(capped.chars().count(), 100);
+        assert!(!capped.ends_with(' '), "{capped:?}");
+        assert!(capped.ends_with('b'), "{capped:?}");
         let u = GithubUser {
             id: 1,
             login: "ann".into(),

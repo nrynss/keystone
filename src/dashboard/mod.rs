@@ -66,12 +66,15 @@
 //! The public pages (`/`, `/help`, `/privacy`, [`is_public_page`]) are served signed-out too: the
 //! page itself decides, from `/auth/me`, between the landing page and the signed-in dashboard.
 //! `/` is the landing page for everyone signed in or out (#74); the signed-in list of everyone
-//! lives only at `/operator`, which is the same 404 as an unknown path for anyone but the
-//! configured operator (and, with no operator configured, for everyone). A signed-in
-//! viewer otherwise sees only their own student: `/api/students` lists only them (the operator
-//! alone sees all), and any other student id is 404 `not_found`, exactly like a student that
-//! does not exist. In local mode there is no operator concept and loopback is trusted, so
-//! `/operator` serves the same student list as `/`.
+//! lives only at `/operator`, which is indistinguishable from an unknown path for anyone but
+//! the configured operator (and, with no operator configured, for everyone): signed-out it is
+//! the same JSON 404 as any unknown path; signed-in it is the same SPA shell fallthrough, and
+//! the page itself (told apart by `/auth/me`'s operator-only `operator` field) renders the
+//! generic not-found view for anyone else. A signed-in viewer otherwise sees only their own
+//! student: `/api/students` lists only them (the operator alone sees all), and any other
+//! student id is 404 `not_found`, exactly like a student that does not exist. In local mode
+//! there is no operator concept and loopback is trusted, so `/operator` serves the same
+//! student list as `/`.
 //!
 //! # Local only
 //!
@@ -445,6 +448,8 @@ fn is_public_page(path: &str) -> bool {
 
 /// Whether `path` is the operator page (`/operator`, #74): the all-students list, linked from
 /// nowhere. A trailing slash is the same page, so the slash variant cannot reveal it either.
+/// Signed-in it needs no special case (the shell fallthrough is the cover); signed-out it is
+/// named here only so its plain 404 reads as deliberate.
 fn is_operator_path(path: &str) -> bool {
     matches!(path, "/operator" | "/operator/")
 }
@@ -465,13 +470,13 @@ fn is_page_route(path: &str) -> bool {
 /// anyone; any other path is a 404.
 async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: Next) -> Response {
     if let Some(viewer) = sign_in.viewer(req.headers()).await {
-        // `/operator` is stealth (#74): anyone but the configured operator gets exactly the
-        // 404 an unknown path gets signed-out, so the page's existence is not revealed (and a
-        // signed-out request below never reaches a sign-in redirect for it: it is not a page
-        // route). The operator alone is served it.
-        if is_operator_path(req.uri().path()) && !sign_in.is_operator(&viewer.student) {
-            return ApiError::NotFound("no such page".into()).into_response();
-        }
+        // Signed in, `/operator` is indistinguishable at the HTTP layer (#74): like any other
+        // unknown path it falls through to the SPA shell, for the operator and for everyone
+        // else alike. The operator is told apart client-side (`/auth/me`'s `operator` field,
+        // present only for them) and by `/api/students`; the page itself renders the generic
+        // not-found view for anyone else. Signed-out, `/operator` is the plain 404 below,
+        // exactly like any other unknown path (never a sign-in redirect: it is not a page
+        // route).
         if is_api && let Err(wait) = sign_in.check_request(&viewer.student) {
             return crate::mcp::auth::limits::too_many(wait, false);
         }
@@ -490,7 +495,9 @@ async fn signed_in(sign_in: &dyn SignIn, is_api: bool, mut req: Request, next: N
     if path.rsplit('/').next().unwrap_or("").contains('.') && !path.starts_with("/.well-known/") {
         return next.run(req).await;
     }
-    if !is_page_route(path) {
+    // The operator page signed-out is a plain 404 like any unknown path (above), so its
+    // existence is not revealed by a redirect or a different answer.
+    if is_operator_path(path) || !is_page_route(path) {
         return ApiError::NotFound("no such page".into()).into_response();
     }
     if req.method() != Method::GET {

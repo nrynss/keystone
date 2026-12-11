@@ -15,6 +15,8 @@
  * SPA shell — defaults to GitHub shown and email hidden: never claim email sign-in when
  * unsure. The person's `name` comes from `/auth/me` (GitHub profile name, else login;
  * the address for an email account); it is a label to show them, never the internal id.
+ * `/auth/me` carries `operator: true` only for the configured operator (#74) — absent for
+ * everyone else, so a non-operator's answer is exactly the pre-feature shape.
  */
 export type SessionKind = "in" | "out" | "local";
 
@@ -34,6 +36,8 @@ export interface SessionProbe {
   name: string | null;
   /** The account login when signed in (the address for an email account), else null. */
   login: string | null;
+  /** True only when `/auth/me` said this viewer is the configured operator (#74). */
+  operator: boolean;
   config: AuthConfig;
 }
 
@@ -66,18 +70,12 @@ export async function probeConfig(signal?: AbortSignal): Promise<AuthConfig> {
 }
 
 export async function probeSessionFull(signal?: AbortSignal): Promise<SessionProbe> {
-  const base: SessionProbe = {
-    kind: "local",
-    student: null,
-    name: null,
-    login: null,
-    config: DEFAULT_AUTH_CONFIG
-  };
   const configPromise = probeConfig(signal);
   let kind: SessionKind = "local";
   let student: string | null = null;
   let name: string | null = null;
   let login: string | null = null;
+  let operator = false;
   try {
     const response = await fetch("/auth/me", {
       headers: { accept: "application/json" },
@@ -95,13 +93,17 @@ export async function probeSessionFull(signal?: AbortSignal): Promise<SessionPro
           login = str(body, "login");
           // The server sends the effective name; fall back to the login, never the id.
           name = str(body, "name") ?? login;
+          operator =
+            typeof body === "object" &&
+            body !== null &&
+            (body as Record<string, unknown>).operator === true;
         }
       }
     }
   } catch {
     // A failed probe is local mode, exactly as before.
   }
-  return { kind, student, name, login, config: await configPromise };
+  return { kind, student, name, login, operator, config: await configPromise };
 }
 
 export async function probeSession(signal?: AbortSignal): Promise<SessionKind> {

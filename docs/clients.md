@@ -13,9 +13,10 @@ Two ways in:
   `/path/to/keystone` for it and `/home/you/keystone` for the data directory. Use absolute paths:
   clients start the server from a working directory you do not choose.
 * **Remote, the hosted server.** A connector pointed at `https://keystone.nryn.dev/mcp` (the
-  public route, [mcp.md, *Hosted*](mcp.md#hosted-public-mode)). You sign in with GitHub or an
-  emailed code, and the token chooses your student. The hosted server has open sign-up; a
-  self-hosted one may restrict sign-in with an allowlist. The per-student URL
+  public route, [mcp.md, *Hosted*](mcp.md#hosted-public-mode)). You sign in with GitHub (or an
+  emailed code, on a server with email sign-in turned on), and the token chooses your student.
+  The hosted server has open sign-up; a self-hosted one may restrict sign-in with an allowlist.
+  The per-student URL
   `/students/{id}/mcp` is loopback only and is 404 on the public host.
 
 ## Status

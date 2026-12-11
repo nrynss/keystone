@@ -5,7 +5,9 @@
 //! * `GET /auth/login?next=/path`: signs in, then redirects to `next` (a path on
 //!   this server only).
 //! * `GET /auth/me`: `{"student", "name", "login", "csrf"}` for the signed-in browser, else
-//!   401. `name` is the person's name to show them (#74): the sanitised GitHub profile name,
+//!   401, plus `"operator": true` only when the viewer is the configured operator (#74) —
+//!   the field is absent for everyone else, so their answer is exactly the pre-feature
+//!   shape. `name` is the person's name to show them (#74): the sanitised GitHub profile name,
 //!   falling back to the login when none is stored, and the address itself for an email
 //!   account (whose login is its address).
 //! * `GET /auth/config`: `{"github", "email"}` — which sign-in methods this server actually
@@ -156,16 +158,23 @@ impl Auth {
     }
 }
 
-/// `GET /auth/me`.
+/// `GET /auth/me`. The `operator` field is present (and `true`) only for the configured
+/// operator (#74), so the `/operator` page can tell them apart client-side while a
+/// non-operator's answer reveals nothing.
 pub async fn me(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
     match auth.viewer_of(&headers).await {
-        Some((student, login, name, value)) => axum::Json(json!({
-            "student": student,
-            "name": name,
-            "login": login,
-            "csrf": csrf_token(&value),
-        }))
-        .into_response(),
+        Some((student, login, name, value)) => {
+            let mut body = json!({
+                "student": student,
+                "name": name,
+                "login": login,
+                "csrf": csrf_token(&value),
+            });
+            if auth.is_operator(&student) {
+                body["operator"] = json!(true);
+            }
+            axum::Json(body).into_response()
+        }
         None => unauthenticated(),
     }
 }

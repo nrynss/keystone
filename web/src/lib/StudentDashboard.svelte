@@ -287,7 +287,7 @@
 
 {#if failure && !snapshot}
   <p class="problem" role="alert" data-testid="failure">
-    {failureText(failure, heading)}
+    {failureText(failure, heading || student)}
     <a href="/">Back to the home page</a>
   </p>
 {:else if !snapshot}
